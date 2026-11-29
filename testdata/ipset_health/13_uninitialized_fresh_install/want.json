@@ -1,0 +1,10 @@
+{
+  "countries": [
+    "ru"
+  ],
+  "initialized": false,
+  "healthy": false,
+  "reasons": [
+    "ru: cache dump missing"
+  ]
+}

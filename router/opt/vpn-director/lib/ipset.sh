@@ -113,6 +113,10 @@ IPVERSE_GITHUB_URL='https://raw.githubusercontent.com/ipverse/geo-ip-blocks/mast
 # Minimum ratio (%) of unique IPv4 addresses compared to previous accepted list
 IPSET_MIN_ADDRESS_RATIO=80
 
+# Freshness thresholds (seconds): 7 days without download, 14 days without content change
+IPSET_MAX_DOWNLOAD_AGE=604800
+IPSET_MAX_UNCHANGED_AGE=1209600
+
 # Result metadata populated by _download_zone_multi_source on success
 _IPSET_LAST_SOURCE=""
 _IPSET_LAST_FINGERPRINT=""
@@ -1046,6 +1050,177 @@ _build_country_ipset() {
 ###################################################################################################
 
 # -------------------------------------------------------------------------------------------------
+# _ipset_configured_countries - sorted unique valid country codes from config
+# -------------------------------------------------------------------------------------------------
+# Combines TUN_DIR_TUNNELS_JSON (.exclude) and XRAY_EXCLUDE_SETS, ignoring IPv4 entries and
+# unknown codes, matching tunnel_get_required_ipsets + tproxy_get_required_ipsets.
+# -------------------------------------------------------------------------------------------------
+_ipset_configured_countries() {
+    local -a xray_arr=()
+    local code
+
+    {
+        if [[ -n ${TUN_DIR_TUNNELS_JSON:-} && ${TUN_DIR_TUNNELS_JSON:-} != "{}" ]]; then
+            printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | parse_exclude_sets_from_json
+        fi
+        if [[ -n ${XRAY_EXCLUDE_SETS:-} ]]; then
+            read -ra xray_arr <<< "$XRAY_EXCLUDE_SETS"
+            for code in "${xray_arr[@]}"; do
+                [[ -n $code ]] || continue
+                code=$(printf '%s' "$code" | tr 'A-Z' 'a-z')
+                if _is_valid_country_code "$code"; then
+                    printf '%s\n' "$code"
+                fi
+            done
+        fi
+    } | LC_ALL=C sort -u
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_file_mtime - print file modification time as unix epoch seconds (portable)
+# -------------------------------------------------------------------------------------------------
+_ipset_file_mtime() {
+    local f="${1:-}" ts=""
+    [[ -n $f && -e $f ]] || return 1
+
+    ts=$(stat -c %Y "$f" 2>/dev/null || true)
+    if [[ $ts =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$ts"
+        return 0
+    fi
+
+    ts=$(date -r "$f" +%s 2>/dev/null || true)
+    if [[ $ts =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$ts"
+        return 0
+    fi
+
+    return 1
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_health_check - evaluate country ipset dumps and state.json freshness
+# -------------------------------------------------------------------------------------------------
+# Twin of server/internal/ipsethealth.Evaluate (pinned by testdata/ipset_health/).
+# Args:
+#   $1 - dump directory (<data_dir>/ipsets)
+#   $2 - current unix timestamp
+#   $3... - configured 2-letter country codes
+# Output (stdout):
+#   One human-readable reason per line when unhealthy; empty when healthy.
+# Returns:
+#   0 when healthy, 1 when one or more reasons exist.
+# -------------------------------------------------------------------------------------------------
+_ipset_health_check() {
+    local dump_dir="${1:-}" now="${2:-}"
+    shift 2 2>/dev/null || return 0
+
+    [[ $# -gt 0 ]] || return 0
+
+    local -a countries=() reasons=()
+    local c cc dump valid_dumps=" "
+    while IFS= read -r c; do
+        [[ -n $c ]] && countries+=("$c")
+    done < <(printf '%s\n' "$@" | LC_ALL=C sort -u)
+
+    [[ ${#countries[@]} -gt 0 ]] || return 0
+
+    # 1. Dump existence & structural validation per country
+    for cc in "${countries[@]}"; do
+        dump="${dump_dir}/${cc}.dump"
+        if [[ ! -e $dump && ! -L $dump ]]; then
+            reasons+=("${cc}: cache dump missing")
+        elif _ipset_validate_dump "$dump" "$cc"; then
+            valid_dumps+="${cc} "
+        else
+            reasons+=("${cc}: cache dump unreadable or corrupt")
+        fi
+    done
+
+    # 2. state.json schema validation (absent is allowed for upgrade grace)
+    local state_file="${dump_dir}/state.json"
+    local state_present=0 state_ok=0
+    if [[ -e $state_file || -L $state_file ]]; then
+        state_present=1
+        if [[ -f $state_file && ! -d $state_file && -r $state_file ]] &&
+           jq -e 'type == "object" and .version == 1 and (.countries | type) == "object"' "$state_file" >/dev/null 2>&1; then
+            state_ok=1
+        else
+            reasons+=("state.json is unreadable or corrupt")
+        fi
+    fi
+
+    # 3 & 4. Download recency (per country, >7d) and content freshness (all countries, >14d)
+    if [[ $state_present -eq 0 || $state_ok -eq 1 ]]; then
+        local newest_change=0 have_change=0
+        local accepted changed mtime days info
+        for cc in "${countries[@]}"; do
+            accepted=""
+            changed=""
+            if [[ $state_ok -eq 1 ]]; then
+                info=$(jq -r --arg cc "$cc" '
+                    (.countries[$cc] // null) as $c
+                    | if ($c | type) != "object" then "\t"
+                      else
+                        (if ($c.last_accepted_at | type) == "number" and $c.last_accepted_at > 0 and ($c.last_accepted_at | floor) == $c.last_accepted_at
+                         then ($c.last_accepted_at | tostring) else "" end) as $acc
+                        | (if ($c.active_source | type) == "string" and ($c.sources | type) == "object"
+                              and ($c.sources[$c.active_source] | type) == "object"
+                              and ($c.sources[$c.active_source].last_changed_at | type) == "number"
+                              and $c.sources[$c.active_source].last_changed_at > 0
+                              and ($c.sources[$c.active_source].last_changed_at | floor) == $c.sources[$c.active_source].last_changed_at
+                           then ($c.sources[$c.active_source].last_changed_at | tostring) else "" end) as $chg
+                        | "\($acc)\t\($chg)"
+                      end
+                ' "$state_file" 2>/dev/null || printf '\t\n')
+                IFS=$'\t' read -r accepted changed <<< "$info"
+            fi
+
+            if [[ $accepted =~ ^[1-9][0-9]*$ ]]; then
+                if awk -v now="$now" -v ts="$accepted" -v lim="$IPSET_MAX_DOWNLOAD_AGE" \
+                    'BEGIN { exit (now > ts && (now - ts) > lim) ? 0 : 1 }'; then
+                    days=$(awk -v now="$now" -v ts="$accepted" 'BEGIN { printf "%.0f\n", int((now - ts) / 86400) }')
+                    reasons+=("${cc}: no accepted download for ${days}d (>7d)")
+                fi
+            elif [[ $valid_dumps == *" $cc "* ]]; then
+                # Upgrade grace: no state.json entry for this country yet -> check dump mtime
+                if mtime=$(_ipset_file_mtime "${dump_dir}/${cc}.dump"); then
+                    if awk -v now="$now" -v ts="$mtime" -v lim="$IPSET_MAX_DOWNLOAD_AGE" \
+                        'BEGIN { exit (now > ts && (now - ts) > lim) ? 0 : 1 }'; then
+                        days=$(awk -v now="$now" -v ts="$mtime" 'BEGIN { printf "%.0f\n", int((now - ts) / 86400) }')
+                        reasons+=("${cc}: no accepted download for ${days}d (>7d)")
+                    fi
+                elif [[ -n "$(find "${dump_dir}/${cc}.dump" -mtime +6 -print 2>/dev/null || true)" ]]; then
+                    reasons+=("${cc}: no accepted download for >7d")
+                fi
+            fi
+
+            if [[ $changed =~ ^[1-9][0-9]*$ ]]; then
+                if [[ $have_change -eq 0 ]] || awk -v c="$changed" -v n="$newest_change" 'BEGIN { exit (c > n) ? 0 : 1 }'; then
+                    newest_change="$changed"
+                    have_change=1
+                fi
+            fi
+        done
+
+        if [[ $have_change -eq 1 ]]; then
+            if awk -v now="$now" -v ts="$newest_change" -v lim="$IPSET_MAX_UNCHANGED_AGE" \
+                'BEGIN { exit (now > ts && (now - ts) > lim) ? 0 : 1 }'; then
+                days=$(awk -v now="$now" -v ts="$newest_change" 'BEGIN { printf "%.0f\n", int((now - ts) / 86400) }')
+                reasons+=("country IP lists unchanged for ${days}d (>14d)")
+            fi
+        fi
+    fi
+
+    if [[ ${#reasons[@]} -gt 0 ]]; then
+        printf '%s\n' "${reasons[@]}"
+        return 1
+    fi
+
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
 # ipset_status - show ipset information
 # -------------------------------------------------------------------------------------------------
 ipset_status() {
@@ -1055,34 +1230,102 @@ ipset_status() {
     printf '\n'
 
     # List all ipsets
-    ipsets=$(ipset list -n 2>/dev/null | sort)
+    ipsets=$(ipset list -n 2>/dev/null | sort || true)
 
     if [[ -z $ipsets ]]; then
         printf '%s\n' "No ipsets loaded."
-        return 0
+    else
+        printf '%-24s %10s %s\n' "Name" "Entries" "Type"
+        printf '%-24s %10s %s\n' "----" "-------" "----"
+
+        while IFS= read -r name; do
+            local info type entries
+            # Guard against concurrent set removal: if lookup fails, skip this set.
+            # "-t" asks for the header alone. Without it the kernel also prints every
+            # member - 148 KiB for a 9657-entry "ru" - and the awk below stops at the
+            # header line, leaving that listing half-written in a full pipe. The
+            # writer then takes SIGPIPE, pipefail makes it 141, and errexit ends the
+            # report where it stands: every set sorting after the big one vanished,
+            # and so did the Tunnel Director and Xray sections.
+            if ! info=$(ipset list "$name" -t 2>/dev/null); then
+                continue
+            fi
+            type=$(printf '%s\n' "$info" | awk '/^Type:/ { print $2 }')
+            entries=$(printf '%s\n' "$info" | awk '/Number of entries:/ { print $4; exit }')
+            # Same kernels as in _ipset_count: no count in the header.
+            [[ -n $entries ]] || entries=$(_ipset_count "$name")
+            printf '%-24s %10s %s\n' "$name" "${entries:-0}" "${type:-unknown}"
+        done <<< "$ipsets"
     fi
 
-    printf '%-24s %10s %s\n' "Name" "Entries" "Type"
-    printf '%-24s %10s %s\n' "----" "-------" "----"
+    # Compact freshness summary & health warnings for configured country sets
+    local -a configured=()
+    local c
+    while IFS= read -r c; do
+        [[ -n $c ]] && configured+=("$c")
+    done < <(_ipset_configured_countries)
 
-    while IFS= read -r name; do
-        local info type entries
-        # Guard against concurrent set removal: if lookup fails, skip this set.
-        # "-t" asks for the header alone. Without it the kernel also prints every
-        # member - 148 KiB for a 9657-entry "ru" - and the awk below stops at the
-        # header line, leaving that listing half-written in a full pipe. The
-        # writer then takes SIGPIPE, pipefail makes it 141, and errexit ends the
-        # report where it stands: every set sorting after the big one vanished,
-        # and so did the Tunnel Director and Xray sections.
-        if ! info=$(ipset list "$name" -t 2>/dev/null); then
-            continue
+    if [[ ${#configured[@]} -gt 0 ]]; then
+        local dump_dir="${IPS_BDR_DIR:-/opt/vpn-director/data}/ipsets"
+        local state_file="${dump_dir}/state.json"
+        local now="${VPD_NOW:-$(date +%s)}"
+        local state_ok=0
+        if [[ -f $state_file && ! -d $state_file && -r $state_file ]] &&
+           jq -e 'type == "object" and .version == 1 and (.countries | type) == "object"' "$state_file" >/dev/null 2>&1; then
+            state_ok=1
         fi
-        type=$(printf '%s\n' "$info" | awk '/^Type:/ { print $2 }')
-        entries=$(printf '%s\n' "$info" | awk '/Number of entries:/ { print $4; exit }')
-        # Same kernels as in _ipset_count: no count in the header.
-        [[ -n $entries ]] || entries=$(_ipset_count "$name")
-        printf '%-24s %10s %s\n' "$name" "${entries:-0}" "${type:-unknown}"
-    done <<< "$ipsets"
+
+        local summary="" cc item info src acc chg upd_d chg_d
+        for cc in "${configured[@]}"; do
+            item=""
+            if [[ $state_ok -eq 1 ]]; then
+                info=$(jq -r --arg cc "$cc" '
+                    (.countries[$cc] // null) as $c
+                    | if ($c | type) != "object" then "\t\t"
+                      else
+                        (if ($c.active_source | type) == "string" then $c.active_source else "" end) as $s
+                        | (if ($c.last_accepted_at | type) == "number" and $c.last_accepted_at > 0 and ($c.last_accepted_at | floor) == $c.last_accepted_at
+                           then ($c.last_accepted_at | tostring) else "" end) as $a
+                        | (if $s != "" and ($c.sources | type) == "object" and ($c.sources[$s] | type) == "object"
+                              and ($c.sources[$s].last_changed_at | type) == "number"
+                              and $c.sources[$s].last_changed_at > 0
+                              and ($c.sources[$s].last_changed_at | floor) == $c.sources[$s].last_changed_at
+                           then ($c.sources[$s].last_changed_at | tostring) else "" end) as $ch
+                        | "\($s)\t\($a)\t\($ch)"
+                      end
+                ' "$state_file" 2>/dev/null || printf '\t\t\n')
+                IFS=$'\t' read -r src acc chg <<< "$info"
+                if [[ -n $src && $acc =~ ^[1-9][0-9]*$ ]]; then
+                    upd_d=$(awk -v now="$now" -v ts="$acc" 'BEGIN { d = (now > ts) ? int((now - ts) / 86400) : 0; printf "%.0f\n", d }')
+                    if [[ $chg =~ ^[1-9][0-9]*$ ]]; then
+                        chg_d=$(awk -v now="$now" -v ts="$chg" 'BEGIN { d = (now > ts) ? int((now - ts) / 86400) : 0; printf "%.0f\n", d }')
+                        item="${cc} (${src}, updated ${upd_d}d ago, changed ${chg_d}d ago)"
+                    else
+                        item="${cc} (${src}, updated ${upd_d}d ago)"
+                    fi
+                fi
+            fi
+            if [[ -z $item ]]; then
+                if _ipset_validate_dump "${dump_dir}/${cc}.dump" "$cc"; then
+                    item="${cc} (cached dump, awaiting first update)"
+                else
+                    item="${cc} (no valid dump)"
+                fi
+            fi
+            summary="${summary:+${summary}, }${item}"
+        done
+
+        printf '\n'
+        printf 'Configured sets: %s\n' "$summary"
+
+        local health_out reason
+        health_out=$(_ipset_health_check "$dump_dir" "$now" "${configured[@]}" || true)
+        if [[ -n $health_out ]]; then
+            while IFS= read -r reason; do
+                [[ -n $reason ]] && printf 'WARNING: %s\n' "$reason"
+            done <<< "$health_out"
+        fi
+    fi
 
     printf '\n'
     return 0

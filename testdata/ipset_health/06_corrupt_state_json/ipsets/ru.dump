@@ -1,0 +1,3 @@
+create ru hash:net family inet hashsize 1024 maxelem 1024
+add ru 192.0.2.0/24
+add ru 203.0.113.7

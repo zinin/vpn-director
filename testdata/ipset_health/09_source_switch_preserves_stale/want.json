@@ -1,0 +1,10 @@
+{
+  "countries": [
+    "ru"
+  ],
+  "initialized": true,
+  "healthy": false,
+  "reasons": [
+    "country IP lists unchanged for 16d (>14d)"
+  ]
+}

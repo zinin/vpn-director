@@ -1,0 +1,22 @@
+{
+  "now": 1795900800,
+  "config": {
+    "tunnel_director": {
+      "tunnels": {
+        "wgc1": {
+          "exclude": [
+            "192.0.2.5",
+            "198.51.100.0/24"
+          ]
+        }
+      }
+    },
+    "xray": {
+      "exclude_sets": [
+        "xx",
+        "zz"
+      ]
+    }
+  },
+  "mtimes": {}
+}

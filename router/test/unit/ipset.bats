@@ -1130,3 +1130,121 @@ EOF
     assert_success
     assert_equal "$(cat "$dump_dir/state.json")" "$orig_state"
 }
+
+# ============================================================================
+# Task 3: Shared testdata/ipset_health/ parity & ipset_status warnings
+# ============================================================================
+
+@test "_ipset_health_check: matches every shared fixture in testdata/ipset_health" {
+    load_common
+    source "$LIB_DIR/ipset.sh" --source-only
+
+    local fixtures_root="$PROJECT_ROOT/../testdata/ipset_health"
+    local case_dir case_name work_dir now want_healthy want_countries want_reasons
+    local got_countries got_reasons_json rc f ts
+
+    local count=0
+    for case_dir in "$fixtures_root"/*/; do
+        [ -d "$case_dir" ] || continue
+        count=$((count + 1))
+        case_name="$(basename "$case_dir")"
+        work_dir="$BATS_TEST_TMPDIR/$case_name/ipsets"
+        rm -rf "$BATS_TEST_TMPDIR/$case_name"
+        if [ -d "$case_dir/ipsets" ]; then
+            mkdir -p "$work_dir"
+            cp -R "$case_dir/ipsets/." "$work_dir/"
+        fi
+
+        while IFS=$'\t' read -r f ts; do
+            [[ -n $f ]] || continue
+            touch -d "@$ts" "$work_dir/$f"
+        done < <(jq -r '.mtimes // {} | to_entries[] | "\(.key)\t\(.value)"' "$case_dir/meta.json")
+
+        now="$(jq -r '.now' "$case_dir/meta.json")"
+        TUN_DIR_TUNNELS_JSON="$(jq -c '.config.tunnel_director.tunnels // {}' "$case_dir/meta.json")"
+        XRAY_EXCLUDE_SETS="$(jq -r '(.config.xray.exclude_sets // []) | join(" ")' "$case_dir/meta.json")"
+
+        got_countries="$(_ipset_configured_countries | jq -R . | jq -s -c .)"
+        want_countries="$(jq -c '.countries' "$case_dir/want.json")"
+        assert_equal "$got_countries" "$want_countries"
+
+        local -a cc_args=()
+        while IFS= read -r c; do
+            [[ -n $c ]] && cc_args+=("$c")
+        done < <(_ipset_configured_countries)
+
+        rc=0
+        local out=""
+        if [[ ${#cc_args[@]} -gt 0 ]]; then
+            out="$(_ipset_health_check "$work_dir" "$now" "${cc_args[@]}")" || rc=$?
+        else
+            out="$(_ipset_health_check "$work_dir" "$now")" || rc=$?
+        fi
+
+        want_healthy="$(jq -r '.healthy' "$case_dir/want.json")"
+        if [[ $want_healthy == "true" ]]; then
+            assert_equal "$rc" "0"
+        else
+            assert_equal "$rc" "1"
+        fi
+
+        if [[ -z $out ]]; then
+            got_reasons_json='[]'
+        else
+            got_reasons_json="$(printf '%s\n' "$out" | jq -R . | jq -s -c .)"
+        fi
+        want_reasons="$(jq -c '.reasons' "$case_dir/want.json")"
+        assert_equal "$got_reasons_json" "$want_reasons"
+    done
+
+    [ "$count" -ge 13 ]
+}
+
+@test "_ipset_health_check: handles directory at dump or state.json path cleanly" {
+    load_ipset_module
+    local dump_dir="$BATS_TEST_TMPDIR/dir_paths"
+    mkdir -p "$dump_dir/ru.dump" "$dump_dir/state.json"
+
+    run _ipset_health_check "$dump_dir" 1795900800 "ru"
+    assert_equal "$status" 1
+    assert_line "ru: cache dump unreadable or corrupt"
+    assert_line "state.json is unreadable or corrupt"
+}
+
+@test "ipset_status: shows compact source summary when healthy, upgrade grace line, and WARNING lines when unhealthy while exiting 0" {
+    load_common
+    source "$LIB_DIR/ipset.sh" --source-only
+    local data_dir="$BATS_TEST_TMPDIR/data"
+    local dump_dir="$data_dir/ipsets"
+    mkdir -p "$dump_dir"
+    IPS_BDR_DIR="$data_dir"
+    TUN_DIR_TUNNELS_JSON='{}'
+    XRAY_EXCLUDE_SETS='ru'
+    export VPD_NOW=1795900800
+
+    # 1. Healthy with state.json
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 192.0.2.0/24\n' > "$dump_dir/ru.dump"
+    _ipset_state_update "$dump_dir" "ru" "loyalsoldier" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 256 1795641600
+    _ipset_state_update "$dump_dir" "ru" "loyalsoldier" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 256 1795814400
+
+    run under_errexit ipset_status
+    assert_success
+    assert_output --partial "=== IPSet Status ==="
+    assert_output --partial "Configured sets:"
+    assert_output --partial "ru (loyalsoldier, updated 1d ago, changed 3d ago)"
+    refute_output --partial "WARNING:"
+
+    # 2. Upgrade grace (valid dump, no state.json yet)
+    rm -f "$dump_dir/state.json"
+    touch -d "@1795814400" "$dump_dir/ru.dump"
+    run under_errexit ipset_status
+    assert_success
+    assert_output --partial "ru (cached dump, awaiting first update)"
+    refute_output --partial "WARNING:"
+
+    # 3. Unhealthy (stale dump >7d) -> prints WARNING and STILL exits 0 under set -e
+    touch -d "@1795123200" "$dump_dir/ru.dump"
+    run under_errexit ipset_status
+    assert_success
+    assert_output --partial "WARNING: ru: no accepted download for 9d (>7d)"
+}

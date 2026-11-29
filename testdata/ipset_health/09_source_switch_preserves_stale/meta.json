@@ -1,0 +1,14 @@
+{
+  "now": 1795900800,
+  "config": {
+    "tunnel_director": {
+      "tunnels": {}
+    },
+    "xray": {
+      "exclude_sets": [
+        "ru"
+      ]
+    }
+  },
+  "mtimes": {}
+}

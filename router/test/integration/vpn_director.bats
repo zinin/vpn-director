@@ -1690,3 +1690,112 @@ EOF
     assert_output --partial "Xray TPROXY Status"
     refute_output --partial "Firmware Hooks"
 }
+
+# ============================================================================
+# Task 3: cmd_update fault isolation, cache fallback, staleness WARN, help text
+# ============================================================================
+
+@test "vpn-director: --help does not mention IPdeny" {
+    run "$SCRIPTS_DIR/vpn-director.sh" --help
+    assert_success
+    refute_output --partial "IPdeny"
+}
+
+@test "vpn-director: update isolates a failing country, applies remaining countries and routing, and exits 1" {
+    local data_dir="$BATS_TEST_TMPDIR/data"
+    local dump_dir="$data_dir/ipsets"
+    mkdir -p "$dump_dir"
+    printf 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 198.51.100.0/24\n' > "$dump_dir/by.dump"
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 192.0.2.0/24\n' > "$dump_dir/ru.dump"
+
+    local cfg="$BATS_TEST_TMPDIR/vpn-director.json"
+    jq --arg d "$data_dir" '
+        .data_dir = $d
+        | .tunnel_director.tunnels.wgc1.exclude = ["by"]
+        | .xray.exclude_sets = ["ru"]
+    ' "$TEST_ROOT/fixtures/vpn-director.json" > "$cfg"
+    export VPD_CONFIG_FILE="$cfg"
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    local calls="$BATS_TEST_TMPDIR/calls"
+
+    run bash -c '
+        script=$1 calls=$2
+        source "$script" --source-only update
+        _load_modules
+        acquire_lock() { :; }
+        _ipset_boot_wait() { :; }
+        _ipset_exists() { [[ $1 == "ru" ]]; }
+        _restore_from_cache() { echo "restore $1" >> "$calls"; return 0; }
+        ipset_update() {
+            echo "update $1" >> "$calls"
+            [[ $1 == "ru" ]]
+        }
+        tproxy_apply() { echo tproxy_apply >> "$calls"; }
+        tunnel_apply() { echo tunnel_apply >> "$calls"; }
+        tproxy_prune() { echo tproxy_prune >> "$calls"; }
+        _routes_cron_sync() { echo routes_cron_sync >> "$calls"; }
+        fwsnap_save() { echo fwsnap_save >> "$calls"; }
+        cmd_update
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$calls"
+
+    assert_equal "$status" 1
+    run cat "$calls"
+    assert_output $'update by\nrestore by\nupdate ru\ntproxy_apply\ntunnel_apply\ntproxy_prune\nroutes_cron_sync\nfwsnap_save'
+}
+
+@test "vpn-director: update exits 0 and logs WARN when downloads succeed but lists are stale" {
+    local data_dir="$BATS_TEST_TMPDIR/data"
+    local dump_dir="$data_dir/ipsets"
+    mkdir -p "$dump_dir"
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 192.0.2.0/24\n' > "$dump_dir/ru.dump"
+    cat > "$dump_dir/state.json" << 'EOF'
+{
+  "version": 1,
+  "countries": {
+    "ru": {
+      "active_source": "loyalsoldier",
+      "last_accepted_at": 1795814400,
+      "address_count": 256,
+      "sources": {
+        "loyalsoldier": {
+          "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "last_changed_at": 1794518400,
+          "last_seen_at": 1795814400,
+          "address_count": 256
+        }
+      }
+    }
+  }
+}
+EOF
+
+    local cfg="$BATS_TEST_TMPDIR/vpn-director.json"
+    jq --arg d "$data_dir" '
+        .data_dir = $d
+        | .tunnel_director.tunnels.wgc1.exclude = []
+        | .xray.exclude_sets = ["ru"]
+    ' "$TEST_ROOT/fixtures/vpn-director.json" > "$cfg"
+    export VPD_CONFIG_FILE="$cfg"
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    export VPD_NOW=1795900800
+    local calls="$BATS_TEST_TMPDIR/calls"
+
+    run bash -c '
+        script=$1 calls=$2
+        source "$script" --source-only update
+        _load_modules
+        acquire_lock() { :; }
+        _ipset_boot_wait() { :; }
+        ipset_update() { echo "update $1" >> "$calls"; return 0; }
+        tproxy_apply() { echo tproxy_apply >> "$calls"; }
+        tunnel_apply() { echo tunnel_apply >> "$calls"; }
+        tproxy_prune() { echo tproxy_prune >> "$calls"; }
+        _routes_cron_sync() { echo routes_cron_sync >> "$calls"; }
+        fwsnap_save() { echo fwsnap_save >> "$calls"; }
+        cmd_update
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$calls"
+
+    assert_success
+    assert_output --partial "WARN"
+    assert_output --partial "country IP lists unchanged for 16d (>14d)"
+}

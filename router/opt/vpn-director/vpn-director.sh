@@ -141,7 +141,7 @@ Examples:
   vpn-director status              # Show all status
   vpn-director apply               # Apply all (ipsets + tunnel + xray)
   vpn-director restart tunnel      # Restart only Tunnel Director
-  vpn-director update              # Update ipsets from IPdeny
+  vpn-director update              # Download fresh country ipsets and reapply
 
 EOF
 }
@@ -188,12 +188,49 @@ _load_modules() {
 ###################################################################################################
 # Helper to ensure ipsets (handles space-separated list)
 ###################################################################################################
+# Under IPSET_FORCE_UPDATE=1 (cmd_update and apply --force), every set is attempted independently
+# so one failing country does not skip remaining sets; when a forced download fails and the kernel
+# set is absent, a cached dump is restored so routing keeps working. Returns 1 if any forced
+# download failed. Without force, restores from cache or downloads and aborts on first missing set.
 _ensure_ipsets() {
-    local set
+    local set rc=0 dump_dir="${IPS_BDR_DIR:-/opt/vpn-director/data}/ipsets"
+    if [[ ${IPSET_FORCE_UPDATE:-0} -eq 1 ]]; then
+        for set in "$@"; do
+            [[ -z $set ]] && continue
+            if ! ipset_update "$set"; then
+                rc=1
+                if ! _ipset_exists "$set"; then
+                    _restore_from_cache "$set" "${dump_dir}/${set}.dump" 0 || true
+                fi
+            fi
+        done
+        return "$rc"
+    fi
     for set in "$@"; do
         [[ -z $set ]] && continue
         ipset_ensure "$set" || return 1
     done
+}
+
+# For cmd_apply: under --force, tolerate a download failure when the set is still loaded in the
+# kernel (either kept from before or restored from cache); abort only if a required set is missing.
+_ensure_ipsets_for_apply() {
+    local set
+    if _ensure_ipsets "$@"; then
+        return 0
+    fi
+    if [[ ${IPSET_FORCE_UPDATE:-0} -eq 1 ]]; then
+        for set in "$@"; do
+            [[ -z $set ]] && continue
+            if ! _ipset_exists "$set"; then
+                log -l ERROR "Required ipset '$set' could not be downloaded or restored from cache"
+                return 1
+            fi
+        done
+        log -l WARN "Forced ipset download failed for one or more sets; continuing apply with cached sets"
+        return 0
+    fi
+    return 1
 }
 
 ###################################################################################################
@@ -352,7 +389,7 @@ cmd_apply() {
             if [[ -n $required_ipsets ]]; then
                 log "Ensuring ipsets: $required_ipsets"
                 # shellcheck disable=SC2086
-                _ensure_ipsets $required_ipsets
+                _ensure_ipsets_for_apply $required_ipsets
             fi
 
             # Make before break, whichever way a client moves. tproxy_apply adds every
@@ -387,7 +424,7 @@ cmd_apply() {
             required_ipsets=$(tunnel_get_required_ipsets)
             if [[ -n $required_ipsets ]]; then
                 # shellcheck disable=SC2086
-                _ensure_ipsets $required_ipsets
+                _ensure_ipsets_for_apply $required_ipsets
             fi
             tunnel_apply
             _routes_cron_sync
@@ -397,7 +434,7 @@ cmd_apply() {
             required_ipsets=$(tproxy_get_required_ipsets)
             if [[ -n $required_ipsets ]]; then
                 # shellcheck disable=SC2086
-                _ensure_ipsets $required_ipsets
+                _ensure_ipsets_for_apply $required_ipsets
             fi
             # No Tunnel Director here, so nothing marks a client moved from Xray to a
             # tunnel: the prune keeps every client the config puts on a tunnel while
@@ -518,25 +555,41 @@ cmd_update() {
     # Wait for network if system just booted (before any downloads)
     _ipset_boot_wait
 
-    local required_ipsets
+    local required_ipsets update_rc=0
     required_ipsets="$(tunnel_get_required_ipsets) $(tproxy_get_required_ipsets)"
     required_ipsets=$(echo $required_ipsets | xargs -n1 | sort -u | xargs)
 
     if [[ -n $required_ipsets ]]; then
         log "Updating ipsets: $required_ipsets"
-        # Force update: download fresh data even if cache exists
+        # Force update: download fresh data even if cache exists; isolate per-country failures
         export IPSET_FORCE_UPDATE=1
         # shellcheck disable=SC2086
-        _ensure_ipsets $required_ipsets
+        _ensure_ipsets $required_ipsets || update_rc=$?
     fi
 
     # Make before break, for the reason spelled out in cmd_apply, and the
-    # snapshot of the rules last, as there.
+    # snapshot of the rules last, as there. Always runs regardless of download failures.
     tproxy_apply
     tunnel_apply
     _prune_keeping "$(tunnel_uncarried)"
     _routes_cron_sync
     fwsnap_save
+
+    if [[ -n $required_ipsets ]]; then
+        local health_out reason
+        # shellcheck disable=SC2086
+        health_out="$(_ipset_health_check "${IPS_BDR_DIR:-/opt/vpn-director/data}/ipsets" "${VPD_NOW:-$(date +%s)}" $required_ipsets || true)"
+        if [[ -n $health_out ]]; then
+            while IFS= read -r reason; do
+                [[ -n $reason ]] && log -l WARN "IPSet health: $reason"
+            done <<< "$health_out"
+        fi
+    fi
+
+    if [[ $update_rc -ne 0 ]]; then
+        log -l WARN "Update completed with ipset download errors"
+        return "$update_rc"
+    fi
 
     log "Update complete"
 }

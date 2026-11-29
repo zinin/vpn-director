@@ -1,0 +1,10 @@
+{
+  "countries": [
+    "ru"
+  ],
+  "initialized": true,
+  "healthy": false,
+  "reasons": [
+    "state.json is unreadable or corrupt"
+  ]
+}

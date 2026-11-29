@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "countries": {
+    "ru": {
+      "active_source": "loyalsoldier",
+      "last_accepted_at": 1795814400,
+      "address_count": 257,
+      "sources": {
+        "loyalsoldier": {
+          "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "last_changed_at": 1794604800,
+          "last_seen_at": 1795814400,
+          "address_count": 257
+        }
+      }
+    },
+    "by": {
+      "active_source": "loyalsoldier",
+      "last_accepted_at": 1795814400,
+      "address_count": 257,
+      "sources": {
+        "loyalsoldier": {
+          "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "last_changed_at": 1794172800,
+          "last_seen_at": 1795814400,
+          "address_count": 257
+        }
+      }
+    }
+  }
+}
