@@ -326,12 +326,16 @@ under_errexit() { ( set -euo pipefail; "$@" ); }
 
 @test "ipset_ensure: returns success for existing ipset" {
     load_ipset_module
+    mkdir -p "${IPS_BDR_DIR}/ipsets"
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 192.0.2.0/24\n' > "${IPS_BDR_DIR}/ipsets/ru.dump"
     run ipset_ensure "ru"
     assert_success
 }
 
 @test "ipset_ensure: normalizes uppercase input" {
     load_ipset_module
+    mkdir -p "${IPS_BDR_DIR}/ipsets"
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 192.0.2.0/24\n' > "${IPS_BDR_DIR}/ipsets/ru.dump"
     run ipset_ensure "RU"
     assert_success
 }
@@ -740,4 +744,158 @@ load_boot_wait() {
 
     [ ! -e "$SLEEP_LOG" ]
     [ ! -e "$VPD_BOOT_WAIT_MARKER" ]
+}
+
+# ============================================================================
+# _ipset_parse_zone - strict IPv4 CIDR parsing with IPv6 skipping
+# ============================================================================
+
+@test "_ipset_parse_zone: keeps valid IPv4 CIDRs, strips comments, CR and blanks, skips IPv6 CIDRs" {
+    load_ipset_module
+    local in_file="$BATS_TEST_TMPDIR/zone.in"
+    local out_file="$BATS_TEST_TMPDIR/zone.out"
+    printf '# header comment\r\n\r\n  192.0.2.0/24  \r\n2001:db8::/32\r\n::ffff:192.0.2.0/120\n# mid comment\n198.51.100.0/25\r\n\n' > "$in_file"
+
+    run _ipset_parse_zone "$in_file" "$out_file"
+    assert_success
+
+    run cat "$out_file"
+    assert_output $'192.0.2.0/24\n198.51.100.0/25'
+}
+
+@test "_ipset_parse_zone: rejects colon-containing error text, HTML, JSON, leading zeros, out-of-range octets, /0, and IPv6-only files" {
+    load_ipset_module
+    local in_file="$BATS_TEST_TMPDIR/bad.in"
+    local out_file="$BATS_TEST_TMPDIR/bad.out"
+
+    local -a bad_bodies=(
+        $'192.0.2.0/24\nError: 503'
+        '{"error": "rate limit"}'
+        $'<!DOCTYPE html>\n<html><head><title>404: Not Found</title></head></html>'
+        '01.2.3.0/24'
+        '256.0.0.1/24'
+        '192.0.2.0/0'
+        '192.0.2.0/33'
+        '192.0.2.1'
+        '2001:db8::/32'
+    )
+
+    local body
+    for body in "${bad_bodies[@]}"; do
+        printf '%s\n' "$body" > "$in_file"
+        rm -f "$out_file"
+        run _ipset_parse_zone "$in_file" "$out_file"
+        assert_equal "$status" 1
+        [ ! -e "$out_file" ]
+    done
+}
+
+# ============================================================================
+# _ipset_analyze_cidrs - canonical merge, unique IPv4 count and SHA-256
+# ============================================================================
+
+@test "_ipset_analyze_cidrs: merges nested and adjacent CIDRs and is order-invariant" {
+    load_ipset_module
+    local file_a="$BATS_TEST_TMPDIR/a.cidr"
+    local file_b="$BATS_TEST_TMPDIR/b.cidr"
+    local file_bare="$BATS_TEST_TMPDIR/bare.cidr"
+    local file_32="$BATS_TEST_TMPDIR/p32.cidr"
+    local file_empty="$BATS_TEST_TMPDIR/empty.cidr"
+
+    printf '192.0.2.0/24\n192.0.2.0/25\n198.51.100.128/25\n198.51.100.0/25\n' > "$file_a"
+    printf '198.51.100.0/24\n192.0.2.0/24\n' > "$file_b"
+    printf '203.0.113.7\n' > "$file_bare"
+    printf '203.0.113.7/32\n' > "$file_32"
+    : > "$file_empty"
+
+    local res_a res_b count_a fp_a count_b fp_b
+    res_a="$(_ipset_analyze_cidrs "$file_a")"
+    res_b="$(_ipset_analyze_cidrs "$file_b")"
+    read -r count_a fp_a <<< "$res_a"
+    read -r count_b fp_b <<< "$res_b"
+
+    assert_equal "$count_a" "512"
+    assert_equal "$count_b" "512"
+    assert_equal "$fp_a" "$fp_b"
+    [[ $fp_a =~ ^[0-9a-f]{64}$ ]]
+
+    local res_bare res_32 count_bare fp_bare count_32 fp_32
+    res_bare="$(_ipset_analyze_cidrs "$file_bare" --allow-bare-ipv4)"
+    res_32="$(_ipset_analyze_cidrs "$file_32")"
+    read -r count_bare fp_bare <<< "$res_bare"
+    read -r count_32 fp_32 <<< "$res_32"
+
+    assert_equal "$count_bare" "1"
+    assert_equal "$fp_bare" "$fp_32"
+
+    run _ipset_analyze_cidrs "$file_empty"
+    assert_failure
+}
+
+# ============================================================================
+# _ipset_validate_dump - verify ipset save dump readability and structure
+# ============================================================================
+
+@test "_ipset_validate_dump: validates create header, add lines (including bare /32), and rejects missing/directory/empty/wrong-set/garbage dumps" {
+    load_ipset_module
+    local good="$BATS_TEST_TMPDIR/ru.dump"
+    cat > "$good" << 'EOF'
+create ru hash:net family inet hashsize 1024 maxelem 1024
+add ru 192.0.2.0/24
+add ru 203.0.113.7
+EOF
+    run _ipset_validate_dump "$good" "ru"
+    assert_success
+
+    # Missing file
+    run _ipset_validate_dump "$BATS_TEST_TMPDIR/missing.dump" "ru"
+    assert_failure
+
+    # Directory at path
+    mkdir -p "$BATS_TEST_TMPDIR/dir.dump"
+    run _ipset_validate_dump "$BATS_TEST_TMPDIR/dir.dump" "ru"
+    assert_failure
+
+    # Empty file
+    : > "$BATS_TEST_TMPDIR/empty.dump"
+    run _ipset_validate_dump "$BATS_TEST_TMPDIR/empty.dump" "ru"
+    assert_failure
+
+    # Create-only (0 adds)
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\n' > "$BATS_TEST_TMPDIR/no_adds.dump"
+    run _ipset_validate_dump "$BATS_TEST_TMPDIR/no_adds.dump" "ru"
+    assert_failure
+
+    # Wrong set name
+    printf 'create us hash:net family inet hashsize 1024 maxelem 1024\nadd us 192.0.2.0/24\n' > "$BATS_TEST_TMPDIR/wrong_set.dump"
+    run _ipset_validate_dump "$BATS_TEST_TMPDIR/wrong_set.dump" "ru"
+    assert_failure
+
+    # Garbage line
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 192.0.2.0/24\nadd ru not-an-ip\n' > "$BATS_TEST_TMPDIR/garbage.dump"
+    run _ipset_validate_dump "$BATS_TEST_TMPDIR/garbage.dump" "ru"
+    assert_failure
+}
+
+# ============================================================================
+# _ipset_check_truncation - 80% threshold safe above 32-bit signed int
+# ============================================================================
+
+@test "_ipset_check_truncation: enforces 80% threshold safely above 32-bit signed int overflow" {
+    load_ipset_module
+
+    run _ipset_check_truncation 1 0
+    assert_success
+
+    run _ipset_check_truncation 36657000 45821247
+    assert_success
+
+    run _ipset_check_truncation 36656997 45821247
+    assert_failure
+
+    run _ipset_check_truncation 80 100
+    assert_success
+
+    run _ipset_check_truncation 79 100
+    assert_failure
 }

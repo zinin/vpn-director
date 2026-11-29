@@ -110,6 +110,9 @@ IPDENY_GITHUB_URL='https://raw.githubusercontent.com/firehol/blocklist-ipsets/ma
 # 3. IPDeny direct (may be blocked in some regions)
 IPDENY_DIRECT_URL='https://www.ipdeny.com/ipblocks/data/aggregated'
 
+# Minimum ratio (%) of unique IPv4 addresses compared to previous accepted list
+IPSET_MIN_ADDRESS_RATIO=80
+
 ###################################################################################################
 # Pure helper functions (defined before --source-only for testability)
 ###################################################################################################
@@ -341,6 +344,287 @@ _print_add_entry() {
 _print_swap_and_destroy() {
     printf 'swap %s %s\n' "$1" "$2"
     printf 'destroy %s\n' "$1"
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_parse_zone - filter comments/blanks/IPv6 and strictly validate IPv4 CIDRs
+# -------------------------------------------------------------------------------------------------
+# Args:
+#   $1 - raw input file
+#   $2 - output file receiving clean IPv4 CIDR lines (one per line)
+# Returns:
+#   0 on valid non-empty IPv4 CIDR list, 1 on empty or invalid input
+# -------------------------------------------------------------------------------------------------
+_ipset_parse_zone() {
+    local in_file="${1:-}" out_file="${2:-}"
+
+    if [[ -z $in_file || -z $out_file || ! -f $in_file || ! -r $in_file ]]; then
+        [[ -n $out_file ]] && rm -f "$out_file"
+        return 1
+    fi
+
+    if ! awk '
+        function is_ipv4(s, allow_bare,    parts, n, pstr, p, oct, m, i, v) {
+            n = split(s, parts, "/")
+            if (n == 1) {
+                if (!allow_bare) return 0
+            } else if (n == 2) {
+                pstr = parts[2]
+                if (pstr !~ /^([1-9]|[12][0-9]|3[0-2])$/) return 0
+                p = pstr + 0
+                if (p < 1 || p > 32) return 0
+            } else {
+                return 0
+            }
+            m = split(parts[1], oct, ".")
+            if (m != 4) return 0
+            for (i = 1; i <= 4; i++) {
+                if (oct[i] !~ /^(0|[1-9][0-9]*)$/) return 0
+                v = oct[i] + 0
+                if (v < 0 || v > 255) return 0
+            }
+            return 1
+        }
+        function is_ipv6(s,    parts, n, pstr, p, addr, segs, m, i, last) {
+            n = split(s, parts, "/")
+            if (n > 2) return 0
+            if (n == 2) {
+                pstr = parts[2]
+                if (pstr !~ /^(0|[1-9][0-9]*)$/) return 0
+                p = pstr + 0
+                if (p < 0 || p > 128) return 0
+            }
+            addr = parts[1]
+            if (addr !~ /^[0-9A-Fa-f:.]+$/) return 0
+            if (index(addr, ":::") > 0) return 0
+            m = split(addr, segs, ":")
+            if (m < 3) return 0
+            last = m
+            if (index(addr, ".") > 0) {
+                if (!is_ipv4(segs[m], 1)) return 0
+                last = m - 1
+            }
+            for (i = 1; i <= last; i++) {
+                if (segs[i] !~ /^[0-9A-Fa-f]{0,4}$/) return 0
+            }
+            return 1
+        }
+        {
+            gsub(/\r/, "")
+            sub(/^[ \t]+/, "")
+            sub(/[ \t]+$/, "")
+            if ($0 == "" || $0 ~ /^#/) next
+            if (index($0, ":") > 0) {
+                if (is_ipv6($0)) next
+                bad = 1
+                exit 1
+            }
+            if (is_ipv4($0, 0)) {
+                print $0
+                cnt++
+                next
+            }
+            bad = 1
+            exit 1
+        }
+        END {
+            if (bad || cnt < 1) exit 1
+        }
+    ' "$in_file" > "$out_file"; then
+        rm -f "$out_file"
+        return 1
+    fi
+
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_analyze_cidrs - canonical merge, unique IPv4 address count and SHA-256 fingerprint
+# -------------------------------------------------------------------------------------------------
+# Args:
+#   $1 - file containing IPv4 CIDRs (one per line)
+#   $2 - optional "--allow-bare-ipv4" (treats bare a.b.c.d as /32, for ipset save dumps)
+# Output (stdout):
+#   "<unique_ipv4_count> <64-char-sha256>"
+# Returns:
+#   0 on success, 1 on empty or invalid input
+# -------------------------------------------------------------------------------------------------
+_ipset_analyze_cidrs() {
+    local cidr_file="${1:-}" allow_bare=0
+    [[ ${2:-} == "--allow-bare-ipv4" ]] && allow_bare=1
+
+    if [[ -z $cidr_file || ! -f $cidr_file || ! -r $cidr_file || ! -s $cidr_file ]]; then
+        return 1
+    fi
+
+    local intervals_tmp merged_tmp total fp
+    intervals_tmp=$(tmp_file)
+    merged_tmp=$(tmp_file)
+
+    if ! awk -v allow_bare="$allow_bare" '
+        BEGIN {
+            pow2[0] = 1
+            for (i = 1; i <= 32; i++) pow2[i] = pow2[i - 1] * 2
+        }
+        {
+            gsub(/\r/, "")
+            sub(/^[ \t]+/, "")
+            sub(/[ \t]+$/, "")
+            if ($0 == "") next
+            n = split($0, parts, "/")
+            if (n == 1) {
+                if (!allow_bare) { bad = 1; exit 1 }
+                p = 32
+            } else if (n == 2) {
+                if (parts[2] !~ /^([1-9]|[12][0-9]|3[0-2])$/) { bad = 1; exit 1 }
+                p = parts[2] + 0
+            } else {
+                bad = 1; exit 1
+            }
+            m = split(parts[1], oct, ".")
+            if (m != 4) { bad = 1; exit 1 }
+            ip = 0
+            for (i = 1; i <= 4; i++) {
+                if (oct[i] !~ /^(0|[1-9][0-9]*)$/) { bad = 1; exit 1 }
+                v = oct[i] + 0
+                if (v < 0 || v > 255) { bad = 1; exit 1 }
+                ip = ip * 256 + v
+            }
+            size = pow2[32 - p]
+            start = int(ip / size) * size
+            end = start + size - 1
+            printf "%010.0f %010.0f\n", start, end
+            cnt++
+        }
+        END {
+            if (bad || cnt < 1) exit 1
+        }
+    ' "$cidr_file" > "$intervals_tmp"; then
+        rm -f "$intervals_tmp" "$merged_tmp"
+        return 1
+    fi
+
+    if ! total=$(LC_ALL=C sort "$intervals_tmp" | awk -v out="$merged_tmp" '
+        {
+            s = $1 + 0
+            e = $2 + 0
+            if (!have) {
+                cur_s = s
+                cur_e = e
+                have = 1
+            } else if (s <= cur_e + 1) {
+                if (e > cur_e) cur_e = e
+            } else {
+                printf "%.0f %.0f\n", cur_s, cur_e > out
+                total += (cur_e - cur_s + 1)
+                cur_s = s
+                cur_e = e
+            }
+        }
+        END {
+            if (!have) exit 1
+            printf "%.0f %.0f\n", cur_s, cur_e > out
+            close(out)
+            total += (cur_e - cur_s + 1)
+            printf "%.0f\n", total
+        }
+    '); then
+        rm -f "$intervals_tmp" "$merged_tmp"
+        return 1
+    fi
+
+    if ! fp=$(compute_hash "$merged_tmp"); then
+        rm -f "$intervals_tmp" "$merged_tmp"
+        return 1
+    fi
+
+    rm -f "$intervals_tmp" "$merged_tmp"
+    printf '%s %s\n' "$total" "$fp"
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_validate_dump - verify an ipset save dump is readable and structurally valid
+# -------------------------------------------------------------------------------------------------
+# Args:
+#   $1 - dump file path
+#   $2 - expected ipset name
+# Returns:
+#   0 if regular readable non-empty file starting with "create <set_name> " and followed solely
+#     by valid "add <set_name> <ipv4-or-cidr>" lines (at least one add), else 1
+# -------------------------------------------------------------------------------------------------
+_ipset_validate_dump() {
+    local dump_file="${1:-}" set_name="${2:-}"
+
+    if [[ -z $dump_file || -z $set_name || ! -f $dump_file || -d $dump_file || ! -r $dump_file || ! -s $dump_file ]]; then
+        return 1
+    fi
+
+    awk -v set_name="$set_name" '
+        function is_ipv4(s,    parts, n, pstr, p, oct, m, i, v) {
+            n = split(s, parts, "/")
+            if (n == 1) {
+                # bare IPv4 (/32) as emitted by ipset save
+            } else if (n == 2) {
+                pstr = parts[2]
+                if (pstr !~ /^([1-9]|[12][0-9]|3[0-2])$/) return 0
+                p = pstr + 0
+                if (p < 1 || p > 32) return 0
+            } else {
+                return 0
+            }
+            m = split(parts[1], oct, ".")
+            if (m != 4) return 0
+            for (i = 1; i <= 4; i++) {
+                if (oct[i] !~ /^(0|[1-9][0-9]*)$/) return 0
+                v = oct[i] + 0
+                if (v < 0 || v > 255) return 0
+            }
+            return 1
+        }
+        {
+            gsub(/\r/, "")
+            if (NR == 1) {
+                if (index($0, "create " set_name " ") != 1) {
+                    bad = 1
+                    exit 1
+                }
+                next
+            }
+            if ($0 == "") next
+            if (NF != 3 || $1 != "add" || $2 != set_name || !is_ipv4($3)) {
+                bad = 1
+                exit 1
+            }
+            adds++
+        }
+        END {
+            if (bad || adds < 1) exit 1
+        }
+    ' "$dump_file"
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_check_truncation - check new address count meets IPSET_MIN_ADDRESS_RATIO% of previous
+# -------------------------------------------------------------------------------------------------
+# Uses POSIX awk (53-bit exact integers) so counts * 100 never overflow 32-bit signed integers.
+# Args:
+#   $1 - new unique IPv4 address count
+#   $2 - previous unique IPv4 address count (<= 0 disables check)
+# Returns:
+#   0 if accepted, 1 if truncated
+# -------------------------------------------------------------------------------------------------
+_ipset_check_truncation() {
+    local new_count="${1:-}" prev_count="${2:-0}"
+
+    [[ $new_count =~ ^[0-9]+$ && $prev_count =~ ^[0-9]+$ ]] || return 1
+
+    awk -v n="$new_count" -v p="$prev_count" -v r="${IPSET_MIN_ADDRESS_RATIO:-80}" '
+        BEGIN {
+            if (p <= 0) exit 0
+            exit (n * 100 >= p * r) ? 0 : 1
+        }
+    '
 }
 
 # -------------------------------------------------------------------------------------------------
