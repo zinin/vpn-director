@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 
 # test/integration/ipset_sources.bats
-# Integration tests to verify IPSet source availability
+# Integration tests to verify IPSet source availability and full parse
 # These tests require network connectivity
 
 load '../test_helper'
@@ -14,70 +14,70 @@ setup() {
 }
 
 # ============================================================================
-# GeoLite2 via GitHub
+# Loyalsoldier/geoip via GitHub raw
 # ============================================================================
 
-@test "geolite2-github: ru zone is downloadable" {
+@test "loyalsoldier-raw: ru zone is downloadable" {
     run curl -sS --max-time 30 -o /dev/null -w "%{http_code}" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/geolite2_country/country_ru.netset"
+        "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/ru.txt"
     assert_success
     assert_output "200"
 }
 
-@test "geolite2-github: ru zone has valid CIDR format" {
-    local tmp="/tmp/bats_geolite2_ru.txt"
-    run curl -sS --max-time 30 -o "$tmp" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/geolite2_country/country_ru.netset"
+@test "loyalsoldier-raw: ru zone parses cleanly through _ipset_parse_zone (strips IPv6)" {
+    load_ipset_module
+    local raw="$BATS_TEST_TMPDIR/loyalsoldier_raw_ru.txt"
+    local parsed="$BATS_TEST_TMPDIR/loyalsoldier_raw_ru.v4"
+    run curl -fsSL --max-time 30 -o "$raw" \
+        "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/ru.txt"
     assert_success
 
-    # First non-comment line should be CIDR
-    run bash -c "grep -v '^#' '$tmp' | head -1 | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+'"
+    run _ipset_parse_zone "$raw" "$parsed"
     assert_success
-
-    rm -f "$tmp"
+    [ -s "$parsed" ]
+    run grep ':' "$parsed"
+    assert_failure
 }
 
-@test "geolite2-github: us zone is downloadable" {
+@test "loyalsoldier-raw: us zone is downloadable" {
     run curl -sS --max-time 30 -o /dev/null -w "%{http_code}" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/geolite2_country/country_us.netset"
+        "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/us.txt"
     assert_success
     assert_output "200"
 }
 
 # ============================================================================
-# IPDeny via GitHub
+# Loyalsoldier/geoip via jsDelivr CDN
 # ============================================================================
 
-@test "ipdeny-github: ru zone is downloadable" {
-    run curl -sS --max-time 30 -o /dev/null -w "%{http_code}" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/ipdeny_country/id_country_ru.netset"
-    assert_success
-    assert_output "200"
-}
-
-@test "ipdeny-github: ru zone has valid CIDR format" {
-    local tmp="/tmp/bats_ipdeny_gh_ru.txt"
-    run curl -sS --max-time 30 -o "$tmp" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/ipdeny_country/id_country_ru.netset"
+@test "loyalsoldier-jsdelivr: ru zone is downloadable and parses cleanly" {
+    load_ipset_module
+    local raw="$BATS_TEST_TMPDIR/loyalsoldier_cdn_ru.txt"
+    local parsed="$BATS_TEST_TMPDIR/loyalsoldier_cdn_ru.v4"
+    run curl -fsSL --max-time 30 -o "$raw" \
+        "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/ru.txt"
     assert_success
 
-    run bash -c "grep -v '^#' '$tmp' | head -1 | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+'"
+    run _ipset_parse_zone "$raw" "$parsed"
     assert_success
-
-    rm -f "$tmp"
+    [ -s "$parsed" ]
+    run grep ':' "$parsed"
+    assert_failure
 }
 
 # ============================================================================
-# IPDeny direct (may be blocked - use skip instead of fail)
+# ipverse/geo-ip-blocks via GitHub
 # ============================================================================
 
-@test "ipdeny-direct: ru zone availability check" {
-    run curl -sS --max-time 30 -o /dev/null -w "%{http_code}" \
-        "https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone"
+@test "ipverse: ru zone is downloadable and parses cleanly" {
+    load_ipset_module
+    local raw="$BATS_TEST_TMPDIR/ipverse_ru.txt"
+    local parsed="$BATS_TEST_TMPDIR/ipverse_ru.v4"
+    run curl -fsSL --max-time 30 -o "$raw" \
+        "https://raw.githubusercontent.com/ipverse/geo-ip-blocks/master/country/ru/ru-ipv4.txt"
+    assert_success
 
-    if [[ "$output" != "200" ]]; then
-        skip "ipdeny.com not reachable (may be blocked) - status: $output"
-    fi
-
-    assert_output "200"
+    run _ipset_parse_zone "$raw" "$parsed"
+    assert_success
+    [ -s "$parsed" ]
 }

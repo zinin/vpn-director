@@ -899,3 +899,234 @@ EOF
     run _ipset_check_truncation 79 100
     assert_failure
 }
+
+# ============================================================================
+# Task 2: Source URLs, truncation guard, state.json, atomic dump
+# ============================================================================
+
+@test "source URLs: Loyalsoldier raw, Loyalsoldier jsDelivr, ipverse set; FireHOL and ipdeny removed" {
+    load_ipset_module
+    assert_equal "$LOYALSOLDIER_RAW_URL" "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text"
+    assert_equal "$LOYALSOLDIER_JSDELIVR_URL" "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text"
+    assert_equal "$IPVERSE_GITHUB_URL" "https://raw.githubusercontent.com/ipverse/geo-ip-blocks/master/country"
+    [ -z "${GEOLITE2_GITHUB_URL:-}" ]
+    [ -z "${IPDENY_GITHUB_URL:-}" ]
+    [ -z "${IPDENY_DIRECT_URL:-}" ]
+}
+
+@test "_download_zone_multi_source: tries loyalsoldier raw, then jsDelivr (logical source loyalsoldier), then ipverse" {
+    load_ipset_module
+    local dest="$BATS_TEST_TMPDIR/zone.out"
+    local urls_log="$BATS_TEST_TMPDIR/urls.log"
+
+    # Case 1: raw fails, jsDelivr succeeds -> logical source is "loyalsoldier"
+    : > "$urls_log"
+    download_file() {
+        printf '%s\n' "$1" >> "$urls_log"
+        if [[ $1 == *"cdn.jsdelivr.net"* ]]; then
+            printf '192.0.2.0/24\n2001:db8::/32\n' > "$2"
+            return 0
+        fi
+        return 1
+    }
+    _try_manual_fallback() { return 1; }
+
+    _download_zone_multi_source "ru" "$dest"
+    assert_equal "$_IPSET_LAST_SOURCE" "loyalsoldier"
+    assert_equal "$_IPSET_LAST_ADDR_COUNT" "256"
+    [[ $_IPSET_LAST_FINGERPRINT =~ ^[0-9a-f]{64}$ ]]
+    run cat "$urls_log"
+    assert_output $'https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/ru.txt\nhttps://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/ru.txt'
+
+    # Case 2: both Loyalsoldier URLs fail, ipverse succeeds -> logical source is "ipverse"
+    : > "$urls_log"
+    download_file() {
+        printf '%s\n' "$1" >> "$urls_log"
+        if [[ $1 == *"ipverse/geo-ip-blocks"* ]]; then
+            printf '# ipverse header\n198.51.100.0/24\n' > "$2"
+            return 0
+        fi
+        return 1
+    }
+
+    _download_zone_multi_source "ru" "$dest"
+    assert_equal "$_IPSET_LAST_SOURCE" "ipverse"
+    assert_equal "$_IPSET_LAST_ADDR_COUNT" "256"
+    run cat "$urls_log"
+    assert_output $'https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/ru.txt\nhttps://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/ru.txt\nhttps://raw.githubusercontent.com/ipverse/geo-ip-blocks/master/country/ru/ru-ipv4.txt'
+}
+
+@test "_download_zone_multi_source: rejects truncated automatic source (<80%) against state.json and legacy dump with bare /32" {
+    load_ipset_module
+    local dump_dir="$BATS_TEST_TMPDIR/ipsets"
+    local dest="$BATS_TEST_TMPDIR/zone.out"
+    mkdir -p "$dump_dir"
+
+    # Legacy dump only (no state.json): 1024 + 1 = 1025 unique IPv4 addresses (including bare /32)
+    cat > "$dump_dir/ru.dump" << 'EOF'
+create ru hash:net family inet hashsize 1024 maxelem 1024
+add ru 192.0.2.0/24
+add ru 198.51.100.0/24
+add ru 203.0.113.0/24
+add ru 192.0.3.0/24
+add ru 203.0.114.7
+EOF
+
+    run _ipset_prev_address_count "ru" "$dump_dir"
+    assert_success
+    assert_output "1025"
+
+    # Loyalsoldier raw returns 512 addresses (50% < 80% -> rejected), jsDelivr fails, ipverse returns 1024 (~99.9% -> accepted)
+    download_file() {
+        if [[ $1 == *"raw.githubusercontent.com/Loyalsoldier"* ]]; then
+            printf '192.0.2.0/24\n198.51.100.0/24\n' > "$2"
+            return 0
+        elif [[ $1 == *"ipverse/geo-ip-blocks"* ]]; then
+            printf '192.0.2.0/24\n198.51.100.0/24\n203.0.113.0/24\n192.0.3.0/24\n' > "$2"
+            return 0
+        fi
+        return 1
+    }
+    _try_manual_fallback() { return 1; }
+
+    _download_zone_multi_source "ru" "$dest" "$dump_dir"
+    assert_equal "$_IPSET_LAST_SOURCE" "ipverse"
+    assert_equal "$_IPSET_LAST_ADDR_COUNT" "1024"
+    run grep -c "WARN" "$LOG_FILE"
+    [ "$output" -ge 1 ]
+}
+
+@test "_download_zone_multi_source: manual fallback filters IPv6, rejects invalid text, warns but accepts below 80%" {
+    load_ipset_module
+    local dump_dir="$BATS_TEST_TMPDIR/ipsets"
+    local dest="$BATS_TEST_TMPDIR/zone.out"
+    mkdir -p "$dump_dir"
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 192.0.2.0/22\n' > "$dump_dir/ru.dump"
+
+    download_file() { return 1; }
+
+    # Simulate interactive manual fallback accepting a valid file containing IPv6 + 256 IPv4 (<80% of 1024)
+    _try_manual_fallback() {
+        local cc="$1" out="$2"
+        local raw="$BATS_TEST_TMPDIR/manual.raw"
+        printf '# manual\n2001:db8::/32\n192.0.2.0/24\n' > "$raw"
+        _ipset_parse_zone "$raw" "$out"
+    }
+
+    _download_zone_multi_source "ru" "$dest" "$dump_dir"
+    assert_equal "$_IPSET_LAST_SOURCE" "manual"
+    assert_equal "$_IPSET_LAST_ADDR_COUNT" "256"
+    run grep -c "WARN" "$LOG_FILE"
+    [ "$output" -ge 1 ]
+    run cat "$dest"
+    assert_output "192.0.2.0/24"
+}
+
+@test "_ipset_state_update: writes version-1 JSON atomically, tracks per-source history across switches, recovers from corrupt file" {
+    load_ipset_module
+    local dump_dir="$BATS_TEST_TMPDIR/ipsets"
+    mkdir -p "$dump_dir"
+    local fp1="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    local fp2="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    local fp3="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+    # Initial write for ru (loyalsoldier) at t=1000
+    _ipset_state_update "$dump_dir" "ru" "loyalsoldier" "$fp1" 1000 1000
+    [ -f "$dump_dir/state.json" ]
+    run stat -c %a "$dump_dir/state.json"
+    assert_output "644"
+    assert_equal "$(jq -r '.version' "$dump_dir/state.json")" "1"
+    assert_equal "$(jq -r '.countries.ru.active_source' "$dump_dir/state.json")" "loyalsoldier"
+    assert_equal "$(jq -r '.countries.ru.last_accepted_at' "$dump_dir/state.json")" "1000"
+    assert_equal "$(jq -r '.countries.ru.sources.loyalsoldier.last_changed_at' "$dump_dir/state.json")" "1000"
+
+    # Same fingerprint at t=2000 -> last_changed_at preserved (1000), last_accepted_at/last_seen_at updated (2000)
+    _ipset_state_update "$dump_dir" "ru" "loyalsoldier" "$fp1" 1000 2000
+    assert_equal "$(jq -r '.countries.ru.last_accepted_at' "$dump_dir/state.json")" "2000"
+    assert_equal "$(jq -r '.countries.ru.sources.loyalsoldier.last_seen_at' "$dump_dir/state.json")" "2000"
+    assert_equal "$(jq -r '.countries.ru.sources.loyalsoldier.last_changed_at' "$dump_dir/state.json")" "1000"
+
+    # Add second country by at t=2500 -> ru preserved
+    _ipset_state_update "$dump_dir" "by" "loyalsoldier" "$fp3" 500 2500
+    assert_equal "$(jq -r '.countries.by.address_count' "$dump_dir/state.json")" "500"
+    assert_equal "$(jq -r '.countries.ru.sources.loyalsoldier.last_changed_at' "$dump_dir/state.json")" "1000"
+
+    # Switch ru to ipverse at t=3000, then back to loyalsoldier with SAME fp1 at t=4000 -> loyalsoldier last_changed_at stays 1000!
+    _ipset_state_update "$dump_dir" "ru" "ipverse" "$fp2" 1010 3000
+    assert_equal "$(jq -r '.countries.ru.active_source' "$dump_dir/state.json")" "ipverse"
+    assert_equal "$(jq -r '.countries.ru.sources.ipverse.last_changed_at' "$dump_dir/state.json")" "3000"
+    assert_equal "$(jq -r '.countries.ru.sources.loyalsoldier.last_changed_at' "$dump_dir/state.json")" "1000"
+
+    _ipset_state_update "$dump_dir" "ru" "loyalsoldier" "$fp1" 1000 4000
+    assert_equal "$(jq -r '.countries.ru.active_source' "$dump_dir/state.json")" "loyalsoldier"
+    assert_equal "$(jq -r '.countries.ru.sources.loyalsoldier.last_changed_at' "$dump_dir/state.json")" "1000"
+    assert_equal "$(jq -r '.countries.ru.sources.loyalsoldier.last_seen_at' "$dump_dir/state.json")" "4000"
+
+    # Fingerprint changes for loyalsoldier at t=5000 -> last_changed_at updates to 5000
+    _ipset_state_update "$dump_dir" "ru" "loyalsoldier" "$fp2" 1020 5000
+    assert_equal "$(jq -r '.countries.ru.sources.loyalsoldier.last_changed_at' "$dump_dir/state.json")" "5000"
+
+    # Corrupt state.json -> logs WARN and recovers cleanly
+    printf '{corrupt' > "$dump_dir/state.json"
+    _ipset_state_update "$dump_dir" "ru" "loyalsoldier" "$fp1" 1000 6000
+    assert_equal "$(jq -r '.version' "$dump_dir/state.json")" "1"
+    assert_equal "$(jq -r '.countries.ru.last_accepted_at' "$dump_dir/state.json")" "6000"
+    run grep -c "WARN" "$LOG_FILE"
+    [ "$output" -ge 1 ]
+}
+
+@test "_build_country_ipset: atomically writes dump (0644) and state.json; keeps previous dump/state on failure; cache restore does not touch state.json" {
+    load_ipset_module
+    local dump_dir="$BATS_TEST_TMPDIR/ipsets"
+    mkdir -p "$dump_dir"
+    export VPD_NOW=1795900800
+
+    download_file() {
+        printf '192.0.2.0/24\n2001:db8::/32\n' > "$2"
+        return 0
+    }
+    _try_manual_fallback() { return 1; }
+
+    run _build_country_ipset "ru" "$dump_dir"
+    assert_success
+    [ -f "$dump_dir/ru.dump" ]
+    [ -f "$dump_dir/state.json" ]
+    run stat -c %a "$dump_dir/ru.dump"
+    assert_output "644"
+    assert_equal "$(jq -r '.countries.ru.active_source' "$dump_dir/state.json")" "loyalsoldier"
+    assert_equal "$(jq -r '.countries.ru.last_accepted_at' "$dump_dir/state.json")" "1795900800"
+
+    local orig_dump orig_state
+    orig_dump="$(cat "$dump_dir/ru.dump")"
+    orig_state="$(cat "$dump_dir/state.json")"
+
+    # Failed download leaves previous dump and state.json intact
+    export VPD_NOW=1795999999
+    download_file() { return 1; }
+    run _build_country_ipset "ru" "$dump_dir"
+    assert_failure
+    assert_equal "$(cat "$dump_dir/ru.dump")" "$orig_dump"
+    assert_equal "$(cat "$dump_dir/state.json")" "$orig_state"
+
+    # Failed ipset save (returns empty/invalid output) leaves previous dump and state.json intact
+    download_file() {
+        printf '192.0.2.0/24\n' > "$2"
+        return 0
+    }
+    ipset() {
+        if [[ $1 == "save" ]]; then
+            return 1
+        fi
+        command ipset "$@"
+    }
+    run _build_country_ipset "ru" "$dump_dir"
+    assert_failure
+    assert_equal "$(cat "$dump_dir/ru.dump")" "$orig_dump"
+    assert_equal "$(cat "$dump_dir/state.json")" "$orig_state"
+    unset -f ipset
+
+    # _restore_from_cache must NOT modify state.json
+    run _restore_from_cache "ru" "$dump_dir/ru.dump" 0
+    assert_success
+    assert_equal "$(cat "$dump_dir/state.json")" "$orig_state"
+}

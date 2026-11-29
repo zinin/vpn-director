@@ -103,15 +103,20 @@ um us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw
 '
 
 # Source URLs for country zone files (priority order)
-# 1. GeoLite2 via FireHOL GitHub (most accurate)
-GEOLITE2_GITHUB_URL='https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/geolite2_country'
-# 2. IPDeny via FireHOL GitHub (mirror, not blocked)
-IPDENY_GITHUB_URL='https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/ipdeny_country'
-# 3. IPDeny direct (may be blocked in some regions)
-IPDENY_DIRECT_URL='https://www.ipdeny.com/ipblocks/data/aggregated'
+# 1. Loyalsoldier/geoip via GitHub (MaxMind GeoLite2, weekly)
+LOYALSOLDIER_RAW_URL='https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text'
+# 2. Loyalsoldier/geoip via jsDelivr CDN (mirror of the same release)
+LOYALSOLDIER_JSDELIVR_URL='https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text'
+# 3. ipverse/geo-ip-blocks via GitHub (RIR blocks, daily)
+IPVERSE_GITHUB_URL='https://raw.githubusercontent.com/ipverse/geo-ip-blocks/master/country'
 
 # Minimum ratio (%) of unique IPv4 addresses compared to previous accepted list
 IPSET_MIN_ADDRESS_RATIO=80
+
+# Result metadata populated by _download_zone_multi_source on success
+_IPSET_LAST_SOURCE=""
+_IPSET_LAST_FINGERPRINT=""
+_IPSET_LAST_ADDR_COUNT=""
 
 ###################################################################################################
 # Pure helper functions (defined before --source-only for testability)
@@ -628,7 +633,130 @@ _ipset_check_truncation() {
 }
 
 # -------------------------------------------------------------------------------------------------
-# _try_download_zone - download zone file from URL, filter comments, validate CIDR format
+# _ipset_prev_address_count - baseline unique IPv4 address count for truncation guard
+# -------------------------------------------------------------------------------------------------
+# Reads state.json first; falls back to existing valid <cc>.dump (upgrade path before first
+# state.json write). Prints 0 when no baseline exists.
+# -------------------------------------------------------------------------------------------------
+_ipset_prev_address_count() {
+    local cc="${1:-}" dump_dir="${2:-}"
+    local state_file="${dump_dir}/state.json" dump="${dump_dir}/${cc}.dump"
+    local val=""
+
+    if [[ -n $dump_dir && -f $state_file && ! -d $state_file && -r $state_file ]]; then
+        val=$(jq -r --arg cc "$cc" '
+            if type == "object" and .version == 1
+               and (.countries | type) == "object"
+               and (.countries[$cc] | type) == "object"
+               and (.countries[$cc].address_count | type) == "number"
+               and .countries[$cc].address_count > 0
+               and (.countries[$cc].address_count | floor) == .countries[$cc].address_count
+            then (.countries[$cc].address_count | tostring)
+            else empty end
+        ' "$state_file" 2>/dev/null || true)
+        if [[ $val =~ ^[1-9][0-9]*$ ]]; then
+            printf '%s\n' "$val"
+            return 0
+        fi
+    fi
+
+    if [[ -n $dump_dir ]] && _ipset_validate_dump "$dump" "$cc"; then
+        local cidrs_tmp res
+        cidrs_tmp=$(tmp_file)
+        awk 'NR > 1 && $1 == "add" { print $3 }' "$dump" > "$cidrs_tmp" || true
+        if res=$(_ipset_analyze_cidrs "$cidrs_tmp" --allow-bare-ipv4); then
+            rm -f "$cidrs_tmp"
+            printf '%s\n' "${res%% *}"
+            return 0
+        fi
+        rm -f "$cidrs_tmp"
+    fi
+
+    printf '0\n'
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_state_update - atomically update <dump_dir>/state.json with accepted download metadata
+# -------------------------------------------------------------------------------------------------
+# Args:
+#   $1 - dump directory (<data_dir>/ipsets)
+#   $2 - country code
+#   $3 - logical source ID (loyalsoldier | ipverse | manual)
+#   $4 - 64-char SHA-256 fingerprint of merged IPv4 intervals
+#   $5 - unique IPv4 address count
+#   $6 - optional unix timestamp (defaults to VPD_NOW or date +%s)
+# -------------------------------------------------------------------------------------------------
+_ipset_state_update() {
+    local dump_dir="${1:-}" cc="${2:-}" src="${3:-}" fp="${4:-}" count="${5:-}"
+    local now="${6:-${VPD_NOW:-$(date +%s)}}"
+    local state_file="${dump_dir}/state.json"
+    local base_json='{"version":1,"countries":{}}' tmp_state
+
+    [[ -n $dump_dir && -n $cc && -n $src && -n $fp ]] || return 1
+    [[ $count =~ ^[0-9]+$ && $now =~ ^[0-9]+$ ]] || return 1
+
+    mkdir -p "$dump_dir"
+
+    if [[ -e $state_file || -L $state_file ]]; then
+        if [[ -f $state_file && ! -d $state_file && -r $state_file ]] &&
+           jq -e 'type == "object" and .version == 1 and (.countries | type) == "object"' "$state_file" >/dev/null 2>&1; then
+            base_json=$(cat "$state_file")
+        else
+            log -l WARN "IPSet state file $state_file is unreadable or corrupt; reinitializing"
+        fi
+    fi
+
+    if ! tmp_state=$(mktemp "${dump_dir}/.state.json.XXXXXX"); then
+        log -l ERROR "Failed to create temp state file in $dump_dir"
+        return 1
+    fi
+
+    if ! printf '%s\n' "$base_json" | jq \
+        --arg cc "$cc" \
+        --arg src "$src" \
+        --arg fp "$fp" \
+        --argjson count "$count" \
+        --argjson now "$now" '
+        .version = 1
+        | .countries = (if (.countries | type) == "object" then .countries else {} end)
+        | (if (.countries[$cc] | type) == "object" then .countries[$cc] else {} end) as $cobj
+        | (if ($cobj.sources | type) == "object" then $cobj.sources else {} end) as $srcs
+        | (if ($srcs[$src] | type) == "object" then $srcs[$src] else {} end) as $prev
+        | (if $prev.fingerprint == $fp
+              and ($prev.last_changed_at | type) == "number"
+              and $prev.last_changed_at > 0
+              and ($prev.last_changed_at | floor) == $prev.last_changed_at
+           then $prev.last_changed_at
+           else $now end) as $changed_at
+        | .countries[$cc] = ($cobj + {
+            active_source: $src,
+            last_accepted_at: $now,
+            address_count: $count,
+            sources: ($srcs + {
+              ($src): {
+                fingerprint: $fp,
+                last_changed_at: $changed_at,
+                last_seen_at: $now,
+                address_count: $count
+              }
+            })
+          })
+    ' > "$tmp_state"; then
+        rm -f "$tmp_state"
+        return 1
+    fi
+
+    if ! chmod 644 "$tmp_state" || ! mv -f "$tmp_state" "$state_file"; then
+        rm -f "$tmp_state"
+        return 1
+    fi
+
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# _try_download_zone - download zone file from URL, filter comments/IPv6, validate IPv4 CIDRs
 # -------------------------------------------------------------------------------------------------
 # Args:
 #   $1 - URL to download from
@@ -646,18 +774,13 @@ _try_download_zone() {
         return 1
     fi
 
-    # Filter comments and empty lines (|| true prevents exit under set -e if all lines filtered)
-    grep -v '^#' "$tmp_file" 2>/dev/null | grep -v '^[[:space:]]*$' > "${tmp_file}.filtered" || true
-    mv "${tmp_file}.filtered" "$tmp_file"
-
-    # Validate: file must be non-empty and first line must be CIDR format
-    if [[ ! -s "$tmp_file" ]] || ! head -1 "$tmp_file" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+'; then
+    if ! _ipset_parse_zone "$tmp_file" "$dest"; then
         log -l DEBUG "Invalid CIDR format from $url"
         rm -f "$tmp_file"
         return 1
     fi
 
-    mv "$tmp_file" "$dest"
+    rm -f "$tmp_file"
     return 0
 }
 
@@ -684,9 +807,7 @@ _try_manual_fallback() {
     read -r
 
     if [[ -f "$fallback_path" ]]; then
-        # Filter comments and validate (|| true prevents exit under set -e)
-        grep -v '^#' "$fallback_path" 2>/dev/null | grep -v '^[[:space:]]*$' > "$dest" || true
-        if [[ -s "$dest" ]] && head -1 "$dest" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+'; then
+        if _ipset_parse_zone "$fallback_path" "$dest"; then
             log "Using manually provided zone for '$cc'"
             return 0
         fi
@@ -701,53 +822,80 @@ _try_manual_fallback() {
 # _download_zone_multi_source - download zone file trying multiple sources
 # -------------------------------------------------------------------------------------------------
 # Tries sources in priority order:
-#   1. GeoLite2 via GitHub (most accurate)
-#   2. IPDeny via GitHub (mirror)
-#   3. IPDeny direct (may be blocked)
-#   4. Manual fallback (interactive only)
+#   1. Loyalsoldier/geoip via GitHub raw (logical source: loyalsoldier)
+#   2. Loyalsoldier/geoip via jsDelivr CDN (logical source: loyalsoldier)
+#   3. ipverse/geo-ip-blocks via GitHub (logical source: ipverse)
+#   4. Manual fallback (interactive only; logical source: manual)
 #
 # Args:
 #   $1 - country code (2-letter ISO)
 #   $2 - destination file path
+#   $3 - optional dump directory (enables 80% truncation guard against previous baseline)
+# Side effects on success:
+#   Sets _IPSET_LAST_SOURCE, _IPSET_LAST_FINGERPRINT, _IPSET_LAST_ADDR_COUNT
 # Returns:
-#   0 on success, 1 if all sources failed
+#   0 on success, 1 if all sources failed or were rejected
 # -------------------------------------------------------------------------------------------------
 _download_zone_multi_source() {
-    local cc="$1" dest="$2"
-    local url tmp_file
+    local cc="$1" dest="$2" dump_dir="${3:-}"
+    local tmp_file prev_count=0 entry label logical_src url analysis new_count new_fp
+
+    _IPSET_LAST_SOURCE=""
+    _IPSET_LAST_FINGERPRINT=""
+    _IPSET_LAST_ADDR_COUNT=""
+
+    if [[ -n $dump_dir ]]; then
+        prev_count=$(_ipset_prev_address_count "$cc" "$dump_dir")
+    fi
 
     tmp_file=$(tmp_file)
 
-    # Source 1: GeoLite2 via GitHub
-    url="${GEOLITE2_GITHUB_URL}/country_${cc}.netset"
-    log "Trying geolite2-github for '$cc'..."
-    if _try_download_zone "$url" "$tmp_file" "$dest"; then
-        log "Downloaded zone for '$cc' from geolite2-github"
-        return 0
-    fi
-    log -l ERROR "geolite2-github failed for '$cc'"
+    local -a sources=(
+        "loyalsoldier-raw|loyalsoldier|${LOYALSOLDIER_RAW_URL}/${cc}.txt"
+        "loyalsoldier-jsdelivr|loyalsoldier|${LOYALSOLDIER_JSDELIVR_URL}/${cc}.txt"
+        "ipverse|ipverse|${IPVERSE_GITHUB_URL}/${cc}/${cc}-ipv4.txt"
+    )
 
-    # Source 2: IPDeny via GitHub
-    url="${IPDENY_GITHUB_URL}/id_country_${cc}.netset"
-    log "Trying ipdeny-github for '$cc'..."
-    if _try_download_zone "$url" "$tmp_file" "$dest"; then
-        log "Downloaded zone for '$cc' from ipdeny-github"
+    for entry in "${sources[@]}"; do
+        IFS='|' read -r label logical_src url <<< "$entry"
+        log "Trying $label for '$cc'..."
+        if ! _try_download_zone "$url" "$tmp_file" "$dest"; then
+            log -l ERROR "$label failed for '$cc'"
+            continue
+        fi
+        if ! analysis=$(_ipset_analyze_cidrs "$dest"); then
+            log -l ERROR "$label analysis failed for '$cc'"
+            rm -f "$dest"
+            continue
+        fi
+        read -r new_count new_fp <<< "$analysis"
+        if ! _ipset_check_truncation "$new_count" "$prev_count"; then
+            log -l WARN "$label rejected for '$cc': truncated ($new_count addresses < ${IPSET_MIN_ADDRESS_RATIO}% of previous $prev_count)"
+            rm -f "$dest"
+            continue
+        fi
+        _IPSET_LAST_SOURCE="$logical_src"
+        _IPSET_LAST_FINGERPRINT="$new_fp"
+        _IPSET_LAST_ADDR_COUNT="$new_count"
+        log "Downloaded zone for '$cc' from $label ($new_count IPv4 addresses)"
+        rm -f "$tmp_file"
         return 0
-    fi
-    log -l ERROR "ipdeny-github failed for '$cc'"
-
-    # Source 3: IPDeny direct
-    url="${IPDENY_DIRECT_URL}/${cc}-aggregated.zone"
-    log "Trying ipdeny-direct for '$cc'..."
-    if _try_download_zone "$url" "$tmp_file" "$dest"; then
-        log "Downloaded zone for '$cc' from ipdeny-direct"
-        return 0
-    fi
-    log -l ERROR "ipdeny-direct failed for '$cc'"
+    done
 
     # Source 4: Manual fallback (interactive only)
     if _try_manual_fallback "$cc" "$dest"; then
-        return 0
+        if analysis=$(_ipset_analyze_cidrs "$dest"); then
+            read -r new_count new_fp <<< "$analysis"
+            if ! _ipset_check_truncation "$new_count" "$prev_count"; then
+                log -l WARN "Manual zone for '$cc' is below ${IPSET_MIN_ADDRESS_RATIO}% of previous ($new_count vs $prev_count); accepting manual override"
+            fi
+            _IPSET_LAST_SOURCE="manual"
+            _IPSET_LAST_FINGERPRINT="$new_fp"
+            _IPSET_LAST_ADDR_COUNT="$new_count"
+            rm -f "$tmp_file"
+            return 0
+        fi
+        rm -f "$dest"
     fi
 
     rm -f "$tmp_file"
@@ -800,13 +948,13 @@ _restore_from_cache() {
 }
 
 # -------------------------------------------------------------------------------------------------
-# _build_country_ipset - build a country ipset from IPdeny
+# _build_country_ipset - build a country ipset from configured multi-source list
 # -------------------------------------------------------------------------------------------------
 _build_country_ipset() {
     local cc="$1" dump_dir="$2"
     local set_name="$cc"
     local dump="${dump_dir}/${set_name}.dump"
-    local target_set cidr_list restore_script
+    local target_set cidr_list restore_script tmp_dump
     local cnt=0 rc=0
 
     log "Building country ipset '$set_name'..."
@@ -819,9 +967,9 @@ _build_country_ipset() {
         target_set="$set_name"
     fi
 
-    # Download CIDR list
+    # Download CIDR list (with 80% truncation guard against baseline in dump_dir)
     cidr_list=$(tmp_file)
-    if ! _download_zone_multi_source "$cc" "$cidr_list"; then
+    if ! _download_zone_multi_source "$cc" "$cidr_list" "$dump_dir"; then
         rm -f "$cidr_list"
         return 1
     fi
@@ -854,8 +1002,29 @@ _build_country_ipset() {
         return 1
     fi
 
-    # Save dump
-    ipset save "$set_name" > "$dump"
+    # Save dump atomically in dump_dir (never truncate existing dump in place)
+    mkdir -p "$dump_dir"
+    if ! tmp_dump=$(mktemp "${dump_dir}/.${set_name}.dump.XXXXXX"); then
+        log -l ERROR "Failed to create temp dump file for ipset '$set_name'"
+        return 1
+    fi
+    if ! ipset save "$set_name" > "$tmp_dump" || ! _ipset_validate_dump "$tmp_dump" "$set_name"; then
+        rm -f "$tmp_dump"
+        log -l ERROR "Failed to save valid dump for ipset '$set_name'"
+        return 1
+    fi
+    if ! chmod 644 "$tmp_dump" || ! mv -f "$tmp_dump" "$dump"; then
+        rm -f "$tmp_dump"
+        log -l ERROR "Failed to replace dump for ipset '$set_name'"
+        return 1
+    fi
+
+    # Record accepted source, fingerprint and timestamps in state.json
+    if [[ -n ${_IPSET_LAST_SOURCE:-} && -n ${_IPSET_LAST_FINGERPRINT:-} && -n ${_IPSET_LAST_ADDR_COUNT:-} ]]; then
+        if ! _ipset_state_update "$dump_dir" "$cc" "$_IPSET_LAST_SOURCE" "$_IPSET_LAST_FINGERPRINT" "$_IPSET_LAST_ADDR_COUNT"; then
+            log -l WARN "Failed to update ipset state for '$cc'"
+        fi
+    fi
 
     cnt=$(_ipset_count "$set_name")
     if [[ $target_set == "$set_name" ]]; then
