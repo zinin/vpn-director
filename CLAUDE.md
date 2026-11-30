@@ -91,7 +91,8 @@ cd server && go run ./cmd/watchd --dev
 | `server/internal/monitor/` | Endpoint checks, `vpn-director-probe`, schedule, WAN guard and fresh failover evidence |
 | `server/internal/subwatch/` | Watchd's SOCKS probe, subscription walk, failover, preferred return, pending restore, periodic subscription refresh, and the keeper that holds Xray on a working server |
 | `server/internal/watchcompat/` | Read-only capability gate for installed and running bot executables |
-| `server/internal/notifications/` | Watchd's durable events, per-chat delivery progress and subscription-health transitions |
+| `server/internal/notifications/` | Watchd's durable events, per-chat delivery progress, subscription-health and country-list transitions |
+| `server/internal/countrylists/` | The country lists' verdict (`<data_dir>/ipsets/freshness.json`, written by `update`): its contract, and watchd's rule that a week without one means the daily update is not running |
 | `server/internal/watchdapi/` | Unix IPC: independent monitor/watch status, recipient sync, pending events and ack |
 | `server/internal/endpoint/` | One address of one server as the walk dials it: `PerAddress`, `ServerForDial`, `DialKey`, the monitor's `Key` |
 | `server/internal/netpath/` | Path dialing (`DialPath`, SO_BINDTODEVICE/SO_MARK control), readiness markers and TCP reach |
