@@ -26,9 +26,12 @@ jobs:
           sudo git clone https://github.com/bats-core/bats-assert.git /usr/lib/bats/bats-assert
 
       - name: Test IPSet sources availability
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VPD_NETWORK_TESTS: "1"
         run: bats router/test/integration/ipset_sources.bats
 
       - name: Notify on failure
         if: failure()
         run: |
-          echo "::warning::One or more IPSet sources may be unavailable or changed format"
+          echo "::warning::One or more country-list sources may be unavailable, changed format or stopped updating"

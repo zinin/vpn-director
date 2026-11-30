@@ -1,83 +1,58 @@
 #!/usr/bin/env bats
 
 # test/integration/ipset_sources.bats
-# Integration tests to verify IPSet source availability
-# These tests require network connectivity
+# Network: the sources of the country lists answer, in a form _zone_parse accepts, and are fresh.
+# The weekly workflow ipset-sources.yml runs this file; it reaches the real sources.
 
 load '../test_helper'
 
 setup() {
-    # Skip all tests if no network connectivity
-    if ! ping -c 1 -W 5 github.com >/dev/null 2>&1; then
-        skip "No network connectivity"
-    fi
+    # Opt-in: test.yml runs every file of router/test/integration on each push and pull request,
+    # and a live source or a stale upstream release must not turn those red. The weekly
+    # ipset-sources.yml sets VPD_NETWORK_TESTS=1; so does a run by hand.
+    [[ ${VPD_NETWORK_TESTS:-0} == 1 ]] ||
+        skip "network checks of the country-list sources (VPD_NETWORK_TESTS=1, ipset-sources.yml)"
+    # GitHub-hosted runners drop ICMP: the ping that gated these tests skipped every one of them,
+    # and the weekly job checked nothing. An HTTPS request decides instead.
+    curl -sS --max-time 15 -o /dev/null https://raw.githubusercontent.com/ ||
+        skip "raw.githubusercontent.com is unreachable"
 }
 
-# ============================================================================
-# GeoLite2 via GitHub
-# ============================================================================
-
-@test "geolite2-github: ru zone is downloadable" {
-    run curl -sS --max-time 30 -o /dev/null -w "%{http_code}" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/geolite2_country/country_ru.netset"
-    assert_success
-    assert_output "200"
+# source_url <n> <cc> - URL n of IPSET_SOURCES for <cc>
+source_url() {
+    local u
+    u=$(sed -n "${1}p" <<< "$IPSET_SOURCES" | awk '{ print $2 }')
+    printf '%s\n' "${u//\{cc\}/$2}"
 }
 
-@test "geolite2-github: ru zone has valid CIDR format" {
-    local tmp="/tmp/bats_geolite2_ru.txt"
-    run curl -sS --max-time 30 -o "$tmp" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/geolite2_country/country_ru.netset"
-    assert_success
-
-    # First non-comment line should be CIDR
-    run bash -c "grep -v '^#' '$tmp' | head -1 | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+'"
-    assert_success
-
-    rm -f "$tmp"
+@test "sources: every URL serves ru as a list that passes validation" {
+    load_ipset_module
+    local n
+    for n in 1 2 3; do
+        run curl -fsS --max-time 60 -o "$BATS_TEST_TMPDIR/ru.$n" "$(source_url "$n" ru)"
+        assert_success
+        run _zone_parse "$BATS_TEST_TMPDIR/ru.$n" "$BATS_TEST_TMPDIR/ru.$n.out"
+        assert_success
+        [ "${output%% *}" -gt 5000 ]
+    done
 }
 
-@test "geolite2-github: us zone is downloadable" {
-    run curl -sS --max-time 30 -o /dev/null -w "%{http_code}" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/geolite2_country/country_us.netset"
+@test "sources: Loyalsoldier's file holds IPv6 lines, which the parser skips" {
+    load_ipset_module
+    curl -fsS --max-time 60 -o "$BATS_TEST_TMPDIR/ru" "$(source_url 1 ru)"
+    [ "$(grep -c ':' "$BATS_TEST_TMPDIR/ru")" -gt 0 ]
+    run _zone_parse "$BATS_TEST_TMPDIR/ru" "$BATS_TEST_TMPDIR/ru.out"
     assert_success
-    assert_output "200"
+    run grep -c ':' "$BATS_TEST_TMPDIR/ru.out"
+    assert_output 0
 }
 
-# ============================================================================
-# IPDeny via GitHub
-# ============================================================================
-
-@test "ipdeny-github: ru zone is downloadable" {
-    run curl -sS --max-time 30 -o /dev/null -w "%{http_code}" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/ipdeny_country/id_country_ru.netset"
+@test "sources: Loyalsoldier's latest release is at most 14 days old" {
+    local -a auth=()
+    [[ -z ${GITHUB_TOKEN:-} ]] || auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    run curl -fsS --max-time 30 "${auth[@]}" https://api.github.com/repos/Loyalsoldier/geoip/releases/latest
     assert_success
-    assert_output "200"
-}
-
-@test "ipdeny-github: ru zone has valid CIDR format" {
-    local tmp="/tmp/bats_ipdeny_gh_ru.txt"
-    run curl -sS --max-time 30 -o "$tmp" \
-        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/ipdeny_country/id_country_ru.netset"
-    assert_success
-
-    run bash -c "grep -v '^#' '$tmp' | head -1 | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+'"
-    assert_success
-
-    rm -f "$tmp"
-}
-
-# ============================================================================
-# IPDeny direct (may be blocked - use skip instead of fail)
-# ============================================================================
-
-@test "ipdeny-direct: ru zone availability check" {
-    run curl -sS --max-time 30 -o /dev/null -w "%{http_code}" \
-        "https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone"
-
-    if [[ "$output" != "200" ]]; then
-        skip "ipdeny.com not reachable (may be blocked) - status: $output"
-    fi
-
-    assert_output "200"
+    local published
+    published=$(jq -r .published_at <<< "$output")
+    [ $(( $(date +%s) - $(date -d "$published" +%s) )) -le $((14 * 86400)) ]
 }

@@ -167,7 +167,12 @@ func run() int {
 			}
 			return healthCache.Load(dir)
 		}
-		return runtimeDeps{Monitor: m, Watch: watch, Queue: queue, HealthSubscriptions: healthSubscriptions}, storageErr
+		// The country lists' verdict, which the daily update writes under the data directory.
+		countryLists := countryListsReader(configSvc.DataDir, p.StoppedMarker, readUptime, time.Now)
+		return runtimeDeps{
+			Monitor: m, Watch: watch, Queue: queue,
+			HealthSubscriptions: healthSubscriptions, CountryLists: countryLists,
+		}, storageErr
 	}); err != nil {
 		slog.Error("the monitor's socket stopped", "path", p.WatchdSocket, "error", err)
 		return 1

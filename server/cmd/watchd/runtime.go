@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/zinin/vpn-director/server/internal/countrylists"
 	"github.com/zinin/vpn-director/server/internal/notifications"
 	"github.com/zinin/vpn-director/server/internal/subwatch"
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
@@ -20,6 +21,9 @@ type runtimeDeps struct {
 	// HealthSubscriptions feeds the subscription-health publisher; nil reads
 	// through Watch.LoadSubscriptions.
 	HealthSubscriptions func() ([]vpnconfig.Subscription, error)
+	// CountryLists feeds the country-list publisher with the state of the verdict the daily
+	// update writes; nil starts no publisher.
+	CountryLists func() countrylists.State
 }
 
 // serveListener is watchdapi.ServeListener; tests fail the socket through it.
@@ -74,6 +78,11 @@ func runRuntime(ctx context.Context, listen func(context.Context, string) (net.L
 	start(func(ctx context.Context) {
 		publishSubscriptionHealth(ctx, healthSubscriptions, deps.Monitor, deps.Queue)
 	})
+	if deps.CountryLists != nil {
+		start(func(ctx context.Context) {
+			publishCountryLists(ctx, deps.CountryLists, deps.Queue)
+		})
+	}
 	err = serveListener(ctx, listener, source, source)
 	cancel()
 	// HTTP handlers may still be finishing a durable write after socket close.

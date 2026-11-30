@@ -57,6 +57,7 @@ router/test/
 │       └── curl             # RCI fixtures, per-test PATH
 ├── unit/                    # Unit tests for lib/ modules
 │   ├── ipset.bats           # Tests for lib/ipset.sh
+│   ├── ipset_lists.bats     # Country lists of lib/ipset.sh: parsing, facts, fetching, verdict
 │   ├── tunnel.bats          # Tests for lib/tunnel.sh
 │   ├── iftunnel.bats        # Tests for lib/iftunnel.sh (interface tunnels, the vpd_* layer)
 │   ├── tproxy.bats          # Tests for lib/tproxy.sh
@@ -74,7 +75,7 @@ router/test/
 │   └── xrayconf.bats        # lib/xrayconf.sh
 ├── integration/             # Integration tests
 │   ├── vpn_director.bats    # Tests for vpn-director.sh CLI
-│   └── ipset_sources.bats   # Tests for IPSet download sources
+│   └── ipset_sources.bats   # Network checks of the country-list sources; opt-in, VPD_NETWORK_TESTS=1 (the weekly ipset-sources.yml)
 ├── common.bats              # Tests for lib/common.sh
 ├── firewall.bats            # Tests for lib/firewall.sh
 ├── config.bats              # Tests for lib/config.sh

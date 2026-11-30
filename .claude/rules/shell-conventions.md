@@ -525,6 +525,27 @@ repair's scans in `install.sh` and the update template are written that way, and
 (`merlin_find`) and `script_test.go` (`merlinFind`) run them under a `find` that refuses what the
 router's refuses.
 
+### BusyBox awk before 1.36 reads input with a leading zero as octal
+
+**Problem**: BusyBox 1.25.1's `awk` on Asuswrt-Merlin parts from gawk in ways that change a
+number without a word:
+
+- Built with `CONFIG_DESKTOP`, it reads a number with a leading zero in its input as octal (or
+  hex): `getvar_i` takes every string through `my_strtod`, which hands one that starts `0<digit>`
+  to `strtoull(…, 0)`. `$1 + 0` of `0167772160` is 31454320; one holding an 8 or a 9 stays
+  decimal. 1.36 kept that for constants in the program. Alpine 3.5's 1.25.1 does it; whether the
+  router's build has `DESKTOP` is unchecked.
+- Built without `FEATURE_AWK_LIBM`, it refuses `^` and the math functions (`2 ^ n`).
+- `%` takes the quotient through a `long long` since 1.22. Before, it took it through a C int,
+  `a - (int)(a / b) * b`, which an address of 128.0.0.0 or more modulo 1 overflows.
+
+**Solution**: no number an awk reads begins with a zero - `_zone_count` sorts its ranges as
+fixed-width text and puts a `1` ahead of the zero padding, an offset every difference drops; a
+power as a loop of doublings; and `_IPSET_ZONE_AWK` checks no /32 for alignment, so no quotient of
+its `%` reaches 2^31. `ipset_lists.bats` runs `_zone_parse` under awks that read input as octal
+(`octal_input_awk`) and take `%` through an int (`int_mod_awk`), and under BusyBox when the machine
+has one. The real 1.25.1 is a container away: `docker run --rm -i alpine:3.5 busybox awk …`.
+
 ### jq reads number literals that are not JSON
 
 **Problem**: jq 1.8.1 takes number literals Go's `encoding/json` refuses:

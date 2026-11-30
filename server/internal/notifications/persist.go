@@ -31,6 +31,9 @@ type savedState struct {
 	Pending         map[int64][]storedEvent                   `json:"pending"`
 	Closed          map[int64]map[watchdapi.EventID]time.Time `json:"closed_progress"`
 	Health          map[string]json.RawMessage                `json:"health"`
+	// CountryLists is optional: a file an earlier version saved has none, and the state is
+	// unknown until the first observation.
+	CountryLists *countryListsRecord `json:"country_lists,omitempty"`
 }
 
 func decodeSubscriptionHealth(raw json.RawMessage) (available, known bool) {
@@ -101,6 +104,10 @@ func (s *Store) restore() error {
 	}
 	if state.Health != nil {
 		s.health = state.Health
+	}
+	if state.CountryLists != nil {
+		stale := state.CountryLists.Stale
+		s.countryLists = &stale
 	}
 	s.savedRevision = s.revision
 	if state.Sequence != s.sequence || info.Mode().Perm() != 0600 {
@@ -263,6 +270,9 @@ func (s *Store) snapshotLocked() savedState {
 	}
 	for id, health := range s.health {
 		state.Health[id] = append(json.RawMessage(nil), health...)
+	}
+	if s.countryLists != nil {
+		state.CountryLists = &countryListsRecord{Stale: *s.countryLists}
 	}
 	return state
 }

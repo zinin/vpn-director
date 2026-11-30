@@ -68,11 +68,12 @@ jobs:
 
       # test_helper.bash loads the helper libraries from absolute paths under
       # /usr/lib/bats, so they are installed exactly there. Same step as
-      # ipset-sources.yml.
+      # ipset-sources.yml, plus gawk and busybox: ipset_lists.bats runs the
+      # country-list parser under the awks of the routers, and skips without them.
       - name: Install Bats and helpers
         run: |
           sudo apt-get update
-          sudo apt-get install -y bats
+          sudo apt-get install -y bats gawk busybox
           sudo mkdir -p /usr/lib/bats
           sudo git clone https://github.com/bats-core/bats-support.git /usr/lib/bats/bats-support
           sudo git clone https://github.com/bats-core/bats-assert.git /usr/lib/bats/bats-assert

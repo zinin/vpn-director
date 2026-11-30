@@ -206,7 +206,21 @@ run_stubbed_cli() {
         _load_modules
         acquire_lock() { :; }
         _ipset_boot_wait() { :; }
-        _ensure_ipsets() { :; }
+        # The country lists: _ensure_ipsets writes a file of its own, so the calls file of every
+        # apply stays as the tests below expect it.
+        _ensure_ipsets() { echo "ensure${IPSET_FORCE_UPDATE:+ download}${IPSET_ACCEPT_SMALLER:+ smaller}" >> "$calls.ensure"; }
+        ipset_update_all() {
+            echo "ipset_update_all${IPSET_ACCEPT_SMALLER:+ smaller}" >> "$calls"
+            read -ra IPSET_NOT_UPDATED <<< "${IPSET_NOT_UPDATED_STUB:-}"
+            read -ra IPSET_MISSING <<< "${IPSET_MISSING_STUB:-}"
+        }
+        ipset_facts_prune() { :; }
+        ipset_verdict_write() {
+            echo ipset_verdict_write >> "$calls"
+            IPSET_REASONS=()
+            [[ -z ${IPSET_REASONS_STUB:-} ]] || IPSET_REASONS=("$IPSET_REASONS_STUB")
+            IPSET_REASONS_TOTAL="${IPSET_REASONS_TOTAL_STUB:-${#IPSET_REASONS[@]}}"
+        }
         tproxy_restart_process() { echo tproxy_restart_process >> "$calls"; }
         tproxy_stop() { echo tproxy_stop >> "$calls"; }
         tunnel_stop() { echo tunnel_stop >> "$calls"; }
@@ -411,11 +425,61 @@ run_stubbed_cli() {
     assert_output $'tproxy_apply\ntunnel_apply\ntproxy_prune'
 }
 
-@test "vpn-director: update applies in the same order" {
+@test "vpn-director: update judges the lists before it applies, in the same order" {
     run_stubbed_cli update
     assert_success
     run cat "$BATS_TEST_TMPDIR/calls"
-    assert_output $'tproxy_apply\ntunnel_apply\ntproxy_prune'
+    assert_output $'ipset_update_all\nipset_verdict_write\ntproxy_apply\ntunnel_apply\ntproxy_prune'
+}
+
+@test "vpn-director: update with a country without a list applies nothing and fails" {
+    IPSET_MISSING_STUB=by run_stubbed_cli update
+    assert_failure
+    assert_output --partial "No country list for by; nothing applied"
+    run cat "$BATS_TEST_TMPDIR/calls"
+    assert_output $'ipset_update_all\nipset_verdict_write'
+}
+
+@test "vpn-director: update that kept a list applies, then fails naming it" {
+    IPSET_NOT_UPDATED_STUB="by kz" run_stubbed_cli update
+    assert_failure
+    [[ ${lines[-1]} == *"Country lists not updated: by, kz" ]]
+    grep -qx tproxy_prune "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "vpn-director: update with stale lists applies, then fails with the first reason" {
+    IPSET_REASONS_STUB="ru: unchanged at Loyalsoldier since 2026-01-16" run_stubbed_cli update
+    assert_failure
+    [[ ${lines[-1]} == *"Country lists out of date: ru: unchanged at Loyalsoldier since 2026-01-16" ]]
+    grep -qx tproxy_prune "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "vpn-director: update counts every reason, not only those under the cap" {
+    IPSET_REASONS_STUB="ru: no list" IPSET_REASONS_TOTAL_STUB=21 run_stubbed_cli update
+    assert_failure
+    [[ ${lines[-1]} == *"Country lists out of date: ru: no list (and 20 more)" ]]
+}
+
+@test "vpn-director: update --force accepts a list that shrank; apply --force downloads with the check" {
+    run_stubbed_cli update --force
+    grep -qx "ipset_update_all smaller" "$BATS_TEST_TMPDIR/calls"
+    run_stubbed_cli apply --force
+    run cat "$BATS_TEST_TMPDIR/calls.ensure"
+    assert_output "ensure download"
+}
+
+@test "vpn-director: status shows the country lists and their verdict" {
+    export VPD_NOW=1769817600
+    mkdir -p /tmp/bats_test_data/ipsets
+    jq -n '{version: 1, since: 1769731200, source: "Loyalsoldier", accepted: 1769731200, addresses: 1024,
+            sources: {Loyalsoldier: {hash: "aaa", changed: 1769731200, accepted: 1769731200, addresses: 1024,
+                                     outcome: "accepted", at: 1769731200, why: ""}}}' \
+        > /tmp/bats_test_data/ipsets/ru.facts.json
+    run_cli status ipset
+    assert_success
+    assert_output --partial "Country lists (last update: never):"
+    assert_output --partial "  ru  Loyalsoldier  accepted 2026-01-30  changed 2026-01-30"
+    assert_output --partial "Verdict: fresh"
 }
 
 # apply xray runs no Tunnel Director, so the prune keeps every client the config
@@ -471,7 +535,7 @@ run_stubbed_cli() {
     run_stubbed_cli update
     assert_success
     run cat "$BATS_TEST_TMPDIR/calls"
-    assert_output $'tproxy_apply\ntunnel_apply\ntproxy_prune 192.168.1.100 10.0.0.0/24'
+    assert_output $'ipset_update_all\nipset_verdict_write\ntproxy_apply\ntunnel_apply\ntproxy_prune 192.168.1.100 10.0.0.0/24'
     rm -f "$BATS_TEST_TMPDIR/calls"
     run_stubbed_cli restart
     assert_success
@@ -1042,6 +1106,9 @@ run_cli() {
         acquire_lock() { :; }
         _ipset_boot_wait() { :; }
         _ensure_ipsets() { :; }
+        ipset_update_all() { IPSET_NOT_UPDATED=(); IPSET_MISSING=(); }
+        ipset_facts_prune() { :; }
+        ipset_verdict_write() { IPSET_REASONS=(); IPSET_REASONS_TOTAL=0; }
         "cmd_$COMMAND"
     ' -- "$SCRIPTS_DIR/vpn-director.sh" "$@"
 }

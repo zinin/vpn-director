@@ -29,14 +29,15 @@ fi
 #   vpn-director stop [tunnel|xray]          - Stop components
 #   vpn-director restart [tunnel|xray]       - Rebuild in place, nothing stopped (all and xray restart Xray)
 #   vpn-director restart xray-process        - Restart the Xray process only (TPROXY rules kept)
-#   vpn-director update                      - Update ipsets and reapply all
+#   vpn-director update                      - Download fresh country lists and reapply all
 #   vpn-director platform                    - Print platform facts as JSON (for the daemons)
 #   vpn-director cron install|remove         - Schedule or drop the daily ipset update
 #   vpn-director ensure-routes               - Put back a route an interface tunnel lost (cron runs it)
 #   vpn-director hooks                       - Put the call of our hooks into the firmware's shared hooks
 #
 # Options:
-#   -f, --force    Force operation (ignore hash checks)
+#   -f, --force    Force operation (ignore hash checks); apply downloads every country list again,
+#                  update accepts a country list that shrank
 #   -q, --quiet    Minimal output
 #   -v, --verbose  Debug output
 #   --dry-run      Show what would be done
@@ -122,14 +123,14 @@ Commands:
   stop [tunnel|xray]          Stop components
   restart [tunnel|xray]       Rebuild in place, nothing stopped (all and xray restart the Xray process)
   restart xray-process        Restart the Xray process only, TPROXY rules kept
-  update                      Download fresh ipsets and reapply all
+  update                      Download fresh country lists and reapply all
   platform                    Print platform facts as JSON
   cron install|remove         Schedule or drop the daily "update" job
   ensure-routes               Put back a route an interface tunnel lost (cron runs it every minute)
   hooks                       Put the call of VPN Director's hooks into the firmware's shared hook scripts (Asuswrt-Merlin)
 
 Options:
-  -f, --force       Force operation (ignore hash checks)
+  -f, --force       Force operation (ignore hash checks); apply downloads every country list again, update accepts one that shrank
   -q, --quiet       Minimal output
   -v, --verbose     Debug output
   --dry-run         Show what would be done
@@ -141,7 +142,7 @@ Examples:
   vpn-director status              # Show all status
   vpn-director apply               # Apply all (ipsets + tunnel + xray)
   vpn-director restart tunnel      # Restart only Tunnel Director
-  vpn-director update              # Update ipsets from IPdeny
+  vpn-director update              # Download fresh country lists and reapply
 
 EOF
 }
@@ -197,6 +198,16 @@ _ensure_ipsets() {
 }
 
 ###################################################################################################
+# _required_ipsets - every country set the configuration needs, sorted and unique, on one line
+###################################################################################################
+_required_ipsets() {
+    local sets
+    sets="$(tunnel_get_required_ipsets) $(tproxy_get_required_ipsets)"
+    # shellcheck disable=SC2086
+    echo $sets | xargs -n1 | sort -u | xargs
+}
+
+###################################################################################################
 # _prune_keeping <clients> - the break half of an apply: tproxy_prune, told which clients the live
 # TUN_DIR may not carry (<clients>, one per line), so that each one XRAY_CLIENTS still holds stays in
 # it. After tunnel_apply those are the ones it reported (tunnel_uncarried); an apply of Xray alone
@@ -237,7 +248,8 @@ cmd_status() {
             # The guards counted per preference, not listed (guard_status): the bot's /status
             # keeps the tail of this, and the guards of a few Xray clients alone pushed Tunnel
             # Director's section out of it. "status tunnel" and "status xray" list them.
-            ipset_status
+            # shellcheck disable=SC2046
+            ipset_status $(_required_ipsets)
             echo ""
             GUARD_STATUS_BRIEF=1 tunnel_status
             echo ""
@@ -251,7 +263,8 @@ cmd_status() {
             fi
             ;;
         ipset)
-            ipset_status
+            # shellcheck disable=SC2046
+            ipset_status $(_required_ipsets)
             ;;
         tunnel)
             tunnel_status
@@ -312,8 +325,11 @@ cmd_apply() {
     # Wait for network if system just booted (before any downloads)
     _ipset_boot_wait
 
-    # Handle --force: pass to ipset module
-    [[ $FORCE -eq 1 ]] && export IPSET_FORCE_UPDATE=1
+    # Handle --force: pass to ipset module - download every list. The size check stays: only
+    # update --force accepts a list that shrank, after the owner has looked at it.
+    if [[ $FORCE -eq 1 ]]; then
+        export IPSET_FORCE_UPDATE=1
+    fi
 
     # An apply of one component moves the direct rule (guard_direct_ensure) and rebuilds that
     # component's rules alone, while the other component's chain may still be in mangle. After a
@@ -346,8 +362,7 @@ cmd_apply() {
     # apply stays.
     case "$COMPONENT" in
         ""|all)
-            required_ipsets="$(tunnel_get_required_ipsets) $(tproxy_get_required_ipsets)"
-            required_ipsets=$(echo $required_ipsets | xargs -n1 | sort -u | xargs)
+            required_ipsets=$(_required_ipsets)
 
             if [[ -n $required_ipsets ]]; then
                 log "Ensuring ipsets: $required_ipsets"
@@ -518,16 +533,33 @@ cmd_update() {
     # Wait for network if system just booted (before any downloads)
     _ipset_boot_wait
 
-    local required_ipsets
-    required_ipsets="$(tunnel_get_required_ipsets) $(tproxy_get_required_ipsets)"
-    required_ipsets=$(echo $required_ipsets | xargs -n1 | sort -u | xargs)
+    # --force accepts a country list that shrank by more than the size check allows.
+    if [[ $FORCE -eq 1 ]]; then
+        export IPSET_ACCEPT_SMALLER=1
+    fi
 
+    local required_ipsets
+    required_ipsets=$(_required_ipsets)
+
+    # Every country is tried, whatever happened to the ones before it; one that got no acceptable
+    # file keeps the list its set holds. The facts of the countries no longer required go, and the
+    # verdict for watchd is written before the apply, so a run that stops below still leaves it.
     if [[ -n $required_ipsets ]]; then
         log "Updating ipsets: $required_ipsets"
-        # Force update: download fresh data even if cache exists
-        export IPSET_FORCE_UPDATE=1
-        # shellcheck disable=SC2086
-        _ensure_ipsets $required_ipsets
+    fi
+    # shellcheck disable=SC2086
+    ipset_update_all $required_ipsets
+    # shellcheck disable=SC2086
+    ipset_facts_prune $required_ipsets
+    # shellcheck disable=SC2086
+    ipset_verdict_write $required_ipsets
+
+    # A country with no list at all cannot be applied, as in cmd_apply: the run ends here.
+    if [[ ${#IPSET_MISSING[@]} -gt 0 ]]; then
+        local missing
+        missing=$(printf '%s, ' "${IPSET_MISSING[@]}")
+        log -l ERROR "No country list for ${missing%, }; nothing applied"
+        return 1
     fi
 
     # Make before break, for the reason spelled out in cmd_apply, and the
@@ -539,6 +571,45 @@ cmd_update() {
     fwsnap_save
 
     log "Update complete"
+    _update_report
+}
+
+###################################################################################################
+# _update_report - the end of an update: did every country list come in fresh?
+# -------------------------------------------------------------------------------------------------
+# The last line is an ERROR, which the Web UI's "Update IPsets" shows: the countries that kept the
+# list they held (IPSET_NOT_UPDATED), the first reason the lists are out of date (IPSET_REASONS;
+# with several, each is an ERROR of its own ahead of it), or both. Returns 1 then - the rules are applied by now -
+# and 0, saying nothing, when every list came in and the verdict is fresh.
+###################################################################################################
+_update_report() {
+    local reason summary="" more total
+    # One reason goes into the last line itself; several are each logged first.
+    if [[ ${#IPSET_REASONS[@]} -gt 1 ]]; then
+        for reason in "${IPSET_REASONS[@]}"; do
+            log -l ERROR "Out of date: $reason"
+        done
+    fi
+    if [[ ${#IPSET_NOT_UPDATED[@]} -gt 0 ]]; then
+        summary=$(printf '%s, ' "${IPSET_NOT_UPDATED[@]}")
+        summary="Country lists not updated: ${summary%, }"
+    fi
+    if [[ ${#IPSET_REASONS[@]} -gt 0 ]]; then
+        # All the reasons the verdict found, the 16 it wrote being capped.
+        total="${IPSET_REASONS_TOTAL:-${#IPSET_REASONS[@]}}"
+        more=""
+        if [[ $total -gt 1 ]]; then
+            more=" (and $(( total - 1 )) more)"
+        fi
+        if [[ -n $summary ]]; then
+            summary="$summary; out of date: ${IPSET_REASONS[0]}$more"
+        else
+            summary="Country lists out of date: ${IPSET_REASONS[0]}$more"
+        fi
+    fi
+    [[ -n $summary ]] || return 0
+    log -l ERROR "$summary"
+    return 1
 }
 
 ###################################################################################################

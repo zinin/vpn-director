@@ -20,10 +20,12 @@ monitoring and automatic failover; starting the new bot alone never creates a re
 server/cmd/watchd/main.go          # flags, logging, readers, DI; self-update runs first
 server/cmd/watchd/runtime.go       # socket ownership, monitor/watch/queue start and drain
 server/cmd/watchd/watch.go         # shared netpath readiness, generation, compatibility gate
-server/cmd/watchd/health.go        # subscription-health event producer
+server/cmd/watchd/health.go        # subscription-health and country-list event producers
+server/cmd/watchd/countrylists.go  # the reader of the country lists' verdict (update's freshness.json)
 server/internal/subwatch/         # fast/legacy failover, walk, preferred return, pending restore, periodic refresh, keeper
 server/internal/watchcompat/      # read-only installed/running bot capability checks
 server/internal/notifications/    # sole-writer durable events and per-chat progress
+server/internal/countrylists/     # the country lists' verdict file: contract, the not-checked rule
 server/internal/endpoint/          # PerAddress, ServerForDial, DialKey, Key, Keys, WANControls
 server/internal/monitor/
 ├── settings.go                    # the monitor section, resolved (SettingsFrom)
@@ -415,6 +417,22 @@ Ack is idempotent and succeeds only after durable progress is flushed; storage f
 can be delivered again after a bot crash. The live bot remembers receipt IDs to retry ack without
 resending. Transport/no-path/429/5xx failures retain ordered messages for retry; permanent refusal
 closes that delivery, and a blocked chat becomes inactive. See `telegram-bot.md` for the receiver.
+
+Country lists: once a minute watchd reads `<data_dir>/ipsets/freshness.json`, the verdict
+`vpn-director.sh update` writes once it has tried every required country (`internal/countrylists`;
+the shell's rules are in `ipset-builder.md`). A missing file, one that is no regular file, and an
+invalid one (another version, bad JSON, over 64 KiB, more than 16 reasons, a reason over 200
+characters or holding a control character, `stale` disagreeing with `reasons`) are no evidence; an
+invalid one is a WARN once per file. A verdict whose `checked` is more than 7 days old is stale,
+`country lists not checked since <date>: the daily update is not running` - but that rule is no
+evidence either while `/tmp/vpn-director/stopped` exists or before the router has been up for 24
+hours, or while the clock reads earlier than `checked` (a boot before NTP): a router that was off
+or stopped for a week says nothing on its first day back, and its 03:00 update writes a new verdict. No evidence changes nothing. Fresh to stale, and stale as the
+first state known, publish `Country lists are out of date: <reasons joined by "; ">`; stale to
+fresh publishes `Country lists are up to date again`; the same state again publishes nothing, new
+reasons included. The state is saved with its event in the store's `country_lists` field - not in
+`health`, which `ObserveSubscriptions` prunes to the subscriptions - so a restart repeats no
+message, and a store file without the field starts unknown.
 
 Subscription health publishes transitions using the same endpoint folding as status. Unknown
 or paused monitoring is not evidence that a subscription has no live servers. State and events
