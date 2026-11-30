@@ -92,7 +92,11 @@ beside `outcome: "refused"`, `at` and `why`, an object `refused`:
 
 `hash` is `compute_hash` of the parsed list, the same fingerprint `hash` is for an accepted list.
 Every other outcome of that source - accepted, not downloaded, refused because a line does not
-parse - removes `refused`.
+parse - removes `refused`, with one exception within a single fetch: a later URL of the same source
+that brings no file of its own (not downloaded, or a line that does not parse) leaves the size
+refusal standing, outcome and `why` included; a later size refusal replaces it. #75 lets the last
+URL tried decide, and then a jsDelivr that cannot be reached - it is blocked on some networks -
+would erase the refusal of raw.githubusercontent.com's file, and no question would come.
 
 **The decisions waiting.** `ipset_verdict_write` adds `pending` to `freshness.json`, written
 whether the lists are stale or not: one entry per required country whose primary source's last
@@ -112,9 +116,21 @@ the primary source's own when the set kept its previous list. Every value goes t
 **Accepting.** `vpn-director.sh update --accept <cc>=<fingerprint>`, given once or more: the
 primary source's file of `<cc>` is taken past the size check when its fingerprint is the one given;
 any other file of `<cc>`, every other source and every other country keep the check. The log says
-the list was taken on the owner's acceptance. A value that is no `<cc>=<64 hex>`, or names a
-country that is not required, ends the run with an ERROR before anything is downloaded (exit 2).
-`update --force` stays as it is. The usual summary line ends the run.
+the list was taken on the owner's acceptance. `update --force` stays as it is.
+
+The exit status says whether the named files were taken, as the caller cannot tell it from the
+verdict (a verdict that could not be written, a download that failed, another file):
+
+- 2 - a value that is no `<cc>=<64 hex>`, or names a country that is not required: an ERROR before
+  anything is downloaded;
+- 3 - a named file was not taken: the source gave another file, gave none, or VPN Director is
+  stopped. The last line says which, for each country: `Not accepted: by: <reason>`;
+- otherwise the usual status - 0, or 1 when a list was not updated or the lists are stale - with
+  every named file taken.
+
+While VPN Director is stopped (`stop` has run since the last apply), `update --accept` takes
+nothing and leaves it stopped: exit 3, `Not accepted: by: VPN Director is stopped`. A plain
+`update` starts it again, as before; a press on a button about one country's list must not.
 
 ### Bot (`server/`)
 
@@ -151,19 +167,21 @@ send succeeded.
 4. In the background, run `vpn-director.sh --wait update --accept <cc>=<full fingerprint>` with
    `UpdateTimeout`, and tell the chat it started ("Accepting by's list; the update takes a few
    minutes").
-5. When it ends, read `pending` again and reply in that chat:
-   - no entry of `<cc>` left: "by: Loyalsoldier's list accepted (79% of the last one)", and remove
-     the button from the pressed message;
-   - an entry of `<cc>` with another fingerprint: "by: not accepted - the source now gives another
-     list (N%). A new question follows.";
-   - the run failed otherwise: "by: the update failed: <its last line>", and the button stays.
+5. When it ends, reply in that chat by its exit status, not by `pending`:
+   - 0 or 1: "by: Loyalsoldier's list accepted (79% of the last one)" - with 1, the run's last line
+     after it - and remove the button from the pressed message;
+   - 3: "by: not accepted: <reason>" from the last line; the button stays, so a press after a
+     failed download or a `stop` can try again, and a newer file brings a question of its own;
+   - 2, any other status, or the time limit: "by: the update failed: <its last line>"; the button
+     stays.
 
 The callback data comes from the chat and is checked like any input: `<cc>` two lowercase letters,
 the prefix 16 hex digits, and only a fingerprint found in `pending` goes to the shell, as an argv
 element of its own.
 
-**Dev mode.** The checker reads the dev data directory, and the mock shell answers
-`update --accept`.
+**Dev mode.** No checker, as there is no `updatechecker`: the dev bot keeps no `chatstore`, and
+giving it one would also send a dev watchd's events to real chats. The press handler is covered by
+tests, with a fake runner.
 
 ### watchd
 
@@ -171,15 +189,18 @@ No change. Its 7-day rule still fires for a question nobody answers.
 
 ## Tests
 
-- bats: a size refusal records `refused`, and every other outcome of the source removes it;
-  `ipset_verdict_write` lists `pending` for the primary source's size refusals only, at most 16,
-  sanitized; `update --accept` takes only the matching fingerprint of the named country and keeps
-  the check for the others; a malformed or unrequired `--accept` stops the run before any download;
-  `update --force` is unchanged.
+- bats: a size refusal records `refused`, and every other outcome of the source removes it; a
+  later URL of the same source without a file leaves the size refusal standing; `ipset_verdict_write`
+  lists `pending` for the primary source's size refusals only, at most 16, sanitized;
+  `update --accept` takes only the matching fingerprint of the named country and keeps the check for
+  the others; exit 3 with `Not accepted: <cc>: <reason>` for another file, no file, and a stopped
+  VPN Director (which stays stopped); exit 2 for a malformed or unrequired value, before any
+  download; `update --force` is unchanged.
 - Go: the `pending` parser (whole entries only, bounds, a bad entry skipped, watchd's `Parse`
   unaffected); the checker asks each chat once per key, after a restart too, and only active,
-  authorized chats; a failed send is retried; the press - stale prefix, one at a time, accepted,
-  another file, failure; callback data at most 64 bytes; the router's `lists:` prefix.
+  authorized chats; a failed send is retried; the press - stale prefix, one at a time, exit 0, 1,
+  3, 2, a timeout, and the button removed only on acceptance; callback data at most 64 bytes; the
+  router's `lists:` prefix.
 - Docs: `ipset-builder.md` (the `refused` facts, `pending`, `--accept`), `telegram-bot.md` (the
   question and the press), `watchd.md` (the field it ignores), README (en, ru): what to do with the
   question.
