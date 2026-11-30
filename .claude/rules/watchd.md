@@ -422,6 +422,20 @@ are saved together; persisted all-dead state does not publish the same event on 
 Queue health is independent of watch state: `active` with `storage_error` is a degraded queue,
 not evidence that failover is stopped.
 
+Country ipset health (`publishIPSetHealth` in `cmd/watchd/health.go`, `internal/ipsethealth`) runs
+every minute independently of `monitor.enabled` and the bot compatibility gate, evaluating
+`<data_dir>/ipsets/` (`state.json` and stat-cached `<cc>.dump` validation) by the same 7d/14d rules
+as `lib/ipset.sh` (`testdata/ipset_health/`). Unhealthy reports require 2 consecutive ticks before
+emitting `"Country IP lists need attention: ..."` (suppressing transient races during Web UI country
+edits); recovery emits `"Country IP lists are healthy again"` on the first healthy tick. While
+`/tmp/vpn-director/stopped` exists (`S99vpn-director stop` removes the daily update cron job while
+leaving watchd running), evaluation freezes and resets the unhealthy streak. On an uninitialized
+fresh install (no `ipset_health` recorded yet and neither `state.json` nor any `*.dump` present),
+`ObserveIPSetHealth` stays silent until the first `apply`/`update`; once established, wiping
+`ipsets/` alerts normally. Persisted state lives in the optional `ipset_health` field of
+`watchd-notifications.json` (`omitempty`), separate from `health` so `ObserveSubscriptions` never
+prunes it and older queue files load cleanly.
+
 ## Endpoints
 
 An endpoint is one address of one server as the walk dials it: `endpoint.PerAddress`, then

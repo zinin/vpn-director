@@ -66,7 +66,8 @@ cd server && go run ./cmd/watchd --dev
 | `router/files.manifest` | Shipped files with platform tags; read by `install.sh` and the updater |
 | `router/opt/vpn-director/lib/firewall.sh` | Firewall helpers: chain, rule, block/allow host |
 | `router/opt/vpn-director/lib/config.sh` | JSON config loader (vpn-director.json → shell vars) |
-| `router/opt/vpn-director/lib/ipset.sh` | IPSet module: ensure, update, status |
+| `router/opt/vpn-director/lib/ipset.sh` | IPSet module: ensure, update, status, integrity/freshness checks (`state.json`) |
+| `testdata/ipset_health/` | Synthetic ipset health cases both evaluators (shell `lib/ipset.sh` and Go `internal/ipsethealth`) must score alike |
 | `router/opt/vpn-director/lib/tunnel.sh` | Tunnel Director module: apply, stop, status |
 | `router/opt/vpn-director/lib/tproxy.sh` | Xray TPROXY module: apply, stop, status |
 | `router/opt/vpn-director/lib/guard.sh` | ip rule guards by source and LAN interface (16895-16898) and the direct rule (`fwmark 0x200/0x200 lookup main`, 16894): what keeps protected clients off the WAN while a firmware rebuild has taken our chains away |
@@ -91,7 +92,8 @@ cd server && go run ./cmd/watchd --dev
 | `server/internal/monitor/` | Endpoint checks, `vpn-director-probe`, schedule, WAN guard and fresh failover evidence |
 | `server/internal/subwatch/` | Watchd's SOCKS probe, subscription walk, failover, preferred return, pending restore, periodic subscription refresh, and the keeper that holds Xray on a working server |
 | `server/internal/watchcompat/` | Read-only capability gate for installed and running bot executables |
-| `server/internal/notifications/` | Watchd's durable events, per-chat delivery progress and subscription-health transitions |
+| `server/internal/notifications/` | Watchd's durable events, per-chat delivery progress, subscription-health and ipset-health transitions |
+| `server/internal/ipsethealth/` | Country ipset dump and `state.json` health evaluator (Go twin of `lib/ipset.sh`, pinned by `testdata/ipset_health/`) |
 | `server/internal/watchdapi/` | Unix IPC: independent monitor/watch status, recipient sync, pending events and ack |
 | `server/internal/endpoint/` | One address of one server as the walk dials it: `PerAddress`, `ServerForDial`, `DialKey`, the monitor's `Key` |
 | `server/internal/netpath/` | Path dialing (`DialPath`, SO_BINDTODEVICE/SO_MARK control), readiness markers and TCP reach |
@@ -144,11 +146,11 @@ shutdown, durable notification and recovery contracts.
 
 **IPSet Types**: Country sets — 2-letter ISO codes from multi-source download
 
-**IPSet Sources** (priority order):
-1. GeoLite2 via GitHub (firehol/blocklist-ipsets)
-2. IPDeny via GitHub (firehol mirror)
-3. IPDeny direct (ipdeny.com)
-4. Manual fallback (interactive)
+**IPSet Sources** (priority order, first accepted wins):
+1. Loyalsoldier/geoip via GitHub raw (MaxMind GeoLite2, weekly; CC BY-SA 4.0)
+2. Loyalsoldier/geoip via jsDelivr CDN (mirror of the same release)
+3. ipverse/geo-ip-blocks via GitHub (RIR blocks, daily; CC0)
+4. Manual fallback (`/tmp/<cc>.zone`, interactive only)
 
 ## Config Files (after install)
 
@@ -193,7 +195,7 @@ See `.claude/rules/` for detailed docs:
 - `packet-flow.md` — packet processing order, Xray vs TD priority, fwmark bit layout
 - `keenetic.md` — KeeneticOS facts: NDM, RCI, hooks, marks, fast path, cron
 - `tunnel-director.md` — rule format, chain architecture, fwmark layout
-- `ipset-builder.md` — IPdeny sources, dump/restore, combo sets
+- `ipset-builder.md` — Loyalsoldier/ipverse sources, 80% truncation guard, `state.json`, dump/restore, freshness checks
 - `xray-tproxy.md` — TPROXY chain, exclusions, fail-safe
 - `shell-conventions.md` — utilities from lib/common.sh, lib/firewall.sh, **known pitfalls**
 - `testing.md` — Bats framework, mocks, fixtures

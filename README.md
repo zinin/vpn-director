@@ -344,11 +344,17 @@ What remains:
 
 ### Country IPSets
 
-Country IP lists are downloaded automatically from multiple sources with fallback:
-1. GeoLite2 via GitHub (firehol/blocklist-ipsets) — most accurate
-2. IPDeny via GitHub mirror — not blocked in most regions
-3. IPDeny direct — may be blocked in some regions
-4. Manual fallback — interactive prompt if all sources fail
+Country IP lists are downloaded automatically from multiple sources with fallback (first accepted source wins):
+1. Loyalsoldier/geoip via GitHub (`raw.githubusercontent.com`) — MaxMind GeoLite2 data (weekly)
+2. Loyalsoldier/geoip via jsDelivr CDN — mirror of the same release
+3. ipverse/geo-ip-blocks via GitHub — RIR allocations fallback (daily)
+4. Manual fallback (`/tmp/<cc>.zone`) — interactive prompt if all sources fail
+
+Each download filters out IPv6 entries, validates every IPv4 CIDR strictly, and rejects truncated lists that fall below 80% of the previous unique IPv4 address count. Per-source fingerprints and timestamps are stored in `<data_dir>/ipsets/state.json`. If a configured dump is missing or corrupt, no download has been accepted for more than 7 days, or no configured country list has changed content for more than 14 days, `vpn-director.sh status` prints a warning and `vpn-director-watchd` sends a Telegram notification on state transitions while keeping existing routing active.
+
+**Data attribution:**
+- GeoLite2 country data is provided via [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) and includes GeoLite2 data created by MaxMind, available from [maxmind.com](https://www.maxmind.com), licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+- Fallback country blocks are provided by [ipverse/geo-ip-blocks](https://github.com/ipverse/geo-ip-blocks) under CC0.
 
 ## Startup Scripts
 
