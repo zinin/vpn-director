@@ -24,7 +24,13 @@ type userRecord struct {
 	LastSeen         time.Time `json:"last_seen"`
 	Active           bool      `json:"active"`
 	NotifiedVersions []string  `json:"notified_versions"`
+	// AskedLists holds the country-list questions the user was asked, "<country>:<fingerprint>",
+	// the last maxAskedLists of them (listasks).
+	AskedLists []string `json:"asked_lists,omitempty"`
 }
+
+// maxAskedLists bounds AskedLists: a question older than the last 20 is long settled.
+const maxAskedLists = 20
 
 // Store provides thread-safe persistent storage for chat IDs.
 type Store struct {
@@ -181,6 +187,50 @@ func (s *Store) IsNotified(username string, version string) bool {
 
 	for _, v := range record.NotifiedVersions {
 		if v == version {
+			return true
+		}
+	}
+	return false
+}
+
+// MarkAsked records that the user was asked the country-list question key, keeping the last
+// maxAskedLists keys. An unknown user is no error: there is nobody to remember it for.
+func (s *Store) MarkAsked(username, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	username = strings.ToLower(username) // Normalize, as MarkNotified does
+	record, ok := s.users[username]
+	if !ok {
+		return nil
+	}
+	for _, k := range record.AskedLists {
+		if k == key {
+			return nil
+		}
+	}
+	record.AskedLists = append(record.AskedLists, key)
+	if len(record.AskedLists) > maxAskedLists {
+		record.AskedLists = record.AskedLists[len(record.AskedLists)-maxAskedLists:]
+	}
+	if err := s.save(); err != nil {
+		slog.Warn("Failed to save chat store", "error", err)
+		return err
+	}
+	return nil
+}
+
+// IsAsked reports whether the user was asked the country-list question key.
+func (s *Store) IsAsked(username, key string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	record, ok := s.users[strings.ToLower(username)]
+	if !ok {
+		return false
+	}
+	for _, k := range record.AskedLists {
+		if k == key {
 			return true
 		}
 	}

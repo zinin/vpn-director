@@ -1,11 +1,77 @@
 package chatstore
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+// askKey is a key of the country-list questions: "<country>:<fingerprint>".
+func askKey(i int) string { return fmt.Sprintf("by:%064x", i) }
+
+func TestMarkAskedRemembersAKey(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "chats.json"))
+	_ = store.RecordInteraction("owner", 123)
+	if store.IsAsked("owner", askKey(1)) {
+		t.Fatal("IsAsked before MarkAsked")
+	}
+	if err := store.MarkAsked("owner", askKey(1)); err != nil {
+		t.Fatalf("MarkAsked: %v", err)
+	}
+	if !store.IsAsked("owner", askKey(1)) {
+		t.Error("IsAsked false after MarkAsked")
+	}
+	if store.IsAsked("owner", askKey(2)) {
+		t.Error("IsAsked true for another key")
+	}
+}
+
+func TestMarkAskedKeepsTwenty(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "chats.json"))
+	_ = store.RecordInteraction("owner", 123)
+	for i := 1; i <= 21; i++ {
+		if err := store.MarkAsked("owner", askKey(i)); err != nil {
+			t.Fatalf("MarkAsked(%d): %v", i, err)
+		}
+	}
+	if store.IsAsked("owner", askKey(1)) {
+		t.Error("the first of 21 keys is still remembered")
+	}
+	if !store.IsAsked("owner", askKey(2)) || !store.IsAsked("owner", askKey(21)) {
+		t.Error("the last 20 keys are not all remembered")
+	}
+}
+
+func TestMarkAskedSurvivesAReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chats.json")
+	store := New(path)
+	_ = store.RecordInteraction("owner", 123)
+	_ = store.MarkAsked("owner", askKey(1))
+	if !New(path).IsAsked("owner", askKey(1)) {
+		t.Error("the key did not survive a reload")
+	}
+}
+
+func TestMarkAskedUnknownUser(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "chats.json"))
+	if err := store.MarkAsked("nobody", askKey(1)); err != nil {
+		t.Errorf("MarkAsked(unknown user) = %v", err)
+	}
+	if store.IsAsked("nobody", askKey(1)) {
+		t.Error("IsAsked true for an unknown user")
+	}
+}
+
+func TestMarkAskedIgnoresCase(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "chats.json"))
+	_ = store.RecordInteraction("owner", 123)
+	_ = store.MarkAsked("Owner", askKey(1))
+	if !store.IsAsked("owner", askKey(1)) {
+		t.Error("MarkAsked and IsAsked do not normalize the username alike")
+	}
+}
 
 func TestStore_RecordInteraction_NewUser(t *testing.T) {
 	tmpDir := t.TempDir()
