@@ -619,6 +619,15 @@ if ! /opt/vpn-director/vpn-director.sh hooks >> "$LOG_FILE" 2>&1; then
     log "WARN: a firmware hook does not call VPN Director; see the lines above, then run /opt/vpn-director/vpn-director.sh hooks"
 fi
 
+# 5c. The release's routing in place at once: the first apply after an update could otherwise be
+#     one of a component, which puts in no pair of the fuse, and the router would wait for a WAN
+#     event or the daily update to get what the release brings. A stopped VPN Director stays
+#     stopped (--unless-stopped); a failure here is a warning, not a failed update.
+log "Applying the routing"
+if ! /opt/vpn-director/vpn-director.sh --unless-stopped --wait apply >> "$LOG_FILE" 2>&1; then
+    log "WARN: the apply after the update failed; see the lines above"
+fi
+
 # Init script of the daemon that reads notify.json. Looked up from the table
 # so the script never names an init file outside DAEMONS.
 NOTIFY_INIT=""
