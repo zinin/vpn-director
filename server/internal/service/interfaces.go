@@ -74,6 +74,20 @@ type VPNDirector interface {
 	Platform() (vpnconfig.PlatformInfo, error)
 }
 
+// AcceptResult is how `vpn-director.sh update --accept` ended: its exit status - 0 or 1 with the
+// named file taken, 2 for a value it refused, 3 when the file was not taken - and its output.
+type AcceptResult struct {
+	ExitCode int
+	Output   string
+}
+
+// ListAccepter runs `vpn-director.sh update --accept <country>=<fingerprint>`, what the button of
+// the bot's country-list question does. The error is the run's own (it could not start, the time
+// limit); any exit status comes back in the result.
+type ListAccepter interface {
+	UpdateAccept(country, fingerprint string) (AcceptResult, error)
+}
+
 // XrayGenerator is the interface for Xray config generation. The optional
 // ports keep the generated inbounds in step with advanced.xray.
 type XrayGenerator interface {

@@ -118,6 +118,20 @@ func (s *VPNDirectorService) Stop() error { return s.runChecked(ApplyTimeout, "s
 // Update downloads fresh ipsets and reapplies VPN Director configuration
 func (s *VPNDirectorService) Update() error { return s.runChecked(UpdateTimeout, "update", "update") }
 
+// Compile-time interface check
+var _ ListAccepter = (*VPNDirectorService)(nil)
+
+// UpdateAccept runs `update --accept <country>=<fingerprint>`: the update, with the refused file
+// the owner accepted taken past the size check. Its exit status says whether it was taken, so it
+// comes back as is rather than as an error.
+func (s *VPNDirectorService) UpdateAccept(country, fingerprint string) (AcceptResult, error) {
+	result, err := s.run(UpdateTimeout, "--wait", "update", "--accept", country+"="+fingerprint)
+	if err != nil {
+		return AcceptResult{}, err
+	}
+	return AcceptResult{ExitCode: result.ExitCode, Output: result.Output}, nil
+}
+
 // Platform runs `vpn-director.sh platform` and decodes its document. No
 // --wait: the command takes no lock. The script's log() writes WARN lines to
 // stderr and the executor merges the streams, so the document - printed
