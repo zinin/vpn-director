@@ -882,3 +882,64 @@ restore_spy() {
     run _ipset_baseline '{}' Loyalsoldier "$IPS_BDR_DIR/ipsets/by.dump"
     assert_output 256
 }
+
+# ============================================================================
+# A size refusal remembers its file
+# ============================================================================
+
+# list_hash <n> - the fingerprint _ipset_fetch gives the list of nets <n>
+list_hash() { nets "$1" | LC_ALL=C sort -u | sha256sum | cut -c1-64; }
+
+@test "_ipset_fetch: a size refusal records the refused file" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    serve "$(source_url 2 ru)" "$(nets 3)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    run facts ru '.sources.Loyalsoldier.refused'
+    assert_output "{\"hash\":\"$(list_hash 3)\",\"addresses\":768,\"baseline\":1024,\"share\":75}"
+}
+
+@test "_ipset_fetch: a mirror that gives no file leaves the size refusal standing" {
+    load_ipset_module; fake_downloads
+    local mirror
+    for mirror in none '<html>error</html>'; do
+        rm -rf "$IPS_BDR_DIR/ipsets" "$BATS_TEST_TMPDIR/served"
+        _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+        serve "$(source_url 1 ru)" "$(nets 3)"
+        [[ $mirror == none ]] || serve "$(source_url 2 ru)" "$mirror"
+        serve "$(source_url 3 ru)" "$(nets 4)"
+        _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+        run facts ru '.sources.Loyalsoldier | [.outcome, .why, .refused.hash]'
+        assert_output "[\"refused\",\"75% of its previous list\",\"$(list_hash 3)\"]"
+    done
+}
+
+@test "_ipset_fetch: a later size refusal of the same source replaces the earlier" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    serve "$(source_url 2 ru)" "$(nets 2)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    run facts ru '.sources.Loyalsoldier | [.why, .refused.hash, .refused.share]'
+    assert_output "[\"50% of its previous list\",\"$(list_hash 2)\",50]"
+}
+
+@test "_facts_accept and every other outcome drop the refused file" {
+    load_ipset_module
+    local h; h=$(list_hash 3)
+    local -a drops=('_facts_turned_down ru Loyalsoldier "not downloaded" "" "$NOW"'
+                    '_facts_turned_down ru Loyalsoldier refused "line 2: not an IPv4 network" "$NOW"'
+                    '_facts_accept ru Loyalsoldier bbb 1024 "$NOW"')
+    local drop
+    for drop in "${drops[@]}"; do
+        _facts_turned_down ru Loyalsoldier refused "75% of its previous list" "$NOW" "$h" 768 1024 75
+        run facts ru '.sources.Loyalsoldier.refused.hash'
+        assert_output "\"$h\""
+        eval "$drop"
+        run facts ru '.sources.Loyalsoldier.refused'
+        assert_output null
+    done
+}

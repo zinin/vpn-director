@@ -656,6 +656,7 @@ _facts_accept() {
                               then $old.changed else $now end),
                     accepted: $now, addresses: $n, outcome: "accepted", at: $now, why: ""
                 })
+            | del(.sources[$src].refused)
         ' <<< "$facts"); then
         log -l WARN "Cannot record the facts of '$cc'"
         return 1
@@ -664,20 +665,29 @@ _facts_accept() {
 }
 
 # -------------------------------------------------------------------------------------------------
-# _facts_turned_down <cc> <source> <outcome> <why> <now> - record a file a source did not give
+# _facts_turned_down <cc> <source> <outcome> <why> <now> [<hash> <addresses> <baseline> <share>]
+# - record a file a source did not give
 # -------------------------------------------------------------------------------------------------
 # <outcome> is "refused" (with <why>) or "not downloaded". Everything else stays, the baseline of
-# the source's size check included. Same return codes as _facts_accept.
+# the source's size check included. A size refusal passes the refused file's fingerprint, address
+# count, baseline and share, kept as the source's "refused" - the file the owner may accept; any
+# other outcome drops it. Same return codes as _facts_accept.
 # -------------------------------------------------------------------------------------------------
 _facts_turned_down() {
-    local cc="$1" source="$2" outcome="$3" why="$4" now="$5" facts json
+    local cc="$1" source="$2" outcome="$3" why="$4" now="$5" facts json refused='null'
     _facts_clock_ok "$now" || return 1
+    if [[ $# -ge 9 ]]; then
+        refused=$(jq -nc --arg hash "$6" --argjson n "$7" --argjson b "$8" --argjson s "$9" \
+            '{hash: $hash, addresses: $n, baseline: $b, share: $s}') || refused='null'
+    fi
     facts=$(_facts_read "$cc")
     if ! json=$(jq -c --arg src "$source" --arg outcome "$outcome" --arg why "$why" \
-            --argjson now "$now" '
+            --argjson now "$now" --argjson refused "$refused" '
             .version = 1
             | .sources = (.sources // {})
             | .sources[$src] = ((.sources[$src] // {}) + {outcome: $outcome, at: $now, why: $why})
+            | if $refused == null then del(.sources[$src].refused)
+              else .sources[$src].refused = $refused end
         ' <<< "$facts"); then
         log -l WARN "Cannot record the facts of '$cc'"
         return 1
@@ -979,10 +989,13 @@ _ipset_baseline() {
 _ipset_fetch() {
     local cc="$1" dest="$2"
     local dump facts raw parsed id template url host started now counts nets addresses base share
+    local hash
     # The sources that had a URL tried in this fetch, and those recorded as skipped: a source
     # whose every URL is on a host that did not answer is "not downloaded" too, or the verdict
-    # would read an outcome from an earlier run.
-    local tried=" " skipped=" "
+    # would read an outcome from an earlier run. A source whose file the size check refused keeps
+    # that outcome when a later URL of it brings no file (size_refused): a jsDelivr blocked on the
+    # router's network would otherwise erase the refused file the owner is to be asked about.
+    local tried=" " skipped=" " size_refused=" "
 
     dump="$(_ipset_dump_dir)/$cc.dump"
     facts=$(_facts_read "$cc")
@@ -1014,13 +1027,17 @@ _ipset_fetch() {
                 log -l WARN "$host did not answer; skipping it for the rest of this run"
             fi
             log -l WARN "$id: the list of '$cc' was not downloaded"
-            _facts_turned_down "$cc" "$id" "not downloaded" "" "$now" || true
+            if [[ $size_refused != *" $id "* ]]; then
+                _facts_turned_down "$cc" "$id" "not downloaded" "" "$now" || true
+            fi
             continue
         fi
 
         if ! counts=$(_zone_parse "$raw" "$parsed"); then
             log -l WARN "$id: the list of '$cc' is refused: $counts"
-            _facts_turned_down "$cc" "$id" refused "$counts" "$(_ipset_now)" || true
+            if [[ $size_refused != *" $id "* ]]; then
+                _facts_turned_down "$cc" "$id" refused "$counts" "$(_ipset_now)" || true
+            fi
             continue
         fi
         nets="${counts%% *}"
@@ -1031,7 +1048,14 @@ _ipset_fetch() {
             (( addresses * 100 < base * IPSET_MIN_SHARE )); then
             share=$(( addresses * 100 / base ))
             log -l WARN "$id: the list of '$cc' is refused: $share% of its previous list ($addresses addresses against $base); vpn-director.sh update --force takes it"
-            _facts_turned_down "$cc" "$id" refused "$share% of its previous list" "$(_ipset_now)" || true
+            hash=$(compute_hash "$parsed") || hash=""
+            if [[ -n $hash ]]; then
+                _facts_turned_down "$cc" "$id" refused "$share% of its previous list" "$(_ipset_now)" \
+                    "$hash" "$addresses" "$base" "$share" || true
+            else
+                _facts_turned_down "$cc" "$id" refused "$share% of its previous list" "$(_ipset_now)" || true
+            fi
+            size_refused="$size_refused$id "
             continue
         fi
 

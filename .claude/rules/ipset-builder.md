@@ -73,7 +73,8 @@ every list with the check in place.
 | `since`, `source`, `accepted`, `addresses` | First acceptance; source, time and address count of the list the set holds |
 | `sources.<id>.hash`, `changed` | SHA-256 of the last list accepted from `<id>` and when it last changed: each source has its own clock, so a switch to the fallback and back resets nothing |
 | `sources.<id>.accepted`, `addresses` | When `<id>` last gave a list, and its address count - the baseline of its size check |
-| `sources.<id>.outcome`, `at`, `why` | `accepted`, `refused` (why) or `not downloaded`, and when; the last URL of the source tried decides |
+| `sources.<id>.outcome`, `at`, `why` | `accepted`, `refused` (why) or `not downloaded`, and when; the last URL of the source tried decides, but for a size refusal a later URL without a file leaves standing |
+| `sources.<id>.refused` | The last file the size check refused - `hash`, `addresses`, `baseline`, `share` - while that is the source's outcome: the file the bot asks the owner about (`telegram-bot.md`); any other outcome drops it |
 
 Facts that cannot be read count as none (a WARN) and never stop a set from building. Nothing is
 written while the clock reads before `IPSET_CLOCK_FLOOR` (2026-01-01): a router before NTP would
