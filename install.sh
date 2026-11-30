@@ -518,7 +518,8 @@ repair_modes() {
     done
     for path in "${INSTALL_ROOT}/tmp/vpn-director.log" "${INSTALL_ROOT}/var/lock/vpn-director.lock" \
         "${INSTALL_ROOT}/jffs/scripts" "${INSTALL_ROOT}/jffs/scripts/firewall-start" \
-        "${INSTALL_ROOT}/jffs/scripts/wan-event" "${INSTALL_ROOT}/jffs/scripts/nat-start"; do
+        "${INSTALL_ROOT}/jffs/scripts/wan-event" "${INSTALL_ROOT}/jffs/scripts/nat-start" \
+        "${INSTALL_ROOT}/jffs/scripts/openvpn-event" "${INSTALL_ROOT}/jffs/scripts/wgclient-start"; do
         _repair_path "$path" go-w || rc=1
     done
     _repair_path "$VPD_DIR/telegram-bot.json" 600 || rc=1

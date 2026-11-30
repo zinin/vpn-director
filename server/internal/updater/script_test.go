@@ -2369,6 +2369,8 @@ func TestGenerateScript_RepairModesTakesWriteFromEverythingOurs(t *testing.T) {
 		place("jffs/scripts", 0o777, true):                        0o755,
 		place("jffs/scripts/firewall-start", 0o777, false):        0o755,
 		place("jffs/scripts/nat-start", 0o666, false):             0o644,
+		place("jffs/scripts/openvpn-event", 0o777, false):         0o755,
+		place("jffs/scripts/wgclient-start", 0o666, false):        0o644,
 	}
 	outside := filepath.Join(t.TempDir(), "outside")
 	if err := os.WriteFile(outside, []byte("x\n"), 0o644); err != nil {

@@ -207,7 +207,8 @@ EOF
         repair_path "${rm_rest%%|*}" go-w || rm_rc=1
     done
     for rm_path in /tmp/vpn-director.log /var/lock/vpn-director.lock /jffs/scripts \
-        /jffs/scripts/firewall-start /jffs/scripts/wan-event /jffs/scripts/nat-start; do
+        /jffs/scripts/firewall-start /jffs/scripts/wan-event /jffs/scripts/nat-start \
+        /jffs/scripts/openvpn-event /jffs/scripts/wgclient-start; do
         repair_path "$rm_path" go-w || rm_rc=1
     done
     repair_path /opt/vpn-director/telegram-bot.json 600 || rm_rc=1
