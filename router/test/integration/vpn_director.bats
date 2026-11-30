@@ -210,9 +210,12 @@ run_stubbed_cli() {
         # apply stays as the tests below expect it.
         _ensure_ipsets() { echo "ensure${IPSET_FORCE_UPDATE:+ download}${IPSET_ACCEPT_SMALLER:+ smaller}" >> "$calls.ensure"; }
         ipset_update_all() {
-            echo "ipset_update_all${IPSET_ACCEPT_SMALLER:+ smaller}" >> "$calls"
+            echo "ipset_update_all${IPSET_ACCEPT_SMALLER:+ smaller}${IPSET_ACCEPT:+ accept=$IPSET_ACCEPT}" >> "$calls"
             read -ra IPSET_NOT_UPDATED <<< "${IPSET_NOT_UPDATED_STUB:-}"
             read -ra IPSET_MISSING <<< "${IPSET_MISSING_STUB:-}"
+            if [[ -n ${IPSET_ACCEPT_RESULT_STUB:-} ]]; then
+                IPSET_ACCEPT_RESULT[${IPSET_ACCEPT_RESULT_STUB%%=*}]="${IPSET_ACCEPT_RESULT_STUB#*=}"
+            fi
         }
         ipset_facts_prune() { :; }
         ipset_verdict_write() {
@@ -466,6 +469,53 @@ run_stubbed_cli() {
     run_stubbed_cli apply --force
     run cat "$BATS_TEST_TMPDIR/calls.ensure"
     assert_output "ensure download"
+}
+
+# A fingerprint of the form update --accept takes; made up.
+FP=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+@test "vpn-director: update --accept hands the named file to the fetch" {
+    IPSET_ACCEPT_RESULT_STUB=ru=taken run_stubbed_cli update --accept "ru=$FP"
+    assert_success
+    grep -qx "ipset_update_all accept=ru=$FP" "$BATS_TEST_TMPDIR/calls"
+    rm -f "$BATS_TEST_TMPDIR/calls"
+    IPSET_ACCEPT_RESULT_STUB=ru=taken run_stubbed_cli update "--accept=ru=$FP"
+    grep -qx "ipset_update_all accept=ru=$FP" "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "vpn-director: update --accept with a malformed value or a country not required downloads nothing" {
+    local v
+    for v in ru "ru=xyz" "RU=$FP" "by=$FP"; do
+        rm -f "$BATS_TEST_TMPDIR/calls"
+        run_stubbed_cli update --accept "$v"
+        assert_failure 2
+        ! grep -q ipset_update_all "$BATS_TEST_TMPDIR/calls" 2>/dev/null
+    done
+}
+
+@test "vpn-director: update --accept leaves a stopped VPN Director stopped and takes nothing" {
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    printf '1\n' > "$VPD_STOPPED_FILE"
+    run_stubbed_cli update --accept "ru=$FP"
+    assert_failure 3
+    [[ ${lines[-1]} == *"Not accepted: ru: VPN Director is stopped" ]]
+    [ -e "$VPD_STOPPED_FILE" ]
+    ! grep -q ipset_update_all "$BATS_TEST_TMPDIR/calls" 2>/dev/null
+}
+
+@test "vpn-director: update --accept ends with 3 and the reason when the file was not taken" {
+    IPSET_ACCEPT_RESULT_STUB="ru=Loyalsoldier was not downloaded" run_stubbed_cli update --accept "ru=$FP"
+    assert_failure 3
+    [[ ${lines[-1]} == *"Not accepted: ru: Loyalsoldier was not downloaded" ]]
+    IPSET_MISSING_STUB=ru IPSET_ACCEPT_RESULT_STUB="ru=Loyalsoldier was not downloaded" run_stubbed_cli update --accept "ru=$FP"
+    assert_failure 3
+}
+
+@test "vpn-director: update --accept with the file taken keeps the usual status" {
+    IPSET_ACCEPT_RESULT_STUB=ru=taken IPSET_REASONS_STUB="ru: unchanged at Loyalsoldier since 2026-01-01" \
+        run_stubbed_cli update --accept "ru=$FP"
+    assert_failure 1
+    [[ ${lines[-1]} == *"Country lists out of date: ru: unchanged"* ]]
 }
 
 @test "vpn-director: status shows the country lists and their verdict" {

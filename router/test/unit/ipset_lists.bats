@@ -1005,3 +1005,67 @@ refused_facts() {
     run jq '.pending | length' "$IPS_BDR_DIR/ipsets/freshness.json"
     assert_output 16
 }
+
+# ============================================================================
+# update --accept: the file the owner accepted (IPSET_ACCEPT)
+# ============================================================================
+
+@test "_ipset_fetch: the file the owner accepted is taken past the size check" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = Loyalsoldier ]
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = taken ]
+    grep -q "on the owner's acceptance" "$LOG_FILE"
+}
+
+@test "_ipset_fetch: another file of the named country is refused, and said so" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"; serve "$(source_url 2 ru)" "$(nets 3)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    export IPSET_ACCEPT="ru=$(list_hash 2)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = ipverse ]
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier now gives another file, 75% of its previous list" ]
+}
+
+@test "_ipset_fetch: an acceptance lifts the check of its own country alone" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"; serve "$(source_url 2 ru)" "$(nets 3)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    export IPSET_ACCEPT="by=$(list_hash 3)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = ipverse ]
+    [ -z "${IPSET_ACCEPT_RESULT[ru]:-}" ]
+}
+
+@test "_ipset_fetch: the named file is taken from whichever URL of the source gives it" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 2)"; serve "$(source_url 2 ru)" "$(nets 3)"
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = Loyalsoldier ]
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = taken ]
+}
+
+@test "_ipset_fetch: a named country whose source gave no file, or a passing other one, says so" {
+    load_ipset_module; fake_downloads
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier was not downloaded" ]
+    _IPSET_DOWN_HOSTS=""; IPSET_ACCEPT_RESULT=()
+    HANG_HOST="raw.githubusercontent.com cdn.jsdelivr.net" _ipset_fetch ru "$BATS_TEST_TMPDIR/list" || true
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier did not answer" ]
+    _IPSET_DOWN_HOSTS=""; IPSET_ACCEPT_RESULT=()
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = Loyalsoldier ]
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier now gives another file, which passed the size check" ]
+}

@@ -14,6 +14,7 @@ Module location: `lib/ipset.sh`
 ```bash
 vpn-director.sh update              # Download every country list, write the verdict, reapply all
 vpn-director.sh update --force      # The same, accepting a list that shrank past the size check
+vpn-director.sh update --accept CC=FP  # Take the refused file of CC the bot asked about (exit 3: not taken)
 vpn-director.sh apply               # Restore ipsets from cache + apply (download a missing one)
 vpn-director.sh apply --force       # Download every list (the size check stays) + apply
 vpn-director.sh status ipset        # Sets, each country's source and dates, the verdict
@@ -134,6 +135,16 @@ the set holds - its dump restored when the set is not loaded - 2 no list), `ipse
 before the apply, as `apply` does; otherwise the apply as in `cmd_apply`, then `_update_report`: the
 last line, an ERROR, names the countries not updated (`IPSET_NOT_UPDATED`) and the first reason the
 lists are out of date, and the exit status is 1. The Web UI's "Update IPsets" shows that line.
+
+`update --accept <cc>=<fingerprint>` (or `--accept=<cc>=<fingerprint>`, once or more) is what the
+button of the bot's question runs (`telegram-bot.md`): the primary source's file of `<cc>` whose
+fingerprint is the one given goes past the size check (`IPSET_ACCEPT`, `_ipset_fetch`); every other
+file and country keep it. A value that is no `<cc>=<64 hex>` of a required country ends the run
+with an ERROR before anything is downloaded, exit 2. While VPN Director is stopped, the run takes
+nothing and leaves it stopped: exit 3. A named file the run did not take - another file, none, the
+host did not answer - ends it with exit 3 and `Not accepted: <cc>: <reason>` as the last lines
+(`IPSET_ACCEPT_RESULT`, `_update_accept_report`), after the apply as usual; with every named file
+taken the status is the usual one.
 
 ## IPSet Types
 

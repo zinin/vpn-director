@@ -38,6 +38,8 @@ fi
 # Options:
 #   -f, --force    Force operation (ignore hash checks); apply downloads every country list again,
 #                  update accepts a country list that shrank
+#   --accept CC=FP With update: take the list of country CC whose fingerprint is FP past the size
+#                  check (the button of the bot's question); exit 3 when it is not taken
 #   -q, --quiet    Minimal output
 #   -v, --verbose  Debug output
 #   --dry-run      Show what would be done
@@ -63,6 +65,8 @@ QUIET=0
 VERBOSE=0
 DRY_RUN=0
 UNLESS_STOPPED=0
+# update --accept <cc>=<fingerprint>, once or more: the refused files the owner accepted
+ACCEPT_LISTS=()
 COMMAND=""
 COMPONENT=""
 
@@ -86,7 +90,13 @@ parse_option() {
 
 # Phase 1: Parse pre-command options and extract command/component
 while [[ $# -gt 0 ]]; do
-    if parse_option "$1"; then
+    # --accept takes a value, in the next word or after "=": parse_option sees one word at a time.
+    if [[ $1 == --accept ]]; then
+        [[ $# -ge 2 ]] || { echo "Missing value for --accept" >&2; exit 1; }
+        ACCEPT_LISTS+=("$2"); shift 2
+    elif [[ $1 == --accept=* ]]; then
+        ACCEPT_LISTS+=("${1#--accept=}"); shift
+    elif parse_option "$1"; then
         shift
     elif [[ -z $COMMAND ]]; then
         COMMAND="$1"; shift
@@ -131,6 +141,7 @@ Commands:
 
 Options:
   -f, --force       Force operation (ignore hash checks); apply downloads every country list again, update accepts one that shrank
+  --accept CC=FP    With update: take the list of country CC whose fingerprint is FP past the size check (the button of the bot's question); exit 3 when it is not taken
   -q, --quiet       Minimal output
   -v, --verbose     Debug output
   --dry-run         Show what would be done
@@ -528,6 +539,32 @@ cmd_update() {
     _load_common
     acquire_lock "vpn-director"
     _load_modules
+
+    local required_ipsets value cc
+    required_ipsets=$(_required_ipsets)
+
+    # --accept names the refused files the owner accepted (the bot's question). A value that is no
+    # <country>=<fingerprint> of a required country ends the run before anything is downloaded; a
+    # stopped VPN Director takes nothing and stays stopped - a plain update starts it again, a
+    # press on a button about one country's list must not.
+    if [[ ${#ACCEPT_LISTS[@]} -gt 0 ]]; then
+        for value in "${ACCEPT_LISTS[@]}"; do
+            if [[ ! $value =~ ^([a-z]{2})=([0-9a-f]{64})$ ]] ||
+                [[ " $(echo $required_ipsets) " != *" ${BASH_REMATCH[1]} "* ]]; then
+                log -l ERROR "--accept $value: not <country>=<fingerprint> of a required country"
+                return 2
+            fi
+        done
+        if [[ -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+            for value in "${ACCEPT_LISTS[@]}"; do
+                cc="${value%%=*}"
+                log -l ERROR "Not accepted: $cc: VPN Director is stopped"
+            done
+            return 3
+        fi
+        export IPSET_ACCEPT="${ACCEPT_LISTS[*]}"
+    fi
+
     rm -f "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}"
 
     # Wait for network if system just booted (before any downloads)
@@ -537,9 +574,6 @@ cmd_update() {
     if [[ $FORCE -eq 1 ]]; then
         export IPSET_ACCEPT_SMALLER=1
     fi
-
-    local required_ipsets
-    required_ipsets=$(_required_ipsets)
 
     # Every country is tried, whatever happened to the ones before it; one that got no acceptable
     # file keeps the list its set holds. The facts of the countries no longer required go, and the
@@ -559,6 +593,7 @@ cmd_update() {
         local missing
         missing=$(printf '%s, ' "${IPSET_MISSING[@]}")
         log -l ERROR "No country list for ${missing%, }; nothing applied"
+        _update_accept_report || return 3
         return 1
     fi
 
@@ -571,7 +606,25 @@ cmd_update() {
     fwsnap_save
 
     log "Update complete"
-    _update_report
+    local rc=0
+    _update_report || rc=$?
+    _update_accept_report || return 3
+    return "$rc"
+}
+
+# _update_accept_report - "Not accepted: <cc>: <reason>" for each file --accept named that the run
+# did not take, as the last lines; returns 1 when there was one, and cmd_update exits 3
+_update_accept_report() {
+    local value cc result failed=0
+    for value in ${ACCEPT_LISTS[@]+"${ACCEPT_LISTS[@]}"}; do
+        cc="${value%%=*}"
+        result="${IPSET_ACCEPT_RESULT[$cc]:-$IPSET_PRIMARY_SOURCE was not tried}"
+        if [[ $result != taken ]]; then
+            log -l ERROR "Not accepted: $cc: $result"
+            failed=1
+        fi
+    done
+    [[ $failed -eq 0 ]]
 }
 
 ###################################################################################################
