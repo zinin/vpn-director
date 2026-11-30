@@ -155,7 +155,9 @@ the key (`asked_lists`, the last 20 keys, beside `notified_versions`):
 When `holding` is the primary source: "Until you decide, by keeps its previous list from
 Loyalsoldier." The callback data is `lists:accept:<cc>:<first 16 hex digits of the fingerprint>`
 (32 bytes). A send that fails is tried again on the next tick: the key is recorded only after a
-send succeeded.
+send succeeded - but for a refusal Telegram will repeat (400, such as a text it cannot parse),
+which counts as asked, with an ERROR, rather than a message tried every minute forever; a chat
+that blocked the bot is marked inactive, as `updatechecker` does.
 
 **Pressing.** On `lists:accept:<cc>:<prefix>` from an authorized user:
 
