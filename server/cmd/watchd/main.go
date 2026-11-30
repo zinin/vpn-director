@@ -19,6 +19,7 @@ import (
 
 	"github.com/zinin/vpn-director/server/internal/devmode"
 	"github.com/zinin/vpn-director/server/internal/endpoint"
+	"github.com/zinin/vpn-director/server/internal/ipsethealth"
 	"github.com/zinin/vpn-director/server/internal/logging"
 	"github.com/zinin/vpn-director/server/internal/monitor"
 	"github.com/zinin/vpn-director/server/internal/netpath"
@@ -167,7 +168,26 @@ func run() int {
 			}
 			return healthCache.Load(dir)
 		}
-		return runtimeDeps{Monitor: m, Watch: watch, Queue: queue, HealthSubscriptions: healthSubscriptions}, storageErr
+		ipsetEval := ipsethealth.NewEvaluator()
+		healthIPSet := func() (ipsethealth.Report, error) {
+			cfg, err := configSvc.LoadVPNConfig()
+			if err != nil {
+				return ipsethealth.Report{}, err
+			}
+			dataDir, err := configSvc.DataDir()
+			if err != nil || dataDir == "" {
+				return ipsethealth.Report{}, errors.New("ipset data path is unavailable")
+			}
+			return ipsetEval.Evaluate(filepath.Join(dataDir, "ipsets"), ipsethealth.ConfiguredCountries(cfg), time.Now()), nil
+		}
+		return runtimeDeps{
+			Monitor:             m,
+			Watch:               watch,
+			Queue:               queue,
+			HealthSubscriptions: healthSubscriptions,
+			HealthIPSet:         healthIPSet,
+			IPSetStopped:        readiness.Stopped,
+		}, storageErr
 	}); err != nil {
 		slog.Error("the monitor's socket stopped", "path", p.WatchdSocket, "error", err)
 		return 1

@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/zinin/vpn-director/server/internal/ipsethealth"
 	"github.com/zinin/vpn-director/server/internal/notifications"
 	"github.com/zinin/vpn-director/server/internal/subwatch"
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
@@ -20,6 +21,10 @@ type runtimeDeps struct {
 	// HealthSubscriptions feeds the subscription-health publisher; nil reads
 	// through Watch.LoadSubscriptions.
 	HealthSubscriptions func() ([]vpnconfig.Subscription, error)
+	// HealthIPSet feeds the country ipset health publisher; nil disables it
+	// (used in unit tests that do not exercise ipset health).
+	HealthIPSet  func() (ipsethealth.Report, error)
+	IPSetStopped func() bool
 }
 
 // serveListener is watchdapi.ServeListener; tests fail the socket through it.
@@ -73,6 +78,9 @@ func runRuntime(ctx context.Context, listen func(context.Context, string) (net.L
 	start(deps.Queue.Run)
 	start(func(ctx context.Context) {
 		publishSubscriptionHealth(ctx, healthSubscriptions, deps.Monitor, deps.Queue)
+	})
+	start(func(ctx context.Context) {
+		publishIPSetHealth(ctx, deps.HealthIPSet, deps.IPSetStopped, deps.Queue, ipsetHealthInterval)
 	})
 	err = serveListener(ctx, listener, source, source)
 	cancel()
