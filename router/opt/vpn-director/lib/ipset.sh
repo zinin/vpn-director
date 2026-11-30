@@ -344,6 +344,137 @@ _print_swap_and_destroy() {
 }
 
 # -------------------------------------------------------------------------------------------------
+# _IPSET_ZONE_AWK - check every line of a country list and print its IPv4 networks
+# -------------------------------------------------------------------------------------------------
+# POSIX awk that BusyBox 1.25 awk and gawk both run, under LC_ALL=C so that every character is a
+# byte. No power operator and no math function: a BusyBox built without FEATURE_AWK_LIBM refuses
+# "2 ^ n" ("Math support is not compiled in"); the size of a network doubles from 1 instead.
+#
+# A UTF-8 byte-order mark on line 1, a trailing CR and blanks around a line go; empty lines and
+# lines starting with "#" are skipped. A line holding ":" is IPv6 - Loyalsoldier's files hold the
+# IPv6 networks after the IPv4 ones - and is skipped while it looks like one. Every other line is
+# an IPv4 address or CIDR as ipset reads it: four decimal octets without leading zeros, a prefix of
+# 1 to 32 (hash:net refuses /0), no bit set past the prefix; it is printed as a.b.c.d/len. The first
+# line that is neither stops the run with exit 1, its number and the reason written to the file
+# -v err names: one bad line refuses the whole file - an HTML page, a cut line, a new format.
+# -------------------------------------------------------------------------------------------------
+_IPSET_ZONE_AWK='
+function refuse(why) {
+    printf "line %d: %s\n", NR, why > err
+    failed = 1
+    exit 1
+}
+{
+    line = $0
+    if (NR == 1 && substr(line, 1, 3) == "\357\273\277") line = substr(line, 4)
+    sub(/\r$/, "", line)
+    sub(/^[ \t]+/, "", line)
+    sub(/[ \t]+$/, "", line)
+    if (line == "" || substr(line, 1, 1) == "#") next
+    if (index(line, ":")) {
+        if (line !~ /^[0-9A-Fa-f:.]+(\/[0-9]+)?$/) refuse("not an IPv6 network")
+        next
+    }
+    n = split(line, part, "/")
+    if (n > 2) refuse("not an IPv4 network")
+    plen = (n == 2) ? part[2] : "32"
+    if (plen !~ /^([1-9]|[12][0-9]|3[0-2])$/) refuse("not an IPv4 network")
+    if (split(part[1], octet, ".") != 4) refuse("not an IPv4 network")
+    addr = 0
+    for (i = 1; i <= 4; i++) {
+        if (octet[i] !~ /^(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])$/) refuse("not an IPv4 network")
+        addr = addr * 256 + octet[i]
+    }
+    size = 1
+    for (k = plen; k < 32; k++) size = size * 2
+    if (addr % size != 0) refuse("bits set past the prefix")
+    print part[1] "/" plen
+}
+'
+
+# -------------------------------------------------------------------------------------------------
+# _zone_count - count the networks and addresses of a list of a.b.c.d[/len] lines
+# -------------------------------------------------------------------------------------------------
+# Args:    $1 - the list ("-" for stdin); a bare address is a /32
+# Output:  "<networks> <addresses>"
+# -------------------------------------------------------------------------------------------------
+_zone_count() {
+    LC_ALL=C awk '
+        {
+            n = split($1, part, "/")
+            plen = (n == 2) ? part[2] : 32
+            size = 1
+            for (k = plen; k < 32; k++) size = size * 2
+            total += size
+            nets++
+        }
+        END { printf "%d %.0f\n", nets, total }
+    ' "$1"
+}
+
+# -------------------------------------------------------------------------------------------------
+# _zone_parse - validate a downloaded country list and normalize it
+# -------------------------------------------------------------------------------------------------
+# Args:
+#   $1 - the file as downloaded
+#   $2 - where the accepted list goes: a.b.c.d/len lines, sorted and unique (LC_ALL=C sort -u)
+# Output:
+#   rc 0: "<networks> <addresses>" of the accepted list
+#   rc 1: why it was refused - "line <N>: not an IPv4 network", "line <N>: not an IPv6 network",
+#         "line <N>: bits set past the prefix" or "no IPv4 network"; $2 is left absent
+# -------------------------------------------------------------------------------------------------
+_zone_parse() {
+    local in="$1" out="$2" valid err rc=0
+
+    rm -f "$out"
+    valid=$(tmp_file)
+    err=$(tmp_file)
+
+    LC_ALL=C awk -v err="$err" "$_IPSET_ZONE_AWK" "$in" > "$valid" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        if [[ -s $err ]]; then
+            cat "$err"
+        else
+            printf 'cannot read the list\n'
+        fi
+        rm -f "$valid" "$err"
+        return 1
+    fi
+    rm -f "$err"
+
+    if [[ ! -s $valid ]]; then
+        printf 'no IPv4 network\n'
+        rm -f "$valid"
+        return 1
+    fi
+
+    if ! LC_ALL=C sort -u "$valid" > "$out"; then
+        printf 'cannot sort the list\n'
+        rm -f "$valid" "$out"
+        return 1
+    fi
+    rm -f "$valid"
+
+    _zone_count "$out"
+}
+
+# -------------------------------------------------------------------------------------------------
+# _dump_addresses - the address count of an ipset dump ("add <set> <net>" lines)
+# -------------------------------------------------------------------------------------------------
+# The size check's baseline for a list accepted before the facts existed. rc 1 when the dump is
+# missing, cannot be read or has no "add" line.
+# -------------------------------------------------------------------------------------------------
+_dump_addresses() {
+    local dump="$1" nets counts
+
+    [[ -f $dump && -r $dump ]] || return 1
+    nets=$(awk '$1 == "add" && NF >= 3 { print $3 }' "$dump") || return 1
+    [[ -n $nets ]] || return 1
+    counts=$(printf '%s\n' "$nets" | _zone_count -) || return 1
+    printf '%s\n' "${counts#* }"
+}
+
+# -------------------------------------------------------------------------------------------------
 # _try_download_zone - download zone file from URL, filter comments, validate CIDR format
 # -------------------------------------------------------------------------------------------------
 # Args:

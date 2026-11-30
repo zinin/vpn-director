@@ -57,6 +57,7 @@ router/test/
 │       └── curl             # RCI fixtures, per-test PATH
 ├── unit/                    # Unit tests for lib/ modules
 │   ├── ipset.bats           # Tests for lib/ipset.sh
+│   ├── ipset_lists.bats     # Country lists of lib/ipset.sh: parsing, facts, fetching, verdict
 │   ├── tunnel.bats          # Tests for lib/tunnel.sh
 │   ├── iftunnel.bats        # Tests for lib/iftunnel.sh (interface tunnels, the vpd_* layer)
 │   ├── tproxy.bats          # Tests for lib/tproxy.sh
