@@ -137,7 +137,7 @@ ipverse https://raw.githubusercontent.com/ipverse/geo-ip-blocks/master/country/{
 
 # A file covering less than this share (%) of the addresses of the last list accepted from the same
 # source is refused: a download cut short, a broken build. Addresses, not lines: ipverse's by has
-# 60% of Loyalsoldier's lines for the same addresses. IPSET_ACCEPT_SMALLER=1 (--force) skips it.
+# 60% of Loyalsoldier's lines for the same addresses. IPSET_ACCEPT_SMALLER=1 (update --force) skips it.
 IPSET_MIN_SHARE=80
 
 # Seconds one download may take (download_file). A failed one that took this long marks its host

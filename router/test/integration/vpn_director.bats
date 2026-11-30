@@ -208,7 +208,7 @@ run_stubbed_cli() {
         _ipset_boot_wait() { :; }
         # The country lists: _ensure_ipsets writes a file of its own, so the calls file of every
         # apply stays as the tests below expect it.
-        _ensure_ipsets() { echo "${IPSET_ACCEPT_SMALLER:+smaller}" >> "$calls.ensure"; }
+        _ensure_ipsets() { echo "ensure${IPSET_FORCE_UPDATE:+ download}${IPSET_ACCEPT_SMALLER:+ smaller}" >> "$calls.ensure"; }
         ipset_update_all() {
             echo "ipset_update_all${IPSET_ACCEPT_SMALLER:+ smaller}" >> "$calls"
             read -ra IPSET_NOT_UPDATED <<< "${IPSET_NOT_UPDATED_STUB:-}"
@@ -460,11 +460,12 @@ run_stubbed_cli() {
     [[ ${lines[-1]} == *"Country lists out of date: ru: no list (and 20 more)" ]]
 }
 
-@test "vpn-director: update --force and apply --force accept a list that shrank" {
+@test "vpn-director: update --force accepts a list that shrank; apply --force downloads with the check" {
     run_stubbed_cli update --force
     grep -qx "ipset_update_all smaller" "$BATS_TEST_TMPDIR/calls"
     run_stubbed_cli apply --force
-    grep -qx smaller "$BATS_TEST_TMPDIR/calls.ensure"
+    run cat "$BATS_TEST_TMPDIR/calls.ensure"
+    assert_output "ensure download"
 }
 
 @test "vpn-director: status shows the country lists and their verdict" {

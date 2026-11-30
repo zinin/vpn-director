@@ -36,8 +36,8 @@ fi
 #   vpn-director hooks                       - Put the call of our hooks into the firmware's shared hooks
 #
 # Options:
-#   -f, --force    Force operation (ignore hash checks); with update or apply, accept a country
-#                  list that shrank
+#   -f, --force    Force operation (ignore hash checks); apply downloads every country list again,
+#                  update accepts a country list that shrank
 #   -q, --quiet    Minimal output
 #   -v, --verbose  Debug output
 #   --dry-run      Show what would be done
@@ -130,7 +130,7 @@ Commands:
   hooks                       Put the call of VPN Director's hooks into the firmware's shared hook scripts (Asuswrt-Merlin)
 
 Options:
-  -f, --force       Force operation (ignore hash checks); with update or apply, accept a country list that shrank
+  -f, --force       Force operation (ignore hash checks); apply downloads every country list again, update accepts one that shrank
   -q, --quiet       Minimal output
   -v, --verbose     Debug output
   --dry-run         Show what would be done
@@ -325,9 +325,10 @@ cmd_apply() {
     # Wait for network if system just booted (before any downloads)
     _ipset_boot_wait
 
-    # Handle --force: pass to ipset module - download every list, and accept one that shrank
+    # Handle --force: pass to ipset module - download every list. The size check stays: only
+    # update --force accepts a list that shrank, after the owner has looked at it.
     if [[ $FORCE -eq 1 ]]; then
-        export IPSET_FORCE_UPDATE=1 IPSET_ACCEPT_SMALLER=1
+        export IPSET_FORCE_UPDATE=1
     fi
 
     # An apply of one component moves the direct rule (guard_direct_ensure) and rebuilds that

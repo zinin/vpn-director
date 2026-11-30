@@ -15,7 +15,7 @@ Module location: `lib/ipset.sh`
 vpn-director.sh update              # Download every country list, write the verdict, reapply all
 vpn-director.sh update --force      # The same, accepting a list that shrank past the size check
 vpn-director.sh apply               # Restore ipsets from cache + apply (download a missing one)
-vpn-director.sh apply --force       # Download every list (size check skipped) + apply
+vpn-director.sh apply --force       # Download every list (the size check stays) + apply
 vpn-director.sh status ipset        # Sets, each country's source and dates, the verdict
 ```
 
@@ -60,7 +60,8 @@ the list the set holds (facts `.addresses`, else `_dump_addresses` of a dump `_i
 takes); with neither, any file with a network passes. Addresses, not lines: ipverse's `by` has 60% of Loyalsoldier's lines
 for the same addresses. An address several networks hold counts once (`_zone_count` merges the
 ranges): a list or a dump may nest a block in another, and a source that drops the redundant entry
-has not shrunk. `IPSET_ACCEPT_SMALLER=1` - `--force` on `update` and `apply` - skips it.
+has not shrunk. `IPSET_ACCEPT_SMALLER=1` - `update --force` - skips it; `apply --force` downloads
+every list with the check in place.
 
 ## Facts
 

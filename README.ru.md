@@ -119,7 +119,7 @@ curl -fsSL \
 
 # Опции (можно использовать с любой командой)
 /opt/vpn-director/vpn-director.sh -v status           # Подробный вывод
-/opt/vpn-director/vpn-director.sh -f apply            # Принудительное применение; скачивает все списки стран, принимая уменьшившийся
+/opt/vpn-director/vpn-director.sh -f apply            # Принудительное применение; скачивает все списки стран заново (проверка размера остаётся)
 /opt/vpn-director/vpn-director.sh --dry-run apply     # Показать, что будет сделано
 /opt/vpn-director/vpn-director.sh --wait apply        # Ждать занятый лок до 120 с вместо пропуска
 /opt/vpn-director/vpn-director.sh --unless-stopped apply  # Пропустить, если после этого был stop (так делает watch подписки в боте)

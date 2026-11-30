@@ -119,7 +119,7 @@ After installation, configs are located at:
 
 # Options (can be used with any command)
 /opt/vpn-director/vpn-director.sh -v status           # Verbose output
-/opt/vpn-director/vpn-director.sh -f apply            # Force reapply; downloads every country list, accepting one that shrank
+/opt/vpn-director/vpn-director.sh -f apply            # Force reapply; downloads every country list again (the size check stays)
 /opt/vpn-director/vpn-director.sh --dry-run apply     # Show what would be done
 /opt/vpn-director/vpn-director.sh --wait apply        # Wait up to 120 s for a running instance instead of skipping
 /opt/vpn-director/vpn-director.sh --unless-stopped apply  # Skip if "stop" has run since (the bot's subscription watch)
