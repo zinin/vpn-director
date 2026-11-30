@@ -740,6 +740,13 @@ guard_layout_check() {
             return 1
         fi
     fi
+    # The fuse's anchor sits at pref 1 (GUARD_ANCHOR_PREF), and a pref_base at or below it would put
+    # Tunnel Director's range on it - and tunnel_stop, which deletes its range by preference alone,
+    # on the local rule at 0.
+    if [[ ${TUN_DIR_PREF_BASE:-16384} =~ ^[0-9]+$ ]] && (( 10#${TUN_DIR_PREF_BASE:-16384} <= GUARD_ANCHOR_PREF )); then
+        log -l ERROR "advanced.tunnel_director.pref_base ${TUN_DIR_PREF_BASE:-16384} must be above $GUARD_ANCHOR_PREF, the fuse's anchor; rules not applied"
+        return 1
+    fi
     direct=$(guard_direct_pref)
     if (( direct + 4 >= 32766 )); then
         log -l ERROR "Guards: the direct rule and the guards would take preferences $direct-$((direct + 4)) and reach main's rule (32766) with pref_base ${TUN_DIR_PREF_BASE:-16384}; rules not applied"
@@ -747,6 +754,10 @@ guard_layout_check() {
     fi
     if [[ -n ${XRAY_RULE_PREF:-} && ! ${XRAY_RULE_PREF:-} =~ ^[1-9][0-9]{0,9}$ ]]; then
         log -l ERROR "advanced.xray.rule_pref '$XRAY_RULE_PREF' is not a decimal preference (such as 200); rules not applied"
+        return 1
+    fi
+    if [[ ${XRAY_RULE_PREF:-} =~ ^[0-9]{1,10}$ ]] && (( 10#$XRAY_RULE_PREF <= GUARD_ANCHOR_PREF )); then
+        log -l ERROR "advanced.xray.rule_pref $XRAY_RULE_PREF must be above $GUARD_ANCHOR_PREF, the fuse's anchor; rules not applied"
         return 1
     fi
     if [[ ${XRAY_RULE_PREF:-} =~ ^[0-9]{1,10}$ ]] && (( 10#$XRAY_RULE_PREF >= direct )); then
@@ -1104,6 +1115,13 @@ guard_list() {
 # neither.
 # -------------------------------------------------------------------------------------------------
 guard_status() {
+    guard_owner_prefs "${1:-}" >/dev/null || return 1
+    _guard_status_guards "$1"
+    guard_fuse_status "$1"
+}
+
+# _guard_status_guards <owner> - the direct rule and the owner's guards of guard_status.
+_guard_status_guards() {
     local owner="${1:-}" prefs p0 p1 direct_pref rules line pref direct="" guards=""
     local n0=0 n1=0 n word
     prefs=$(guard_owner_prefs "$owner") || return 1
@@ -1232,5 +1250,253 @@ guard_fuse_clear() {
     for part in direct tunnel.slots tunnel.guards xray.rule xray.guards pairs off; do
         _guard_fuse_record_drop "$part"
     done
+    return 0
+}
+
+# _guard_listing_norm <rules> - the listing <rules> as "<pref>: <selectors>" lines, the selectors as
+# _guard_norm writes them and a trailing "[unresolved]" dropped: what the rules held
+# (guard_held) and the fuse's records are compared with.
+_guard_listing_norm() {
+    local line rule
+    while IFS= read -r line; do
+        [[ ${line%%:*} =~ ^[0-9]+$ ]] || continue
+        _guard_fuse_rule rule "$line"
+        printf '%s: %s\n' "${line%%:*}" "$rule"
+    done <<< "$1"
+}
+
+# _guard_lines_listed <lines> <norm> - is every line of <lines> ("<pref>: <selectors>" per line) a
+# line of the normalized listing <norm>?
+_guard_lines_listed() {
+    local line
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        [[ $'\n'$2$'\n' == *$'\n'"$line"$'\n'* ]] || return 1
+    done <<< "$1"
+    return 0
+}
+
+# _guard_anchor_listed <norm> - is the anchor, "<anchor pref>: from all nop", in the normalized
+# listing <norm>?
+_guard_anchor_listed() {
+    [[ $'\n'$1$'\n' == *$'\n'"$GUARD_ANCHOR_PREF: from all nop"$'\n'* ]]
+}
+
+# _guard_anchor_foreign <norm> - print the selectors of the first rule at the anchor's preference
+# that is not the anchor: another owner's, which would resolve the gotos after a flush.
+_guard_anchor_foreign() {
+    local line
+    while IFS= read -r line; do
+        [[ $line == "$GUARD_ANCHOR_PREF: "* && $line != "$GUARD_ANCHOR_PREF: from all nop" ]] || continue
+        printf '%s\n' "${line#*: }"
+        return 0
+    done <<< "$1"
+}
+
+# The parts of the fuse's records: a module's rules, its guards, the direct rule, the pairs.
+_GUARD_FUSE_PARTS="direct tunnel.slots tunnel.guards xray.rule xray.guards pairs"
+
+# -------------------------------------------------------------------------------------------------
+# guard_fuse_blown - has the firmware's flush taken the anchor? rc 0 when the listing holds a pair of
+# the fuse at pref 0 and no anchor: the protected clients are refused, and the other component's
+# rules went with the flush - an apply of one component runs in full. rc 1 otherwise, a listing
+# that fails included, and where the fuse is off.
+# -------------------------------------------------------------------------------------------------
+guard_fuse_blown() {
+    local rules
+    guard_fuse_on || return 1
+    rules=$(ip rule show 2>/dev/null) || return 1
+    [[ -n $(_guard_fuse_listed_clients "$rules") ]] || return 1
+    ! _guard_anchor_listed "$(_guard_listing_norm "$rules")"
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_fuse_commit - the anchor, over a whole layout (the end of a full apply)
+# -------------------------------------------------------------------------------------------------
+# A firmware flush can land in the middle of an apply - at a WAN coming up, the hooks' apply runs
+# while the firmware starts its firewall and then flushes the rule list - and take rules the apply
+# put in or found in place before it. An anchor put in over that layout would send the protected
+# clients into a rule list with holes. So the rules this apply holds (guard_held, every part but
+# the pairs) have to be listed first; then the pairs (guard_fuse_sync); then the anchor; then one
+# more listing has to hold all of them, or the anchor comes out again. Records of every part follow.
+#
+# A rule of another owner at the anchor's preference would resolve the gotos after a flush and let
+# the clients through: the fuse is off then - every pair and our anchor go, the record "off" holds
+# the rule for the status and the minute check, and an ERROR names it. No protected client: no
+# pair, no anchor, no record.
+#
+# rc 0: committed, nothing to commit, or the fuse off; rc 2: the layout is not whole, or the rules
+# cannot be listed - the caller applies the routing again.
+# -------------------------------------------------------------------------------------------------
+guard_fuse_commit() {
+    local rules norm foreign held all part
+    guard_fuse_on || return 0
+    if ! rules=$(ip rule show 2>/dev/null); then
+        log -l WARN "Fuse: cannot list the ip rules; the anchor waits"
+        return 2
+    fi
+    norm=$(_guard_listing_norm "$rules")
+    foreign=$(_guard_anchor_foreign "$norm")
+    if [[ -n $foreign ]]; then
+        log -l ERROR "The fuse is off: pref $GUARD_ANCHOR_PREF holds a rule that is not its anchor: $foreign"
+        _guard_fuse_drop_unwanted "" "$rules"
+        _guard_fuse_anchor_del "$rules"
+        for part in $_GUARD_FUSE_PARTS; do
+            _guard_fuse_record_drop "$part"
+        done
+        _guard_fuse_record_write off "$foreign"
+        return 0
+    fi
+    _guard_fuse_record_drop off
+
+    held=$(guard_held direct tunnel.slots tunnel.guards xray.rule xray.guards)
+    _guard_lines_listed "$held" "$norm" || return 2
+    guard_fuse_sync || return 2
+    if [[ -z $(guard_held pairs) ]]; then
+        rules=$(ip rule show 2>/dev/null) || return 2
+        _guard_fuse_anchor_del "$rules"
+        for part in $_GUARD_FUSE_PARTS; do
+            _guard_fuse_record_drop "$part"
+        done
+        return 0
+    fi
+
+    rules=$(ip rule show 2>/dev/null) || return 2
+    if ! _guard_anchor_listed "$(_guard_listing_norm "$rules")"; then
+        if ! ip rule add pref "$GUARD_ANCHOR_PREF" nop 2>/dev/null; then
+            log -l ERROR "Fuse: the anchor did not go in (pref $GUARD_ANCHOR_PREF)"
+            return 2
+        fi
+    fi
+    all="$held"$'\n'"$(guard_held pairs)"$'\n'"$GUARD_ANCHOR_PREF: from all nop"
+    if ! rules=$(ip rule show 2>/dev/null) || ! _guard_lines_listed "$all" "$(_guard_listing_norm "$rules")"; then
+        # A flush that was still deleting, or a rule of ours gone since the first check.
+        ip rule del pref "$GUARD_ANCHOR_PREF" nop 2>/dev/null || true
+        return 2
+    fi
+    for part in $_GUARD_FUSE_PARTS; do
+        _guard_fuse_record_write "$part" "$(guard_held "$part")"
+    done
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_fuse_settle <owner> - an apply of one component, with the anchor in place
+# -------------------------------------------------------------------------------------------------
+# Only a full apply commits the anchor. With the anchor listed, an apply of one component gives the
+# clients it added their pairs and takes away those of the clients it let go (guard_fuse_sync),
+# then checks the rules it holds - the owner's rule or slots, its guards, the direct rule - and the
+# pairs: all listed, their records are written; one missing pulls the anchor with a WARN, and the
+# minute check's full apply puts it back over a whole layout. Without the anchor - after a stop, on
+# a router no full apply has reached since an update, or a listing that fails - it writes nothing
+# and adds no pair: one without the anchor would refuse its client. Returns 0.
+# -------------------------------------------------------------------------------------------------
+guard_fuse_settle() {
+    local owner="${1:-}" rules parts lines part
+    guard_fuse_on || return 0
+    rules=$(ip rule show 2>/dev/null) || return 0
+    _guard_anchor_listed "$(_guard_listing_norm "$rules")" || return 0
+    guard_fuse_sync || true
+    if [[ $owner == tunnel ]]; then
+        parts="tunnel.slots tunnel.guards direct"
+    else
+        parts="xray.rule xray.guards direct"
+    fi
+    # shellcheck disable=SC2086
+    lines=$(guard_held $parts pairs)
+    rules=$(ip rule show 2>/dev/null) || return 0
+    if ! _guard_lines_listed "$lines" "$(_guard_listing_norm "$rules")"; then
+        log -l WARN "Fuse: a rule of ours is not in place under the anchor; the anchor goes until a full apply puts it back, and the protected clients are refused meanwhile"
+        _guard_fuse_anchor_del "$rules"
+        return 0
+    fi
+    for part in $parts pairs; do
+        _guard_fuse_record_write "$part" "$(guard_held "$part")"
+    done
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_fuse_check - does the fuse need a full apply? (the minute check)
+# -------------------------------------------------------------------------------------------------
+# rc 1 when it does: pairs listed and no anchor - the firmware flushed the rule list; or the anchor
+# listed while a rule its records name is not - a flush still deleting when the commit checked, or a
+# rule deleted since (the firmware's "ip rule del iif br0" takes the first rule with that iif, a
+# pair's goto among them): the anchor goes first, so that the clients are refused rather than
+# routed through the holes. rc 0 otherwise: nothing on record, the record "off", a listing that
+# fails - a listing that fails says nothing, and pulls no anchor - and where the fuse is off.
+# -------------------------------------------------------------------------------------------------
+guard_fuse_check() {
+    local rules norm lines part
+    guard_fuse_on || return 0
+    [[ -z $(_guard_fuse_record off) ]] || return 0
+    rules=$(ip rule show 2>/dev/null) || return 0
+    norm=$(_guard_listing_norm "$rules")
+    if ! _guard_anchor_listed "$norm"; then
+        [[ -z $(_guard_fuse_listed_clients "$rules") ]] || return 1
+        return 0
+    fi
+    lines=""
+    for part in $_GUARD_FUSE_PARTS; do
+        lines+="$(_guard_fuse_record "$part")"$'\n'
+    done
+    if ! _guard_lines_listed "$lines" "$norm"; then
+        log -l WARN "Fuse: a rule its records name is gone while the anchor stands; the anchor goes until a full apply puts it back"
+        _guard_fuse_anchor_del "$rules"
+        return 1
+    fi
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_fuse_status [<owner>] - the fuse's lines of a status
+# -------------------------------------------------------------------------------------------------
+# "Fuse: on (<N> pairs)", "Fuse: blown - ..." while pairs are listed without the anchor, or
+# "Fuse: off - <why>": the platform, or the rule of another owner at the anchor's preference. Then a
+# line for each rule at pref 0 that is neither the local rule nor the fuse's - one somebody added
+# without a pref lands there once the fuse is in. With an owner, unless GUARD_STATUS_BRIEF=1, the
+# pairs of the clients that owner guards, as listed. Returns 0.
+# -------------------------------------------------------------------------------------------------
+guard_fuse_status() {
+    local owner="${1:-}" rules off pairs n=0 line rule key clients="" word
+    if ! guard_fuse_on; then
+        printf '%s\n' "Fuse: off - the firmware here is not known to flush the ip rule list"
+        return 0
+    fi
+    rules=$(ip rule show 2>/dev/null) || rules=""
+    off=$(_guard_fuse_record off)
+    pairs=$(_guard_fuse_listed_lines "$rules")
+    while IFS= read -r line; do
+        [[ $line != *" goto "* ]] || n=$((n + 1))
+    done <<< "$pairs"
+    if [[ -n $off ]]; then
+        printf 'Fuse: off - pref %s holds a rule that is not its anchor: %s\n' "$GUARD_ANCHOR_PREF" "$off"
+    elif [[ -n $pairs ]] && ! _guard_anchor_listed "$(_guard_listing_norm "$rules")"; then
+        printf 'Fuse: blown - the anchor at pref %s is gone; protected clients are refused until the next full apply\n' \
+            "$GUARD_ANCHOR_PREF"
+    else
+        word=pairs
+        (( n != 1 )) || word=pair
+        printf 'Fuse: on (%d %s)\n' "$n" "$word"
+    fi
+    while IFS= read -r line; do
+        [[ $line == "0:"* ]] || continue
+        _guard_fuse_rule rule "$line"
+        [[ $rule != "from all lookup local" ]] || continue
+        ! _guard_is fuse "$rule" || continue
+        printf 'Pref 0 holds a rule that is neither the local rule nor the fuse: %s\n' "$rule"
+    done <<< "$rules"
+    [[ -n $owner && ${GUARD_STATUS_BRIEF:-0} != 1 ]] || return 0
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        _guard_client key "${line#*: }"
+        clients+="$key"$'\n'
+    done <<< "$(_guard_fuse_record "$owner.guards")"
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        _guard_client key "${line#0: }"
+        [[ $'\n'$clients == *$'\n'"$key"$'\n'* ]] || continue
+        printf '%s\n' "$line"
+    done <<< "$pairs"
     return 0
 }

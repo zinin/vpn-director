@@ -3990,7 +3990,7 @@ refuse_lookup_wgc9() {
     assert_success
     local section
     section=$(sed -n '/^--- Guards (ip rules by source) ---$/,/^$/p' <<< "$output")
-    assert_equal "$section" $'--- Guards (ip rules by source) ---\n16894:\tfrom all fwmark 0x200/0x200 lookup main\n16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
+    assert_equal "$section" $'--- Guards (ip rules by source) ---\n16894:\tfrom all fwmark 0x200/0x200 lookup main\n16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit\nFuse: on (0 pairs)'
 }
 
 # ============================================================================
