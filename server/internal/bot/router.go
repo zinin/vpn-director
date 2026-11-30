@@ -79,6 +79,11 @@ type SubsRouterHandler interface {
 	ClearState(chatID int64)
 }
 
+// ListsRouterHandler handles the button of the country-list question (lists:accept:...).
+type ListsRouterHandler interface {
+	HandleCallback(cb *tgbotapi.CallbackQuery)
+}
+
 // Router routes messages and callbacks to appropriate handlers
 type Router struct {
 	status  StatusRouterHandler
@@ -91,6 +96,7 @@ type Router struct {
 	exclude ExcludeRouterHandler
 	clients ClientsRouterHandler
 	subs    SubsRouterHandler
+	lists   ListsRouterHandler
 }
 
 // NewRouter creates a new Router with all handlers
@@ -105,6 +111,7 @@ func NewRouter(
 	exclude ExcludeRouterHandler,
 	clients ClientsRouterHandler,
 	subs SubsRouterHandler,
+	lists ListsRouterHandler,
 ) *Router {
 	return &Router{
 		status:  status,
@@ -117,6 +124,7 @@ func NewRouter(
 		exclude: exclude,
 		clients: clients,
 		subs:    subs,
+		lists:   lists,
 	}
 }
 
@@ -211,6 +219,10 @@ func (r *Router) RouteCallback(cb *tgbotapi.CallbackQuery) {
 	}
 	if strings.HasPrefix(cb.Data, "subs:") {
 		r.subs.HandleCallback(cb)
+		return
+	}
+	if strings.HasPrefix(cb.Data, "lists:") && r.lists != nil {
+		r.lists.HandleCallback(cb)
 		return
 	}
 	r.wizard.HandleCallback(cb)

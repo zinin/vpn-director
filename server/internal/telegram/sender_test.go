@@ -254,3 +254,42 @@ func TestSender_SendPlainSafeErrorLogging(t *testing.T) {
 		})
 	}
 }
+
+func TestIsBlockedError(t *testing.T) {
+	for _, msg := range []string{
+		"Forbidden: bot was blocked by the user",
+		"Bad Request: chat not found",
+		"Forbidden: user is deactivated",
+	} {
+		if !IsBlockedError(errors.New(msg)) {
+			t.Errorf("IsBlockedError(%q) = false", msg)
+		}
+	}
+	if IsBlockedError(errors.New("Bad Request: can't parse entities")) {
+		t.Error("IsBlockedError took a parse error for a blocked chat")
+	}
+}
+
+func TestIsForbidden(t *testing.T) {
+	kicked := &tgbotapi.Error{Code: 403, Message: "Forbidden: bot was kicked from the group chat"}
+	if !IsForbidden(kicked) || !IsForbidden(fmt.Errorf("send: %w", kicked)) {
+		t.Error("IsForbidden missed a 403")
+	}
+	for _, err := range []error{nil, &tgbotapi.Error{Code: 400}, &tgbotapi.Error{Code: 429}, errors.New("Forbidden")} {
+		if IsForbidden(err) {
+			t.Errorf("IsForbidden(%v) = true", err)
+		}
+	}
+}
+
+func TestIsBadRequest(t *testing.T) {
+	refusal := &tgbotapi.Error{Code: 400, Message: "Bad Request: can't parse entities"}
+	if !IsBadRequest(refusal) || !IsBadRequest(fmt.Errorf("send: %w", refusal)) {
+		t.Error("IsBadRequest missed a 400")
+	}
+	for _, err := range []error{nil, &tgbotapi.Error{Code: 429}, &tgbotapi.Error{Code: 403}, errors.New("Bad Request")} {
+		if IsBadRequest(err) {
+			t.Errorf("IsBadRequest(%v) = true", err)
+		}
+	}
+}

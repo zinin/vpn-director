@@ -14,6 +14,7 @@ Module location: `lib/ipset.sh`
 ```bash
 vpn-director.sh update              # Download every country list, write the verdict, reapply all
 vpn-director.sh update --force      # The same, accepting a list that shrank past the size check
+vpn-director.sh update --accept CC=FP  # Take the refused file of CC the bot asked about (exit 3: not taken)
 vpn-director.sh apply               # Restore ipsets from cache + apply (download a missing one)
 vpn-director.sh apply --force       # Download every list (the size check stays) + apply
 vpn-director.sh status ipset        # Sets, each country's source and dates, the verdict
@@ -73,7 +74,8 @@ every list with the check in place.
 | `since`, `source`, `accepted`, `addresses` | First acceptance; source, time and address count of the list the set holds |
 | `sources.<id>.hash`, `changed` | SHA-256 of the last list accepted from `<id>` and when it last changed: each source has its own clock, so a switch to the fallback and back resets nothing |
 | `sources.<id>.accepted`, `addresses` | When `<id>` last gave a list, and its address count - the baseline of its size check |
-| `sources.<id>.outcome`, `at`, `why` | `accepted`, `refused` (why) or `not downloaded`, and when; the last URL of the source tried decides |
+| `sources.<id>.outcome`, `at`, `why` | `accepted`, `refused` (why) or `not downloaded`, and when; the last URL of the source tried decides, but for a size refusal a later URL without a file leaves standing |
+| `sources.<id>.refused` | The last file the size check refused - `hash`, `addresses`, `baseline`, `share` - while that is the source's outcome: the file the bot asks the owner about (`telegram-bot.md`); any other outcome drops it |
 
 Facts that cannot be read count as none (a WARN) and never stop a set from building. Nothing is
 written while the clock reads before `IPSET_CLOCK_FLOOR` (2026-01-01): a router before NTP would
@@ -107,12 +109,23 @@ country without a change history keeps it quiet. Ages are never negative.
 
 ```json
 {"version": 1, "checked": "2026-11-30T03:00:41Z", "countries": ["by", "ru"], "stale": true,
- "reasons": ["by: no list"]}
+ "reasons": ["by: no list"],
+ "pending": [{"country": "by", "source": "Loyalsoldier", "fingerprint": "<64 hex>", "share": 79,
+              "addresses": 1489000, "baseline": 1887613, "refused": "2026-11-30T03:00:12Z",
+              "holding": "ipverse"}]}
 ```
 
 At most 16 reasons (more become the first 15 and `and <N> more`) of at most 200 characters;
 `IPSET_REASONS` holds them. A file that cannot be written, or a clock before the floor, is a WARN
 and no write; watchd keeps its state, and its own rule fires once a verdict is 7 days old.
+
+`pending` (`_ipset_pending_json`) is the bot's, and watchd ignores it: one entry per required
+country whose primary source's last outcome is a size refusal with its file (the facts'
+`refused`), at most 16, written whether the lists are stale or not. `holding` is the facts'
+`source`, where the list the set holds came from. An entry goes in only whole - the fingerprint 64
+lowercase hex digits, the share a whole number 0-79, the counts whole numbers IPv4 can hold, the
+time an epoch, `holding` a text of 1-64 characters - so the bot never skips one the shell wrote.
+`apply` writes no verdict: a refusal during an `apply` is asked about after the next `update`.
 
 ## The update run
 
@@ -122,6 +135,25 @@ the set holds - its dump restored when the set is not loaded - 2 no list), `ipse
 before the apply, as `apply` does; otherwise the apply as in `cmd_apply`, then `_update_report`: the
 last line, an ERROR, names the countries not updated (`IPSET_NOT_UPDATED`) and the first reason the
 lists are out of date, and the exit status is 1. The Web UI's "Update IPsets" shows that line.
+
+`update --accept <cc>=<fingerprint>` (or `--accept=<cc>=<fingerprint>`, once or more, a country
+once) is what the button of the bot's question runs (`telegram-bot.md`); the fingerprint is the
+refused file's, `pending[].fingerprint` in the verdict above. The primary source's file of `<cc>`
+with that fingerprint goes past the size check (`IPSET_ACCEPT`, `_ipset_fetch`); every other file
+and country keep it. `--accept` with another command than `update` is refused, exit 1; a value that
+is no `<cc>=<64 hex>` of a required country, or a country named twice, ends the run with an ERROR
+before anything is downloaded, exit 2. While VPN Director is stopped, the run takes nothing and
+leaves it stopped: exit 3.
+
+A named file is taken once its set holds it (`ipset_update`: a set that could not be built took
+nothing), and the run logs `Accepted: <cc>` right after the verdict, ahead of the apply, so a run
+the apply ends still says it. That line is the bot's evidence, which no exit status gives: a
+`--wait` that runs out exits 1 before the update starts. A named file the run did not take - another
+file, none, the host did not answer, the set not built - ends it with exit 3 and
+`Not accepted: <cc>: <reason>` as the last lines (`IPSET_ACCEPT_RESULT`, `_update_accept_report`),
+after the apply as usual; with every named file taken the status is the usual one. A reason the
+source's own file gave - refused, or another file - stands over a later URL of the source that
+brings no file.
 
 ## IPSet Types
 

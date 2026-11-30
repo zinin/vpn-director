@@ -17,9 +17,11 @@ import (
 	"github.com/zinin/vpn-director/server/internal/chatstore"
 	"github.com/zinin/vpn-director/server/internal/config"
 	"github.com/zinin/vpn-director/server/internal/devmode"
+	"github.com/zinin/vpn-director/server/internal/listasks"
 	"github.com/zinin/vpn-director/server/internal/logging"
 	"github.com/zinin/vpn-director/server/internal/paths"
 	"github.com/zinin/vpn-director/server/internal/platform"
+	"github.com/zinin/vpn-director/server/internal/service"
 	"github.com/zinin/vpn-director/server/internal/updatechecker"
 	"github.com/zinin/vpn-director/server/internal/updater"
 	"github.com/zinin/vpn-director/server/internal/watchcompat"
@@ -202,6 +204,14 @@ func main() {
 			Version,
 		)
 		go checker.Run(ctx, cfg.UpdateCheckInterval)
+	}
+
+	// Ask about the country lists the size check refused (not in dev mode, which keeps no chat
+	// store, as the update checker does not run there either).
+	if store != nil && !*devFlag {
+		configSvc := service.NewConfigService(p.ScriptsDir, p.DefaultDataDir)
+		asker := listasks.New(configSvc.DataDir, store, b.Sender(), b.Auth())
+		go asker.Run(ctx, listasks.Interval)
 	}
 
 	slog.Info("Telegram Bot started", "version", versionString(), "platform", plat.Name)

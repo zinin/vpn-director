@@ -119,34 +119,44 @@ func isCountry(cc string) bool {
 // Load reads the verdict file at path: a regular file, no symlink, at most MaxSize bytes. A
 // missing file is an error that errors.Is fs.ErrNotExist.
 func Load(path string) (Verdict, error) {
-	named, err := os.Lstat(path)
+	data, err := readVerdict(path)
 	if err != nil {
 		return Verdict{}, err
 	}
+	return Parse(data)
+}
+
+// readVerdict reads the verdict file at path for Load and LoadPending: a regular file, no
+// symlink, at most MaxSize bytes.
+func readVerdict(path string) ([]byte, error) {
+	named, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
 	if !named.Mode().IsRegular() {
-		return Verdict{}, fmt.Errorf("%s is no regular file", path)
+		return nil, fmt.Errorf("%s is no regular file", path)
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return Verdict{}, err
+		return nil, err
 	}
 	defer file.Close()
 	// The file that was opened is the one Lstat saw: a symlink put there in between is refused.
 	opened, err := file.Stat()
 	if err != nil {
-		return Verdict{}, err
+		return nil, err
 	}
 	if !os.SameFile(named, opened) || !opened.Mode().IsRegular() {
-		return Verdict{}, fmt.Errorf("%s changed while it was opened", path)
+		return nil, fmt.Errorf("%s changed while it was opened", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, MaxSize+1))
 	if err != nil {
-		return Verdict{}, err
+		return nil, err
 	}
 	if len(data) > MaxSize {
-		return Verdict{}, fmt.Errorf("%s holds more than %d bytes", path, MaxSize)
+		return nil, fmt.Errorf("%s holds more than %d bytes", path, MaxSize)
 	}
-	return Parse(data)
+	return data, nil
 }
 
 // Evaluate turns a verdict into the state watchd publishes at now. A verdict older than

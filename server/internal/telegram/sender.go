@@ -3,9 +3,36 @@ package telegram
 import (
 	"errors"
 	"log/slog"
+	"strings"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
+
+// IsBlockedError reports whether err says the chat takes no more messages: the user blocked the
+// bot, the chat is gone, the user is deactivated. The chat is then marked inactive.
+func IsBlockedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := err.Error()
+	return strings.Contains(errStr, "bot was blocked") ||
+		strings.Contains(errStr, "chat not found") ||
+		strings.Contains(errStr, "user is deactivated")
+}
+
+// IsForbidden reports whether Telegram forbids the bot to write to the chat (403): blocked, kicked
+// from a group, a user that cannot be written to first. No later message gets through either.
+func IsForbidden(err error) bool {
+	var apiErr *tgbotapi.Error
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Code == 403
+}
+
+// IsBadRequest reports whether Telegram refused the request itself (400, such as a text it cannot
+// parse): the same request would be refused again.
+func IsBadRequest(err error) bool {
+	var apiErr *tgbotapi.Error
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Code == 400
+}
 
 // BotAPI is the interface for Telegram bot API operations
 type BotAPI interface {

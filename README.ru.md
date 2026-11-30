@@ -109,6 +109,7 @@ curl -fsSL \
 /opt/vpn-director/vpn-director.sh stop                # Остановить все компоненты
 /opt/vpn-director/vpn-director.sh restart             # Перезапустить Xray и пересобрать всё на месте, без остановки
 /opt/vpn-director/vpn-director.sh update              # Скачать свежие списки стран + применить (--force: принять уменьшившийся список)
+/opt/vpn-director/vpn-director.sh update --accept CC=FP  # Принять отвергнутый список страны CC, о котором спросил бот в Telegram (FP — pending[].fingerprint в data/ipsets/freshness.json)
 /opt/vpn-director/vpn-director.sh ensure-routes       # Вернуть маршрут, потерянный туннелем-интерфейсом (cron, раз в минуту)
 /opt/vpn-director/vpn-director.sh hooks               # Merlin: вернуть строку VPN Director в хуки /jffs/scripts (это делают установка и обновление)
 
@@ -357,7 +358,7 @@ Tunnel Director также маршрутизирует через Linux-инт�
 
 Что делать с причиной:
 
-- **refused: N% of its previous list** — проверьте источник; если страна действительно уменьшилась, выполните `vpn-director.sh update --force`.
+- **refused: N% of its previous list** — проверьте источник; если страна действительно уменьшилась, выполните `vpn-director.sh update --force`. Бот в Telegram спрашивает о таком списке в тот же день, с кнопкой, которая принимает ровно названный файл и только для этой страны (`vpn-director.sh update --accept`); `update --force` принимает списки всех стран.
 - **refused: line N: …** — источник отдаёт не список (страницу с ошибкой, новый формат); откройте адрес из журнала в браузере.
 - **not downloaded** — роутер не достаёт до raw.githubusercontent.com или cdn.jsdelivr.net.
 - **unchanged … since** — источник перестал выпускать новые сборки; посмотрите его репозиторий.

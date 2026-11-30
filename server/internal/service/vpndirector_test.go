@@ -186,6 +186,50 @@ func TestVPNDirectorService_Update(t *testing.T) {
 	assertCall(t, mock.calls[0], "--wait", "update")
 }
 
+// acceptFingerprint is a made-up refused file's fingerprint.
+const acceptFingerprint = "61b32aaf7b68d55f43fb6f9876e9cb5432a7b5e7d3e67439e9630068fb47c0b8"
+
+func TestVPNDirectorService_UpdateAccept(t *testing.T) {
+	mock := &mockExecutor{result: &shell.Result{Output: "updated", ExitCode: 0}}
+	svc := NewVPNDirectorService("/opt/vpn-director", mock)
+
+	result, err := svc.UpdateAccept("by", acceptFingerprint)
+	if err != nil {
+		t.Fatalf("UpdateAccept: %v", err)
+	}
+	if result != (AcceptResult{ExitCode: 0, Output: "updated"}) {
+		t.Errorf("result = %+v", result)
+	}
+	if len(mock.calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(mock.calls))
+	}
+	assertCall(t, mock.calls[0], "--wait", "update", "--accept", "by="+acceptFingerprint)
+	assertTimeout(t, mock.timeouts[0], UpdateTimeout)
+}
+
+func TestVPNDirectorService_UpdateAcceptHandsBackTheStatus(t *testing.T) {
+	output := "ERROR [vpn-director] - Not accepted: by: Loyalsoldier was not downloaded"
+	mock := &mockExecutor{result: &shell.Result{Output: output, ExitCode: 3}}
+	svc := NewVPNDirectorService("/opt/vpn-director", mock)
+
+	result, err := svc.UpdateAccept("by", acceptFingerprint)
+	if err != nil {
+		t.Fatalf("UpdateAccept: %v; a non-zero exit is no error", err)
+	}
+	if result != (AcceptResult{ExitCode: 3, Output: output}) {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestVPNDirectorService_UpdateAcceptExecutorError(t *testing.T) {
+	mock := &mockExecutor{err: errors.New("deadline exceeded")}
+	svc := NewVPNDirectorService("/opt/vpn-director", mock)
+
+	if _, err := svc.UpdateAccept("by", acceptFingerprint); err == nil {
+		t.Fatal("UpdateAccept hid the executor's error")
+	}
+}
+
 func TestVPNDirectorService_UpdateNonZeroExit(t *testing.T) {
 	mock := &mockExecutor{result: &shell.Result{Output: "download failed", ExitCode: 1}}
 	svc := NewVPNDirectorService("/opt/vpn-director", mock)

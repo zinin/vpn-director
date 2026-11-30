@@ -461,7 +461,7 @@ fake_downloads() {
     _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
     ipset_verdict_write ru by
     run jq -c . "$IPS_BDR_DIR/ipsets/freshness.json"
-    assert_output '{"version":1,"checked":"2026-01-31T00:00:00Z","countries":["by","ru"],"stale":true,"reasons":["by: no list"]}'
+    assert_output '{"version":1,"checked":"2026-01-31T00:00:00Z","countries":["by","ru"],"stale":true,"reasons":["by: no list"],"pending":[]}'
     run stat -c %a "$IPS_BDR_DIR/ipsets/freshness.json"
     assert_output 644
     [ "${IPSET_REASONS[*]}" = "by: no list" ]
@@ -881,4 +881,217 @@ restore_spy() {
     printf 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\n' > "$IPS_BDR_DIR/ipsets/by.dump"
     run _ipset_baseline '{}' Loyalsoldier "$IPS_BDR_DIR/ipsets/by.dump"
     assert_output 256
+}
+
+# ============================================================================
+# A size refusal remembers its file
+# ============================================================================
+
+# list_hash <n> - the fingerprint _ipset_fetch gives the list of nets <n>
+list_hash() { nets "$1" | LC_ALL=C sort -u | sha256sum | cut -c1-64; }
+
+@test "_ipset_fetch: a size refusal records the refused file" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    serve "$(source_url 2 ru)" "$(nets 3)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    run facts ru '.sources.Loyalsoldier.refused'
+    assert_output "{\"hash\":\"$(list_hash 3)\",\"addresses\":768,\"baseline\":1024,\"share\":75}"
+}
+
+@test "_ipset_fetch: a mirror that gives no file leaves the size refusal standing" {
+    load_ipset_module; fake_downloads
+    local mirror
+    for mirror in none '<html>error</html>'; do
+        rm -rf "$IPS_BDR_DIR/ipsets" "$BATS_TEST_TMPDIR/served"
+        _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+        serve "$(source_url 1 ru)" "$(nets 3)"
+        [[ $mirror == none ]] || serve "$(source_url 2 ru)" "$mirror"
+        serve "$(source_url 3 ru)" "$(nets 4)"
+        _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+        run facts ru '.sources.Loyalsoldier | [.outcome, .why, .refused.hash]'
+        assert_output "[\"refused\",\"75% of its previous list\",\"$(list_hash 3)\"]"
+    done
+}
+
+@test "_ipset_fetch: a later size refusal of the same source replaces the earlier" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    serve "$(source_url 2 ru)" "$(nets 2)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    run facts ru '.sources.Loyalsoldier | [.why, .refused.hash, .refused.share]'
+    assert_output "[\"50% of its previous list\",\"$(list_hash 2)\",50]"
+}
+
+@test "_facts_accept and every other outcome drop the refused file" {
+    load_ipset_module
+    local h; h=$(list_hash 3)
+    local -a drops=('_facts_turned_down ru Loyalsoldier "not downloaded" "" "$NOW"'
+                    '_facts_turned_down ru Loyalsoldier refused "line 2: not an IPv4 network" "$NOW"'
+                    '_facts_accept ru Loyalsoldier bbb 1024 "$NOW"')
+    local drop
+    for drop in "${drops[@]}"; do
+        _facts_turned_down ru Loyalsoldier refused "75% of its previous list" "$NOW" "$h" 768 1024 75
+        run facts ru '.sources.Loyalsoldier.refused.hash'
+        assert_output "\"$h\""
+        eval "$drop"
+        run facts ru '.sources.Loyalsoldier.refused'
+        assert_output null
+    done
+}
+
+# ============================================================================
+# The refused files that wait for the owner (freshness.json's pending)
+# ============================================================================
+
+# pending_facts <cc> <facts json> - write the facts of <cc>
+pending_facts() { mkdir -p "$IPS_BDR_DIR/ipsets"; printf '%s\n' "$2" > "$IPS_BDR_DIR/ipsets/$1.facts.json"; }
+# refused_facts <cc> <hash> <share> [<source of the set's list>] - facts with a size refusal of Loyalsoldier
+refused_facts() {
+    pending_facts "$1" "$(jq -nc --arg h "$2" --argjson s "$3" --arg held "${4:-ipverse}" --argjson t "$NOW" \
+        '{version: 1, since: $t, source: $held, accepted: $t, addresses: 1024,
+          sources: {Loyalsoldier: {outcome: "refused", at: $t, why: "\($s)% of its previous list",
+                                   refused: {hash: $h, addresses: 768, baseline: 1024, share: $s}}}}')"
+}
+
+@test "ipset_verdict_write: a size refusal of the primary source waits as pending" {
+    load_ipset_module; export VPD_NOW=$NOW
+    local h; h=$(list_hash 3)
+    refused_facts by "$h" 75
+    ipset_verdict_write by
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output "[{\"country\":\"by\",\"source\":\"Loyalsoldier\",\"fingerprint\":\"$h\",\"share\":75,\"addresses\":768,\"baseline\":1024,\"refused\":\"2026-01-31T00:00:00Z\",\"holding\":\"ipverse\"}]"
+}
+
+@test "ipset_verdict_write: nothing waits for another outcome, another source, or no facts" {
+    load_ipset_module; export VPD_NOW=$NOW
+    pending_facts by '{"version": 1, "source": "ipverse", "sources": {"Loyalsoldier": {"outcome": "not downloaded", "at": 1769817600}}}'
+    pending_facts kz '{"version": 1, "source": "Loyalsoldier", "sources": {"ipverse": {"outcome": "refused", "at": 1769817600, "refused": {"hash": "'"$(list_hash 3)"'", "addresses": 768, "baseline": 1024, "share": 75}}}}'
+    ipset_verdict_write by kz ru
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output '[]'
+}
+
+@test "ipset_verdict_write: a pending entry with a malformed value is left out" {
+    load_ipset_module; export VPD_NOW=$NOW
+    local h; h=$(list_hash 3)
+    local -a bad=("abc" "${h^^}" "${h}0")
+    local f
+    for f in "${bad[@]}"; do
+        refused_facts by "$f" 75
+        ipset_verdict_write by
+        run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"
+        assert_output '[]'
+    done
+    refused_facts by "$h" 80; ipset_verdict_write by
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"; assert_output '[]'
+    refused_facts by "$h" 75 $'ipv\x1fverse'; ipset_verdict_write by
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"; assert_output '[]'
+    refused_facts by "$h" 75 "$(printf 'x%.0s' {1..65})"; ipset_verdict_write by
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"; assert_output '[]'
+}
+
+@test "ipset_verdict_write: at most 16 entries pending" {
+    load_ipset_module; export VPD_NOW=$NOW
+    local cc; local -a ccs=()
+    for cc in aa ab ac ad ae af ag ah ai aj ak al am an ao ap aq; do
+        refused_facts "$cc" "$(list_hash 3)" 75; ccs+=("$cc")
+    done
+    ipset_verdict_write "${ccs[@]}"
+    run jq '.pending | length' "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output 16
+}
+
+# ============================================================================
+# update --accept: the file the owner accepted (IPSET_ACCEPT)
+# ============================================================================
+
+@test "_ipset_fetch: the file the owner accepted is taken past the size check" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = Loyalsoldier ]
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = taken ]
+    grep -q "on the owner's acceptance" "$LOG_FILE"
+}
+
+@test "_ipset_fetch: another file of the named country is refused, and said so" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"; serve "$(source_url 2 ru)" "$(nets 3)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    export IPSET_ACCEPT="ru=$(list_hash 2)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = ipverse ]
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier now gives another file, 75% of its previous list" ]
+}
+
+@test "_ipset_fetch: an acceptance lifts the check of its own country alone" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"; serve "$(source_url 2 ru)" "$(nets 3)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    export IPSET_ACCEPT="by=$(list_hash 3)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = ipverse ]
+    [ -z "${IPSET_ACCEPT_RESULT[ru]:-}" ]
+}
+
+@test "_ipset_fetch: the named file is taken from whichever URL of the source gives it" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 2)"; serve "$(source_url 2 ru)" "$(nets 3)"
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = Loyalsoldier ]
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = taken ]
+}
+
+@test "_ipset_fetch: a named country whose source gave no file, or a passing other one, says so" {
+    load_ipset_module; fake_downloads
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier was not downloaded" ]
+    _IPSET_DOWN_HOSTS=""; IPSET_ACCEPT_RESULT=()
+    HANG_HOST="raw.githubusercontent.com cdn.jsdelivr.net" _ipset_fetch ru "$BATS_TEST_TMPDIR/list" || true
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier did not answer" ]
+    _IPSET_DOWN_HOSTS=""; IPSET_ACCEPT_RESULT=()
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = Loyalsoldier ]
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier now gives another file, which passed the size check" ]
+}
+
+@test "_ipset_fetch: a later URL without a file keeps the reason a file gave" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 2)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier now gives another file, 50% of its previous list" ]
+}
+
+@test "ipset_update: a named file whose set fails to build is not taken" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    # No set yet, and ipset restore refuses the build.
+    ipset() {
+        case $1 in
+            restore|list) return 1 ;;
+        esac
+        return 0
+    }
+    ipset_update ru || true
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "the set of ru could not be built" ]
 }

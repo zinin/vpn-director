@@ -109,6 +109,7 @@ After installation, configs are located at:
 /opt/vpn-director/vpn-director.sh stop                # Stop all components
 /opt/vpn-director/vpn-director.sh restart             # Restart Xray, rebuild all in place without a stop
 /opt/vpn-director/vpn-director.sh update              # Download fresh country lists + reapply (--force: accept a list that shrank)
+/opt/vpn-director/vpn-director.sh update --accept CC=FP  # Take the refused list of CC the Telegram bot asked about (FP: pending[].fingerprint in data/ipsets/freshness.json)
 /opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route an interface tunnel lost (cron, every minute)
 /opt/vpn-director/vpn-director.sh hooks               # Merlin: put the VPN Director line back into the /jffs/scripts hooks (install and update do it)
 
@@ -357,7 +358,7 @@ The lists count as **out of date** when a required country has no list at all, h
 
 What to do about a reason:
 
-- **refused: N% of its previous list** — check the source; if the country really shrank, run `vpn-director.sh update --force`.
+- **refused: N% of its previous list** — check the source; if the country really shrank, run `vpn-director.sh update --force`. The Telegram bot asks about such a list the same day, with a button that accepts exactly the file it names, for that country alone (`vpn-director.sh update --accept`); `update --force` accepts every country's.
 - **refused: line N: …** — the source serves something that is not a list (an error page, a new format); check the URL from the log in a browser.
 - **not downloaded** — the router cannot reach raw.githubusercontent.com or cdn.jsdelivr.net.
 - **unchanged … since** — the source has stopped publishing new builds; check its repository.

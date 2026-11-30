@@ -148,6 +148,13 @@ IPSET_DOWNLOAD_TIMEOUT=30
 # Hosts that did not answer in this run, space-separated (ipset_update_all starts it empty).
 _IPSET_DOWN_HOSTS=""
 
+# The files the owner accepted (update --accept), "<cc>=<fingerprint>" words: the primary source's
+# file of <cc> with that fingerprint is taken past the size check. IPSET_ACCEPT_RESULT says, per
+# country named, "taken" or why not, from the primary source's last URL tried (ipset_update_all
+# starts it empty). -g: _load_modules sources this file inside a function.
+IPSET_ACCEPT="${IPSET_ACCEPT:-}"
+declare -gA IPSET_ACCEPT_RESULT=()
+
 ###################################################################################################
 # Pure helper functions (defined before --source-only for testability)
 ###################################################################################################
@@ -656,6 +663,7 @@ _facts_accept() {
                               then $old.changed else $now end),
                     accepted: $now, addresses: $n, outcome: "accepted", at: $now, why: ""
                 })
+            | del(.sources[$src].refused)
         ' <<< "$facts"); then
         log -l WARN "Cannot record the facts of '$cc'"
         return 1
@@ -664,20 +672,29 @@ _facts_accept() {
 }
 
 # -------------------------------------------------------------------------------------------------
-# _facts_turned_down <cc> <source> <outcome> <why> <now> - record a file a source did not give
+# _facts_turned_down <cc> <source> <outcome> <why> <now> [<hash> <addresses> <baseline> <share>]
+# - record a file a source did not give
 # -------------------------------------------------------------------------------------------------
 # <outcome> is "refused" (with <why>) or "not downloaded". Everything else stays, the baseline of
-# the source's size check included. Same return codes as _facts_accept.
+# the source's size check included. A size refusal passes the refused file's fingerprint, address
+# count, baseline and share, kept as the source's "refused" - the file the owner may accept; any
+# other outcome drops it. Same return codes as _facts_accept.
 # -------------------------------------------------------------------------------------------------
 _facts_turned_down() {
-    local cc="$1" source="$2" outcome="$3" why="$4" now="$5" facts json
+    local cc="$1" source="$2" outcome="$3" why="$4" now="$5" facts json refused='null'
     _facts_clock_ok "$now" || return 1
+    if [[ $# -ge 9 ]]; then
+        refused=$(jq -nc --arg hash "$6" --argjson n "$7" --argjson b "$8" --argjson s "$9" \
+            '{hash: $hash, addresses: $n, baseline: $b, share: $s}') || refused='null'
+    fi
     facts=$(_facts_read "$cc")
     if ! json=$(jq -c --arg src "$source" --arg outcome "$outcome" --arg why "$why" \
-            --argjson now "$now" '
+            --argjson now "$now" --argjson refused "$refused" '
             .version = 1
             | .sources = (.sources // {})
             | .sources[$src] = ((.sources[$src] // {}) + {outcome: $outcome, at: $now, why: $why})
+            | if $refused == null then del(.sources[$src].refused)
+              else .sources[$src].refused = $refused end
         ' <<< "$facts"); then
         log -l WARN "Cannot record the facts of '$cc'"
         return 1
@@ -839,11 +856,58 @@ ipset_verdict() {
 }
 
 # -------------------------------------------------------------------------------------------------
+# _ipset_pending_json <cc>... - the refused files that wait for the owner, as a JSON array
+# -------------------------------------------------------------------------------------------------
+# One entry per country given whose primary source's last outcome is a size refusal with its file
+# (the facts' "refused"), in the order given, the first 16: what the bot asks the owner about
+# (telegram-bot.md). An entry goes in only whole - the fingerprint 64 lowercase hex digits, the
+# share a whole number 0-79, the counts whole numbers IPv4 can hold, the time an epoch, the source
+# of the list the set holds a text of 1-64 characters - so the bot never skips one the shell wrote.
+# -------------------------------------------------------------------------------------------------
+_ipset_pending_json() {
+    local cc facts entry
+    local -a entries=()
+
+    for cc in "$@"; do
+        [[ -n $cc ]] || continue
+        (( ${#entries[@]} < 16 )) || break
+        facts=$(_facts_read "$cc")
+        entry=$(jq -c --arg cc "$cc" --arg p "$IPSET_PRIMARY_SOURCE" "$_IPSET_FACT_JQ"'
+            def hex64: type == "string"
+                and (explode | length == 64 and all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
+            def whole($max): type == "number" and . >= 0 and . <= $max and . == floor;
+            .sources[$p] as $s
+            | (.source | text) as $holding
+            | select(($s | type) == "object" and $s.outcome == "refused"
+                and ($s.refused | type) == "object")
+            | $s.refused as $r
+            | select(($r.hash | hex64) and ($r.share | whole(79))
+                and ($r.addresses | whole(4294967296)) and ($r.baseline | whole(4294967296))
+                and ($s.at | epoch) != "" and ($holding | length) >= 1 and ($holding | length) <= 64)
+            | {country: $cc, source: $p, fingerprint: $r.hash, share: $r.share,
+               addresses: $r.addresses, baseline: $r.baseline, refused: ($s.at | floor | todate),
+               holding: $holding}
+            ' <<< "$facts" 2>/dev/null) || entry=""
+        if [[ -n $entry ]]; then
+            entries+=("$entry")
+        fi
+    done
+
+    if (( ${#entries[@]} == 0 )); then
+        printf '[]\n'
+        return 0
+    fi
+    printf '%s\n' "${entries[@]}" | jq -sc '.'
+}
+
+# -------------------------------------------------------------------------------------------------
 # ipset_verdict_write <cc>... - write the verdict on the countries given for watchd
 # -------------------------------------------------------------------------------------------------
 # <data_dir>/ipsets/freshness.json, version 1, through a temp file beside it, mode 0644:
 #   {"version": 1, "checked": "<UTC RFC 3339>", "countries": [<sorted>], "stale": <bool>,
-#    "reasons": [...]}
+#    "reasons": [...], "pending": [...]}
+# pending is the bot's (_ipset_pending_json), written whether the lists are stale or not; watchd
+# ignores it.
 # At most 16 reasons - more become the first 15 and "and <N> more" - of at most 200 characters:
 # watchd refuses a file past those bounds. Sets IPSET_REASONS to the reasons written and
 # IPSET_REASONS_TOTAL to how many there were before the cap. Returns 0:
@@ -851,7 +915,7 @@ ipset_verdict() {
 # before IPSET_CLOCK_FLOOR nothing is written either.
 # -------------------------------------------------------------------------------------------------
 ipset_verdict_write() {
-    local now dir file tmp verdict countries_json reasons_json json more i
+    local now dir file tmp verdict countries_json reasons_json pending_json json more i
     local -a reasons=()
 
     now=$(_ipset_now)
@@ -881,9 +945,12 @@ ipset_verdict_write() {
     countries_json=$(printf '%s\n' "$@" | LC_ALL=C sort -u | jq -Rnc '[inputs | select(length > 0)]')
     reasons_json=$(for i in ${reasons[@]+"${!reasons[@]}"}; do printf '%s\n' "${reasons[i]}"; done |
         jq -Rnc '[inputs]')
+    pending_json=$(_ipset_pending_json "$@") || pending_json=""
+    [[ -n $pending_json ]] || pending_json='[]'
     json=$(jq -nc --argjson now "$now" --argjson countries "$countries_json" --argjson reasons "$reasons_json" \
+        --argjson pending "$pending_json" \
         '{version: 1, checked: ($now | todate), countries: $countries, stale: ($reasons | length > 0),
-          reasons: $reasons}')
+          reasons: $reasons, pending: $pending}')
 
     mkdir -p "$dir" 2>/dev/null || true
     if ! tmp=$(mktemp "$dir/.freshness.XXXXXX" 2>/dev/null); then
@@ -958,6 +1025,18 @@ _ipset_baseline() {
     printf '%s\n' "$count"
 }
 
+# _ipset_accepted_fingerprint <cc> - the fingerprint IPSET_ACCEPT names for <cc>, or nothing
+_ipset_accepted_fingerprint() {
+    local word
+    for word in $IPSET_ACCEPT; do
+        if [[ $word == "$1="* ]]; then
+            printf '%s\n' "${word#*=}"
+            return 0
+        fi
+    done
+    return 0
+}
+
 # -------------------------------------------------------------------------------------------------
 # _ipset_fetch - download the list of a country from the first source that gives an acceptable one
 # -------------------------------------------------------------------------------------------------
@@ -967,6 +1046,10 @@ _ipset_baseline() {
 # records its outcome under its source id (_facts_turned_down), so a source's outcome is that of
 # the last of its URLs tried. A download that fails after IPSET_DOWNLOAD_TIMEOUT seconds or more
 # marks its host down, and the URLs on that host are skipped for the rest of the run.
+#
+# A country IPSET_ACCEPT names: the primary source's file whose fingerprint is the one named is
+# taken past the size check, on the owner's acceptance; IPSET_ACCEPT_RESULT[<cc>] says "taken", or
+# why not, from the primary source's last URL tried. Every other file keeps the check.
 #
 # Args:
 #   $1 - country code (2-letter ISO)
@@ -979,10 +1062,20 @@ _ipset_baseline() {
 _ipset_fetch() {
     local cc="$1" dest="$2"
     local dump facts raw parsed id template url host started now counts nets addresses base share
+    local hash named owned
+    # A reason the primary source's own file gave stands over a later URL that brings no file, as
+    # a size refusal does in the facts (size_refused below).
+    local file_reason=0
+    named=$(_ipset_accepted_fingerprint "$cc")
+    if [[ -n $named ]]; then
+        IPSET_ACCEPT_RESULT[$cc]="$IPSET_PRIMARY_SOURCE was not tried"
+    fi
     # The sources that had a URL tried in this fetch, and those recorded as skipped: a source
     # whose every URL is on a host that did not answer is "not downloaded" too, or the verdict
-    # would read an outcome from an earlier run.
-    local tried=" " skipped=" "
+    # would read an outcome from an earlier run. A source whose file the size check refused keeps
+    # that outcome when a later URL of it brings no file (size_refused): a jsDelivr blocked on the
+    # router's network would otherwise erase the refused file the owner is to be asked about.
+    local tried=" " skipped=" " size_refused=" "
 
     dump="$(_ipset_dump_dir)/$cc.dump"
     facts=$(_facts_read "$cc")
@@ -995,11 +1088,19 @@ _ipset_fetch() {
         url="${template//\{cc\}/$cc}"
         host="${url#*://}"
         host="${host%%/*}"
+        # Does this URL decide what happens to the file the owner accepted?
+        owned=0
+        if [[ -n $named && $id == "$IPSET_PRIMARY_SOURCE" ]]; then
+            owned=1
+        fi
         if [[ " $_IPSET_DOWN_HOSTS " == *" $host "* ]]; then
             log -l DEBUG "Skipping $url: $host did not answer earlier in this run"
             if [[ $tried != *" $id "* && $skipped != *" $id "* ]]; then
                 skipped="$skipped$id "
                 _facts_turned_down "$cc" "$id" "not downloaded" "" "$(_ipset_now)" || true
+            fi
+            if [[ $owned -eq 1 && $file_reason -eq 0 ]]; then
+                IPSET_ACCEPT_RESULT[$cc]="$id did not answer"
             fi
             continue
         fi
@@ -1012,27 +1113,61 @@ _ipset_fetch() {
             if (( now - started >= IPSET_DOWNLOAD_TIMEOUT )); then
                 _IPSET_DOWN_HOSTS="$_IPSET_DOWN_HOSTS $host"
                 log -l WARN "$host did not answer; skipping it for the rest of this run"
+                if [[ $owned -eq 1 && $file_reason -eq 0 ]]; then
+                    IPSET_ACCEPT_RESULT[$cc]="$id did not answer"
+                fi
+            elif [[ $owned -eq 1 && $file_reason -eq 0 ]]; then
+                IPSET_ACCEPT_RESULT[$cc]="$id was not downloaded"
             fi
             log -l WARN "$id: the list of '$cc' was not downloaded"
-            _facts_turned_down "$cc" "$id" "not downloaded" "" "$now" || true
+            if [[ $size_refused != *" $id "* ]]; then
+                _facts_turned_down "$cc" "$id" "not downloaded" "" "$now" || true
+            fi
             continue
         fi
 
         if ! counts=$(_zone_parse "$raw" "$parsed"); then
             log -l WARN "$id: the list of '$cc' is refused: $counts"
-            _facts_turned_down "$cc" "$id" refused "$counts" "$(_ipset_now)" || true
+            if [[ $size_refused != *" $id "* ]]; then
+                _facts_turned_down "$cc" "$id" refused "$counts" "$(_ipset_now)" || true
+            fi
+            if [[ $owned -eq 1 ]]; then
+                IPSET_ACCEPT_RESULT[$cc]="$id's file was refused: $counts"
+                file_reason=1
+            fi
             continue
         fi
         nets="${counts%% *}"
         addresses="${counts#* }"
 
+        hash=""
+        if [[ $owned -eq 1 ]]; then
+            hash=$(compute_hash "$parsed") || hash=""
+        fi
         base=$(_ipset_baseline "$facts" "$id" "$dump")
         if [[ -n $base && $base -gt 0 && ${IPSET_ACCEPT_SMALLER:-0} != 1 ]] &&
             (( addresses * 100 < base * IPSET_MIN_SHARE )); then
             share=$(( addresses * 100 / base ))
-            log -l WARN "$id: the list of '$cc' is refused: $share% of its previous list ($addresses addresses against $base); vpn-director.sh update --force takes it"
-            _facts_turned_down "$cc" "$id" refused "$share% of its previous list" "$(_ipset_now)" || true
-            continue
+            if [[ -n $hash && $hash == "$named" ]]; then
+                log -l WARN "$id: the list of '$cc' is taken at $share% of its previous list, on the owner's acceptance"
+            else
+                log -l WARN "$id: the list of '$cc' is refused: $share% of its previous list ($addresses addresses against $base); vpn-director.sh update --force takes it"
+                if [[ -z $hash ]]; then
+                    hash=$(compute_hash "$parsed") || hash=""
+                fi
+                if [[ -n $hash ]]; then
+                    _facts_turned_down "$cc" "$id" refused "$share% of its previous list" "$(_ipset_now)" \
+                        "$hash" "$addresses" "$base" "$share" || true
+                else
+                    _facts_turned_down "$cc" "$id" refused "$share% of its previous list" "$(_ipset_now)" || true
+                fi
+                size_refused="$size_refused$id "
+                if [[ $owned -eq 1 ]]; then
+                    IPSET_ACCEPT_RESULT[$cc]="$id now gives another file, $share% of its previous list"
+                    file_reason=1
+                fi
+                continue
+            fi
         fi
 
         if ! mv -f "$parsed" "$dest"; then
@@ -1043,6 +1178,13 @@ _ipset_fetch() {
         IPSET_FETCHED_NETWORKS="$nets"
         IPSET_FETCHED_ADDRESSES="$addresses"
         IPSET_FETCHED_HASH=$(compute_hash "$dest")
+        if [[ $owned -eq 1 ]]; then
+            if [[ $IPSET_FETCHED_HASH == "$named" ]]; then
+                IPSET_ACCEPT_RESULT[$cc]=taken
+            else
+                IPSET_ACCEPT_RESULT[$cc]="$id now gives another file, which passed the size check"
+            fi
+        fi
         rm -f "$raw"
         log "Accepted the list of '$cc' from $id: $nets networks, $addresses addresses"
         return 0
@@ -1425,6 +1567,10 @@ ipset_update() {
         return 0
     fi
     rm -f "$list"
+    # A file the owner accepted is taken only once its set holds it: one whose build failed was not.
+    if [[ ${IPSET_ACCEPT_RESULT[$spec]:-} == taken ]]; then
+        IPSET_ACCEPT_RESULT[$spec]="the set of $spec could not be built"
+    fi
 
     if [[ $had_set -eq 0 ]] && _ipset_exists "$spec"; then
         ipset destroy "$spec" 2>/dev/null || true
@@ -1448,6 +1594,7 @@ ipset_update() {
 ipset_update_all() {
     local cc rc
     _IPSET_DOWN_HOSTS=""
+    IPSET_ACCEPT_RESULT=()
     IPSET_NOT_UPDATED=()
     IPSET_MISSING=()
     for cc in "$@"; do
