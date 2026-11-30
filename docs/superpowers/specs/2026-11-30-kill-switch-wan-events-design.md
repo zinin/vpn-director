@@ -280,11 +280,16 @@ Xray's guards. `tproxy_apply` puts rule 200 back as it does today; the full appl
 
 ### 5. KeeneticOS
 
-Its tables are `2000 + idx` already. Whether NDM flushes the rule list, adds rules without a pref, or
-holds a rule at pref 1 is not known, and cannot be checked now. A new function of the platform
-contract says whether the fuse is on: Merlin yes, KeeneticOS no until checked on the KN-4521. Where
-it is off, nothing of section 1 is written or required; the minute check's firmware-tunnel part
-(section 3) runs on both.
+Neither cause is known there. Tunnel Director's tables are `2000 + idx` already, so no firmware
+fills them, and `iflayerchanged.d` applies when a tunnel's IPv4 layer comes up. NDM leaves the rule
+list alone: on the KN-4521, 40 of 40 DHCP renewals, the OpenVPN reconnects and a change of the LTE
+modem's ping-check rebuilt filter, mangle and nat and left `ip rule`, the tables and the sets
+(`keenetic.md`). Not measured: the WAN cable pulled and plugged back, a switch to the LTE backup and
+back. Nor whether NDM adds a rule without a pref or holds one at pref 1: its sources are closed, and
+a rule of NDM's that lands at pref 0 would sit ahead of its own policies and its LTE backup. A new
+function of the platform contract says whether the fuse is on: Merlin yes, KeeneticOS no until
+checked on the KN-4521, a remote router nobody can reach on site now. Where it is off, nothing of
+section 1 is written or required; the minute check's firmware-tunnel part (section 3) runs on both.
 
 ### 6. Docs
 
