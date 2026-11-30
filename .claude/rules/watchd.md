@@ -423,7 +423,9 @@ Country lists: once a minute watchd reads `<data_dir>/ipsets/freshness.json`, th
 the shell's rules are in `ipset-builder.md`). A missing file, one that is no regular file, and an
 invalid one (another version, bad JSON, over 64 KiB, more than 16 reasons, a reason over 200
 characters or holding a control character, `stale` disagreeing with `reasons`) are no evidence; an
-invalid one is a WARN once per file. A verdict whose `checked` is more than 7 days old is stale,
+invalid one is a WARN once per file. watchd ignores the file's `pending` - the refused files waiting
+for the owner, which the bot asks about (`telegram-bot.md`) - so a malformed one never costs it the
+verdict. A verdict whose `checked` is more than 7 days old is stale,
 `country lists not checked since <date>: the daily update is not running` - but that rule is no
 evidence either while `/tmp/vpn-director/stopped` exists or before the router has been up for 24
 hours, or while the clock reads earlier than `checked` (a boot before NTP): a router that was off

@@ -849,11 +849,58 @@ ipset_verdict() {
 }
 
 # -------------------------------------------------------------------------------------------------
+# _ipset_pending_json <cc>... - the refused files that wait for the owner, as a JSON array
+# -------------------------------------------------------------------------------------------------
+# One entry per country given whose primary source's last outcome is a size refusal with its file
+# (the facts' "refused"), in the order given, the first 16: what the bot asks the owner about
+# (telegram-bot.md). An entry goes in only whole - the fingerprint 64 lowercase hex digits, the
+# share a whole number 0-79, the counts whole numbers IPv4 can hold, the time an epoch, the source
+# of the list the set holds a text of 1-64 characters - so the bot never skips one the shell wrote.
+# -------------------------------------------------------------------------------------------------
+_ipset_pending_json() {
+    local cc facts entry
+    local -a entries=()
+
+    for cc in "$@"; do
+        [[ -n $cc ]] || continue
+        (( ${#entries[@]} < 16 )) || break
+        facts=$(_facts_read "$cc")
+        entry=$(jq -c --arg cc "$cc" --arg p "$IPSET_PRIMARY_SOURCE" "$_IPSET_FACT_JQ"'
+            def hex64: type == "string"
+                and (explode | length == 64 and all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
+            def whole($max): type == "number" and . >= 0 and . <= $max and . == floor;
+            .sources[$p] as $s
+            | (.source | text) as $holding
+            | select(($s | type) == "object" and $s.outcome == "refused"
+                and ($s.refused | type) == "object")
+            | $s.refused as $r
+            | select(($r.hash | hex64) and ($r.share | whole(79))
+                and ($r.addresses | whole(4294967296)) and ($r.baseline | whole(4294967296))
+                and ($s.at | epoch) != "" and ($holding | length) >= 1 and ($holding | length) <= 64)
+            | {country: $cc, source: $p, fingerprint: $r.hash, share: $r.share,
+               addresses: $r.addresses, baseline: $r.baseline, refused: ($s.at | floor | todate),
+               holding: $holding}
+            ' <<< "$facts" 2>/dev/null) || entry=""
+        if [[ -n $entry ]]; then
+            entries+=("$entry")
+        fi
+    done
+
+    if (( ${#entries[@]} == 0 )); then
+        printf '[]\n'
+        return 0
+    fi
+    printf '%s\n' "${entries[@]}" | jq -sc '.'
+}
+
+# -------------------------------------------------------------------------------------------------
 # ipset_verdict_write <cc>... - write the verdict on the countries given for watchd
 # -------------------------------------------------------------------------------------------------
 # <data_dir>/ipsets/freshness.json, version 1, through a temp file beside it, mode 0644:
 #   {"version": 1, "checked": "<UTC RFC 3339>", "countries": [<sorted>], "stale": <bool>,
-#    "reasons": [...]}
+#    "reasons": [...], "pending": [...]}
+# pending is the bot's (_ipset_pending_json), written whether the lists are stale or not; watchd
+# ignores it.
 # At most 16 reasons - more become the first 15 and "and <N> more" - of at most 200 characters:
 # watchd refuses a file past those bounds. Sets IPSET_REASONS to the reasons written and
 # IPSET_REASONS_TOTAL to how many there were before the cap. Returns 0:
@@ -861,7 +908,7 @@ ipset_verdict() {
 # before IPSET_CLOCK_FLOOR nothing is written either.
 # -------------------------------------------------------------------------------------------------
 ipset_verdict_write() {
-    local now dir file tmp verdict countries_json reasons_json json more i
+    local now dir file tmp verdict countries_json reasons_json pending_json json more i
     local -a reasons=()
 
     now=$(_ipset_now)
@@ -891,9 +938,12 @@ ipset_verdict_write() {
     countries_json=$(printf '%s\n' "$@" | LC_ALL=C sort -u | jq -Rnc '[inputs | select(length > 0)]')
     reasons_json=$(for i in ${reasons[@]+"${!reasons[@]}"}; do printf '%s\n' "${reasons[i]}"; done |
         jq -Rnc '[inputs]')
+    pending_json=$(_ipset_pending_json "$@") || pending_json=""
+    [[ -n $pending_json ]] || pending_json='[]'
     json=$(jq -nc --argjson now "$now" --argjson countries "$countries_json" --argjson reasons "$reasons_json" \
+        --argjson pending "$pending_json" \
         '{version: 1, checked: ($now | todate), countries: $countries, stale: ($reasons | length > 0),
-          reasons: $reasons}')
+          reasons: $reasons, pending: $pending}')
 
     mkdir -p "$dir" 2>/dev/null || true
     if ! tmp=$(mktemp "$dir/.freshness.XXXXXX" 2>/dev/null); then

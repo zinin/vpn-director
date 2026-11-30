@@ -108,12 +108,23 @@ country without a change history keeps it quiet. Ages are never negative.
 
 ```json
 {"version": 1, "checked": "2026-11-30T03:00:41Z", "countries": ["by", "ru"], "stale": true,
- "reasons": ["by: no list"]}
+ "reasons": ["by: no list"],
+ "pending": [{"country": "by", "source": "Loyalsoldier", "fingerprint": "<64 hex>", "share": 79,
+              "addresses": 1489000, "baseline": 1887613, "refused": "2026-11-30T03:00:12Z",
+              "holding": "ipverse"}]}
 ```
 
 At most 16 reasons (more become the first 15 and `and <N> more`) of at most 200 characters;
 `IPSET_REASONS` holds them. A file that cannot be written, or a clock before the floor, is a WARN
 and no write; watchd keeps its state, and its own rule fires once a verdict is 7 days old.
+
+`pending` (`_ipset_pending_json`) is the bot's, and watchd ignores it: one entry per required
+country whose primary source's last outcome is a size refusal with its file (the facts'
+`refused`), at most 16, written whether the lists are stale or not. `holding` is the facts'
+`source`, where the list the set holds came from. An entry goes in only whole - the fingerprint 64
+lowercase hex digits, the share a whole number 0-79, the counts whole numbers IPv4 can hold, the
+time an epoch, `holding` a text of 1-64 characters - so the bot never skips one the shell wrote.
+`apply` writes no verdict: a refusal during an `apply` is asked about after the next `update`.
 
 ## The update run
 

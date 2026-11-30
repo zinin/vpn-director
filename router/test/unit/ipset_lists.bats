@@ -461,7 +461,7 @@ fake_downloads() {
     _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
     ipset_verdict_write ru by
     run jq -c . "$IPS_BDR_DIR/ipsets/freshness.json"
-    assert_output '{"version":1,"checked":"2026-01-31T00:00:00Z","countries":["by","ru"],"stale":true,"reasons":["by: no list"]}'
+    assert_output '{"version":1,"checked":"2026-01-31T00:00:00Z","countries":["by","ru"],"stale":true,"reasons":["by: no list"],"pending":[]}'
     run stat -c %a "$IPS_BDR_DIR/ipsets/freshness.json"
     assert_output 644
     [ "${IPSET_REASONS[*]}" = "by: no list" ]
@@ -942,4 +942,66 @@ list_hash() { nets "$1" | LC_ALL=C sort -u | sha256sum | cut -c1-64; }
         run facts ru '.sources.Loyalsoldier.refused'
         assert_output null
     done
+}
+
+# ============================================================================
+# The refused files that wait for the owner (freshness.json's pending)
+# ============================================================================
+
+# pending_facts <cc> <facts json> - write the facts of <cc>
+pending_facts() { mkdir -p "$IPS_BDR_DIR/ipsets"; printf '%s\n' "$2" > "$IPS_BDR_DIR/ipsets/$1.facts.json"; }
+# refused_facts <cc> <hash> <share> [<source of the set's list>] - facts with a size refusal of Loyalsoldier
+refused_facts() {
+    pending_facts "$1" "$(jq -nc --arg h "$2" --argjson s "$3" --arg held "${4:-ipverse}" --argjson t "$NOW" \
+        '{version: 1, since: $t, source: $held, accepted: $t, addresses: 1024,
+          sources: {Loyalsoldier: {outcome: "refused", at: $t, why: "\($s)% of its previous list",
+                                   refused: {hash: $h, addresses: 768, baseline: 1024, share: $s}}}}')"
+}
+
+@test "ipset_verdict_write: a size refusal of the primary source waits as pending" {
+    load_ipset_module; export VPD_NOW=$NOW
+    local h; h=$(list_hash 3)
+    refused_facts by "$h" 75
+    ipset_verdict_write by
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output "[{\"country\":\"by\",\"source\":\"Loyalsoldier\",\"fingerprint\":\"$h\",\"share\":75,\"addresses\":768,\"baseline\":1024,\"refused\":\"2026-01-31T00:00:00Z\",\"holding\":\"ipverse\"}]"
+}
+
+@test "ipset_verdict_write: nothing waits for another outcome, another source, or no facts" {
+    load_ipset_module; export VPD_NOW=$NOW
+    pending_facts by '{"version": 1, "source": "ipverse", "sources": {"Loyalsoldier": {"outcome": "not downloaded", "at": 1769817600}}}'
+    pending_facts kz '{"version": 1, "source": "Loyalsoldier", "sources": {"ipverse": {"outcome": "refused", "at": 1769817600, "refused": {"hash": "'"$(list_hash 3)"'", "addresses": 768, "baseline": 1024, "share": 75}}}}'
+    ipset_verdict_write by kz ru
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output '[]'
+}
+
+@test "ipset_verdict_write: a pending entry with a malformed value is left out" {
+    load_ipset_module; export VPD_NOW=$NOW
+    local h; h=$(list_hash 3)
+    local -a bad=("abc" "${h^^}" "${h}0")
+    local f
+    for f in "${bad[@]}"; do
+        refused_facts by "$f" 75
+        ipset_verdict_write by
+        run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"
+        assert_output '[]'
+    done
+    refused_facts by "$h" 80; ipset_verdict_write by
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"; assert_output '[]'
+    refused_facts by "$h" 75 $'ipv\x1fverse'; ipset_verdict_write by
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"; assert_output '[]'
+    refused_facts by "$h" 75 "$(printf 'x%.0s' {1..65})"; ipset_verdict_write by
+    run jq -c '.pending' "$IPS_BDR_DIR/ipsets/freshness.json"; assert_output '[]'
+}
+
+@test "ipset_verdict_write: at most 16 entries pending" {
+    load_ipset_module; export VPD_NOW=$NOW
+    local cc; local -a ccs=()
+    for cc in aa ab ac ad ae af ag ah ai aj ak al am an ao ap aq; do
+        refused_facts "$cc" "$(list_hash 3)" 75; ccs+=("$cc")
+    done
+    ipset_verdict_write "${ccs[@]}"
+    run jq '.pending | length' "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output 16
 }
