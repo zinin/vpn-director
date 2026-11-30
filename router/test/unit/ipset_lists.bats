@@ -148,3 +148,219 @@ facts() { jq -c "$2" "$IPS_BDR_DIR/ipsets/$1.facts.json"; }
     [ -e "$IPS_BDR_DIR/ipsets/ru.facts.json" ]
     [ ! -e "$IPS_BDR_DIR/ipsets/by.facts.json" ]
 }
+
+# ============================================================================
+# _ipset_fetch, ipset_update - the sources, the size check, keeping a list
+# ============================================================================
+
+NOW=1769817600   # 2026-01-31T00:00:00Z
+DAY=86400
+
+# source_url <n> <cc> - URL n of IPSET_SOURCES for <cc>
+source_url() {
+    local u
+    u=$(sed -n "${1}p" <<< "$IPSET_SOURCES" | awk '{ print $2 }')
+    printf '%s\n' "${u//\{cc\}/$2}"
+}
+
+# nets <n> - n /24 networks of 10.0.0.0/16, 256 addresses each
+nets() {
+    local i
+    for ((i = 0; i < $1; i++)); do printf '10.0.%d.0/24\n' "$i"; done
+}
+
+# serve <url> <content> - what the fake download_file answers for <url>
+serve() {
+    mkdir -p "$BATS_TEST_TMPDIR/served"
+    printf '%s\n' "$2" > "$BATS_TEST_TMPDIR/served/$(printf '%s' "$1" | sha256sum | cut -c1-16)"
+}
+
+# fake_downloads - download_file answers from serve(), logs each URL, and for a URL on HANG_HOST
+# spends 31 s of VPD_NOW and fails
+fake_downloads() {
+    export VPD_NOW=$NOW
+    download_file() {
+        printf '%s\n' "$1" >> "$BATS_TEST_TMPDIR/downloads"
+        if [[ -n ${HANG_HOST:-} && $1 == *"://$HANG_HOST/"* ]]; then
+            VPD_NOW=$((VPD_NOW + 31))
+            return 1
+        fi
+        local f
+        f="$BATS_TEST_TMPDIR/served/$(printf '%s' "$1" | sha256sum | cut -c1-16)"
+        [[ -f $f ]] && cp "$f" "$2"
+    }
+}
+
+@test "IPSET_SOURCES: Loyalsoldier, the same through jsDelivr, then ipverse" {
+    load_ipset_module
+    run source_url 1 ru
+    assert_output "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/ru.txt"
+    run source_url 2 ru
+    assert_output "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/ru.txt"
+    run source_url 3 ru
+    assert_output "https://raw.githubusercontent.com/ipverse/geo-ip-blocks/master/country/ru/ru-ipv4.txt"
+    run awk '{ print $1 }' <<< "$IPSET_SOURCES"
+    assert_output $'Loyalsoldier\nLoyalsoldier\nipverse'
+}
+
+@test "_ipset_fetch: takes the first source whose file is accepted" {
+    load_ipset_module; fake_downloads
+    serve "$(source_url 1 ru)" "$(nets 4)"
+    serve "$(source_url 3 ru)" "$(nets 8)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE $IPSET_FETCHED_NETWORKS $IPSET_FETCHED_ADDRESSES" = "Loyalsoldier 4 1024" ]
+    run cat "$BATS_TEST_TMPDIR/downloads"
+    assert_output "$(source_url 1 ru)"
+}
+
+@test "_ipset_fetch: falls back to jsDelivr, then to ipverse" {
+    load_ipset_module; fake_downloads
+    serve "$(source_url 2 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = Loyalsoldier ]
+    serve "$(source_url 3 by)" "$(nets 2)"
+    _ipset_fetch by "$BATS_TEST_TMPDIR/list2"
+    [ "$IPSET_FETCHED_SOURCE" = ipverse ]
+    run facts by '.sources.Loyalsoldier | [.outcome, .at]'
+    assert_output "[\"not downloaded\",$NOW]"
+}
+
+@test "_ipset_fetch: refuses a file under 80% of the same source's last list" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    serve "$(source_url 2 ru)" "$(nets 3)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = ipverse ]
+    run facts ru '.sources.Loyalsoldier | [.outcome, .why, .addresses]'
+    assert_output '["refused","75% of its previous list",1024]'
+}
+
+@test "_ipset_fetch: measures a source against its own last list, not another's" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - 2 * DAY))
+    _facts_accept ru ipverse xxx 4096 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = Loyalsoldier ]
+}
+
+@test "_ipset_fetch: holds a source's first file to the list the set holds" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru ipverse xxx 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    serve "$(source_url 2 ru)" "$(nets 3)"
+    run _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    assert_failure 1
+    run facts ru '.sources.Loyalsoldier.why'
+    assert_output '"75% of its previous list"'
+}
+
+@test "_ipset_fetch: a list from before this version is measured by its dump" {
+    load_ipset_module; fake_downloads
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    { echo "create ru hash:net family inet hashsize 1024 maxelem 1024"; nets 4 | sed 's/^/add ru /'; } > "$IPS_BDR_DIR/ipsets/ru.dump"
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    serve "$(source_url 2 ru)" "$(nets 3)"
+    run _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    assert_failure 1
+    run facts ru '.sources.Loyalsoldier.why'
+    assert_output '"75% of its previous list"'
+}
+
+@test "_ipset_fetch: without a baseline any file with a network passes" {
+    load_ipset_module; fake_downloads
+    serve "$(source_url 1 ru)" "$(nets 1)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_ADDRESSES" = 256 ]
+}
+
+@test "_ipset_fetch: IPSET_ACCEPT_SMALLER takes a list that shrank" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    IPSET_ACCEPT_SMALLER=1 _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE $IPSET_FETCHED_ADDRESSES" = "Loyalsoldier 768" ]
+}
+
+@test "_ipset_fetch: an HTML page or a cut file is refused and the next source tried" {
+    load_ipset_module; fake_downloads
+    serve "$(source_url 1 ru)" '<!DOCTYPE html><html>404</html>'
+    serve "$(source_url 2 ru)" "$(nets 2)"$'\n192.0.2.'
+    serve "$(source_url 3 ru)" "$(nets 2)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "$IPSET_FETCHED_SOURCE" = ipverse ]
+    run facts ru '.sources.Loyalsoldier | [.outcome, .why]'
+    assert_output '["refused","line 3: not an IPv4 network"]'
+}
+
+@test "_ipset_fetch: a host that does not answer is skipped for the rest of the run" {
+    load_ipset_module; fake_downloads
+    export HANG_HOST=raw.githubusercontent.com
+    serve "$(source_url 2 ru)" "$(nets 2)"
+    serve "$(source_url 2 by)" "$(nets 2)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/l1"
+    _ipset_fetch by "$BATS_TEST_TMPDIR/l2"
+    run cat "$BATS_TEST_TMPDIR/downloads"
+    assert_output "$(source_url 1 ru)"$'\n'"$(source_url 2 ru)"$'\n'"$(source_url 2 by)"
+    grep -q "raw.githubusercontent.com did not answer; skipping it for the rest of this run" "$LOG_FILE"
+}
+
+@test "_ipset_fetch: a quick failure does not skip its host" {
+    load_ipset_module; fake_downloads
+    serve "$(source_url 2 ru)" "$(nets 2)"
+    serve "$(source_url 2 by)" "$(nets 2)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/l1"
+    _ipset_fetch by "$BATS_TEST_TMPDIR/l2"
+    run grep -c "^$(source_url 1 by)\$" "$BATS_TEST_TMPDIR/downloads"
+    assert_output 1
+}
+
+@test "ipset_update: records the facts of a list it builds" {
+    load_ipset_module; fake_downloads
+    serve "$(source_url 1 ru)" "$(nets 4)"
+    run ipset_update ru
+    assert_success
+    run facts ru '[.source, .addresses]'
+    assert_output '["Loyalsoldier",1024]'
+    [ -s "$IPS_BDR_DIR/ipsets/ru.dump" ]
+}
+
+@test "ipset_update: keeps the loaded set when no file is accepted" {
+    load_ipset_module; fake_downloads
+    run ipset_update ru
+    assert_failure 1
+    assert_output --partial "Country list 'ru' not updated; kept the list it holds"
+}
+
+@test "ipset_update: restores the dump of a set that is not loaded" {
+    load_ipset_module; fake_downloads
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    printf 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\n' > "$IPS_BDR_DIR/ipsets/by.dump"
+    : > /tmp/bats_ipset_calls.log
+    run ipset_update by
+    assert_failure 1
+    grep -q '^ipset restore -!' /tmp/bats_ipset_calls.log
+}
+
+@test "ipset_update: no set, no dump and no file is no list" {
+    load_ipset_module; fake_downloads
+    run ipset_update by
+    assert_failure 2
+    assert_output --partial "No country list for 'by'"
+}
+
+@test "ipset_update_all: tries every country and sorts the failures" {
+    load_ipset_module; fake_downloads
+    serve "$(source_url 1 kz)" "$(nets 2)"
+    ipset_update_all ru by kz
+    [ "${IPSET_NOT_UPDATED[*]}" = ru ]
+    [ "${IPSET_MISSING[*]}" = by ]
+}
+
+@test "ipset_ensure: a forced ensure keeps the loaded set when no file is accepted" {
+    load_ipset_module; fake_downloads
+    IPSET_FORCE_UPDATE=1 run ipset_ensure ru
+    assert_success
+}

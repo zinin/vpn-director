@@ -10,11 +10,14 @@
 # Dependencies:
 #   - common.sh (log, tmp_file, compute_hash, download_file, ensure_owned_dir)
 #   - config.sh (IPS_BDR_DIR)
+#   - jq (the facts and the verdict of the country lists)
 #
 # Public API:
 #   ipset_status()          - show loaded ipsets, sizes, cache info
 #   ipset_ensure()          - ensure ipset exists (load from cache or download)
-#   ipset_update()          - force fresh download of ipset
+#   ipset_update()          - download a fresh list of a country and build its set from it
+#   ipset_update_all()      - ipset_update every country; IPSET_NOT_UPDATED, IPSET_MISSING
+#   ipset_facts_prune()     - drop the facts of countries no longer required
 #
 # Internal functions (for testing):
 #   _next_pow2()            - round up to next power of 2
@@ -23,6 +26,10 @@
 #   parse_exclude_sets_from_json() - extract exclude codes from tunnels JSON (stdin)
 #   _ipset_exists()         - check if ipset exists
 #   _ipset_count()          - get entry count
+#   _zone_parse()           - check every line of a downloaded list, count its addresses
+#   _dump_addresses()       - the address count of an ipset dump
+#   _facts_read(), _facts_accept(), _facts_turned_down() - the facts of a country's list
+#   _ipset_fetch()          - the first acceptable list of a country from IPSET_SOURCES
 #
 # Usage:
 #   source lib/ipset.sh              # source and run main if any
@@ -114,13 +121,32 @@ IPSET_UNCHANGED_DAYS=14
 # "unchanged since 1970" would raise a false alarm once the clock is right.
 IPSET_CLOCK_FLOOR=1767225600
 
-# Source URLs for country zone files (priority order)
-# 1. GeoLite2 via FireHOL GitHub (most accurate)
-GEOLITE2_GITHUB_URL='https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/geolite2_country'
-# 2. IPDeny via FireHOL GitHub (mirror, not blocked)
-IPDENY_GITHUB_URL='https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/ipdeny_country'
-# 3. IPDeny direct (may be blocked in some regions)
-IPDENY_DIRECT_URL='https://www.ipdeny.com/ipblocks/data/aggregated'
+# Sources of the country lists, tried in this order for each country; the first file accepted
+# wins. One "<source id> <URL template>" per line, {cc} the country.
+#   Loyalsoldier - MaxMind GeoLite2, built weekly (Thursdays); CC BY-SA 4.0, includes GeoLite2 data
+#                  created by MaxMind. The second URL serves the same file through jsDelivr, for a
+#                  network that cannot reach raw.githubusercontent.com: one source, one clock.
+#   ipverse      - registry records including nested blocks (it sees leased ones), built daily;
+#                  CC0. It shows where a block is registered, not where its traffic goes, which is
+#                  why it is only the fallback.
+# FireHOL's mirrors and ipdeny.com are gone: GeoLite2 there froze in May 2026, ipdeny's ru in
+# October, and a fallback that downloads would hand stale data back without a word.
+IPSET_SOURCES='Loyalsoldier https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/{cc}.txt
+Loyalsoldier https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/{cc}.txt
+ipverse https://raw.githubusercontent.com/ipverse/geo-ip-blocks/master/country/{cc}/{cc}-ipv4.txt'
+
+# A file covering less than this share (%) of the addresses of the last list accepted from the same
+# source is refused: a download cut short, a broken build. Addresses, not lines: ipverse's by has
+# 60% of Loyalsoldier's lines for the same addresses. IPSET_ACCEPT_SMALLER=1 (--force) skips it.
+IPSET_MIN_SHARE=80
+
+# Seconds one download may take (download_file). A failed one that took this long marks its host
+# as not answering for the rest of the run: the update holds the VPN Director lock while it
+# downloads, and every --wait apply, watchd's failover among them, waits 120 s at most.
+IPSET_DOWNLOAD_TIMEOUT=30
+
+# Hosts that did not answer in this run, space-separated (ipset_update_all starts it empty).
+_IPSET_DOWN_HOSTS=""
 
 ###################################################################################################
 # Pure helper functions (defined before --source-only for testability)
@@ -623,51 +649,18 @@ ipset_facts_prune() {
 }
 
 # -------------------------------------------------------------------------------------------------
-# _try_download_zone - download zone file from URL, filter comments, validate CIDR format
-# -------------------------------------------------------------------------------------------------
-# Args:
-#   $1 - URL to download from
-#   $2 - temporary file path for download
-#   $3 - destination file path
-# Returns:
-#   0 on success, 1 on failure (download error, invalid format)
-# -------------------------------------------------------------------------------------------------
-_try_download_zone() {
-    local url="$1" tmp_file="$2" dest="$3"
-
-    # Download with 30 sec timeout
-    if ! download_file "$url" "$tmp_file" 30; then
-        rm -f "$tmp_file"
-        return 1
-    fi
-
-    # Filter comments and empty lines (|| true prevents exit under set -e if all lines filtered)
-    grep -v '^#' "$tmp_file" 2>/dev/null | grep -v '^[[:space:]]*$' > "${tmp_file}.filtered" || true
-    mv "${tmp_file}.filtered" "$tmp_file"
-
-    # Validate: file must be non-empty and first line must be CIDR format
-    if [[ ! -s "$tmp_file" ]] || ! head -1 "$tmp_file" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+'; then
-        log -l DEBUG "Invalid CIDR format from $url"
-        rm -f "$tmp_file"
-        return 1
-    fi
-
-    mv "$tmp_file" "$dest"
-    return 0
-}
-
-# -------------------------------------------------------------------------------------------------
 # _try_manual_fallback - prompt user to manually download zone file (interactive only)
 # -------------------------------------------------------------------------------------------------
 # Args:
 #   $1 - country code
 #   $2 - destination file path
 # Returns:
-#   0 on success, 1 on failure or non-interactive mode
+#   0 on success - the file passed _zone_parse into $2, the IPSET_FETCHED_* globals set, source
+#   "manual"; 1 on failure or non-interactive mode
 # -------------------------------------------------------------------------------------------------
 _try_manual_fallback() {
     local cc="$1" dest="$2"
-    local fallback_path="/tmp/${cc}.zone"
+    local fallback_path="/tmp/${cc}.zone" counts
 
     # Only in interactive mode
     [[ ! -t 0 ]] && return 1
@@ -678,14 +671,13 @@ _try_manual_fallback() {
     printf 'Press Enter when ready (or Ctrl+C to cancel): '
     read -r
 
-    if [[ -f "$fallback_path" ]]; then
-        # Filter comments and validate (|| true prevents exit under set -e)
-        grep -v '^#' "$fallback_path" 2>/dev/null | grep -v '^[[:space:]]*$' > "$dest" || true
-        if [[ -s "$dest" ]] && head -1 "$dest" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+'; then
-            log "Using manually provided zone for '$cc'"
-            return 0
-        fi
-        rm -f "$dest"
+    if [[ -f "$fallback_path" ]] && counts=$(_zone_parse "$fallback_path" "$dest"); then
+        IPSET_FETCHED_SOURCE=manual
+        IPSET_FETCHED_NETWORKS="${counts%% *}"
+        IPSET_FETCHED_ADDRESSES="${counts#* }"
+        IPSET_FETCHED_HASH=$(compute_hash "$dest")
+        log "Using manually provided zone for '$cc'"
+        return 0
     fi
 
     log -l ERROR "Manual fallback failed for '$cc'"
@@ -693,59 +685,107 @@ _try_manual_fallback() {
 }
 
 # -------------------------------------------------------------------------------------------------
-# _download_zone_multi_source - download zone file trying multiple sources
+# _ipset_baseline <facts> <source> <dump> - the address count a source's file is measured against
 # -------------------------------------------------------------------------------------------------
-# Tries sources in priority order:
-#   1. GeoLite2 via GitHub (most accurate)
-#   2. IPDeny via GitHub (mirror)
-#   3. IPDeny direct (may be blocked)
-#   4. Manual fallback (interactive only)
+# The last list accepted from the same source; for a source that has given none, the list the set
+# holds - its recorded count, or the count of its dump for a list from before the facts. Prints
+# nothing when there is no baseline: any file with a network then passes.
+# -------------------------------------------------------------------------------------------------
+_ipset_baseline() {
+    local facts="$1" source="$2" dump="$3" count
+    count=$(jq -r --arg src "$source" \
+        '(.sources[$src].addresses // .addresses // empty) | numbers' <<< "$facts" 2>/dev/null) || count=""
+    if [[ -z $count ]]; then
+        count=$(_dump_addresses "$dump" 2>/dev/null) || count=""
+    fi
+    printf '%s\n' "$count"
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_fetch - download the list of a country from the first source that gives an acceptable one
+# -------------------------------------------------------------------------------------------------
+# Tries each line of IPSET_SOURCES, then the interactive manual fallback. A file is accepted when
+# _zone_parse takes every line of it and it covers at least IPSET_MIN_SHARE % of its baseline
+# (_ipset_baseline; IPSET_ACCEPT_SMALLER=1 skips that check). Every attempt that gives no file
+# records its outcome under its source id (_facts_turned_down), so a source's outcome is that of
+# the last of its URLs tried. A download that fails after IPSET_DOWNLOAD_TIMEOUT seconds or more
+# marks its host down, and the URLs on that host are skipped for the rest of the run.
 #
 # Args:
 #   $1 - country code (2-letter ISO)
-#   $2 - destination file path
+#   $2 - where the accepted list goes (a.b.c.d/len lines, sorted)
 # Returns:
-#   0 on success, 1 if all sources failed
+#   0 - accepted; IPSET_FETCHED_SOURCE, IPSET_FETCHED_HASH, IPSET_FETCHED_NETWORKS and
+#       IPSET_FETCHED_ADDRESSES describe it
+#   1 - no source gave an acceptable file
 # -------------------------------------------------------------------------------------------------
-_download_zone_multi_source() {
+_ipset_fetch() {
     local cc="$1" dest="$2"
-    local url tmp_file
+    local dump facts raw parsed id template url host started now counts nets addresses base share
 
-    tmp_file=$(tmp_file)
+    dump="$(_ipset_dump_dir)/$cc.dump"
+    facts=$(_facts_read "$cc")
+    raw=$(tmp_file)
+    parsed=$(tmp_file)
 
-    # Source 1: GeoLite2 via GitHub
-    url="${GEOLITE2_GITHUB_URL}/country_${cc}.netset"
-    log "Trying geolite2-github for '$cc'..."
-    if _try_download_zone "$url" "$tmp_file" "$dest"; then
-        log "Downloaded zone for '$cc' from geolite2-github"
+    # The sources come in on descriptor 3: nothing a download runs may read them off stdin.
+    while IFS=' ' read -r id template <&3; do
+        [[ -n $id && -n $template ]] || continue
+        url="${template//\{cc\}/$cc}"
+        host="${url#*://}"
+        host="${host%%/*}"
+        if [[ " $_IPSET_DOWN_HOSTS " == *" $host "* ]]; then
+            log -l DEBUG "Skipping $url: $host did not answer earlier in this run"
+            continue
+        fi
+
+        log "Trying $id for '$cc': $url"
+        started=$(_ipset_now)
+        if ! download_file "$url" "$raw" "$IPSET_DOWNLOAD_TIMEOUT"; then
+            now=$(_ipset_now)
+            if (( now - started >= IPSET_DOWNLOAD_TIMEOUT )); then
+                _IPSET_DOWN_HOSTS="$_IPSET_DOWN_HOSTS $host"
+                log -l WARN "$host did not answer; skipping it for the rest of this run"
+            fi
+            log -l WARN "$id: the list of '$cc' was not downloaded"
+            _facts_turned_down "$cc" "$id" "not downloaded" "" "$now" || true
+            continue
+        fi
+
+        if ! counts=$(_zone_parse "$raw" "$parsed"); then
+            log -l WARN "$id: the list of '$cc' is refused: $counts"
+            _facts_turned_down "$cc" "$id" refused "$counts" "$(_ipset_now)" || true
+            continue
+        fi
+        nets="${counts%% *}"
+        addresses="${counts#* }"
+
+        base=$(_ipset_baseline "$facts" "$id" "$dump")
+        if [[ -n $base && $base -gt 0 && ${IPSET_ACCEPT_SMALLER:-0} != 1 ]] &&
+            (( addresses * 100 < base * IPSET_MIN_SHARE )); then
+            share=$(( addresses * 100 / base ))
+            log -l WARN "$id: the list of '$cc' is refused: $share% of its previous list ($addresses addresses against $base); vpn-director.sh update --force takes it"
+            _facts_turned_down "$cc" "$id" refused "$share% of its previous list" "$(_ipset_now)" || true
+            continue
+        fi
+
+        if ! mv -f "$parsed" "$dest"; then
+            log -l WARN "$id: cannot keep the list of '$cc'"
+            continue
+        fi
+        IPSET_FETCHED_SOURCE="$id"
+        IPSET_FETCHED_NETWORKS="$nets"
+        IPSET_FETCHED_ADDRESSES="$addresses"
+        IPSET_FETCHED_HASH=$(compute_hash "$dest")
+        rm -f "$raw"
+        log "Accepted the list of '$cc' from $id: $nets networks, $addresses addresses"
         return 0
-    fi
-    log -l ERROR "geolite2-github failed for '$cc'"
+    done 3<<< "$IPSET_SOURCES"
 
-    # Source 2: IPDeny via GitHub
-    url="${IPDENY_GITHUB_URL}/id_country_${cc}.netset"
-    log "Trying ipdeny-github for '$cc'..."
-    if _try_download_zone "$url" "$tmp_file" "$dest"; then
-        log "Downloaded zone for '$cc' from ipdeny-github"
-        return 0
-    fi
-    log -l ERROR "ipdeny-github failed for '$cc'"
-
-    # Source 3: IPDeny direct
-    url="${IPDENY_DIRECT_URL}/${cc}-aggregated.zone"
-    log "Trying ipdeny-direct for '$cc'..."
-    if _try_download_zone "$url" "$tmp_file" "$dest"; then
-        log "Downloaded zone for '$cc' from ipdeny-direct"
-        return 0
-    fi
-    log -l ERROR "ipdeny-direct failed for '$cc'"
-
-    # Source 4: Manual fallback (interactive only)
+    rm -f "$raw" "$parsed"
     if _try_manual_fallback "$cc" "$dest"; then
         return 0
     fi
-
-    rm -f "$tmp_file"
     return 1
 }
 
@@ -795,16 +835,24 @@ _restore_from_cache() {
 }
 
 # -------------------------------------------------------------------------------------------------
-# _build_country_ipset - build a country ipset from IPdeny
+# _build_country_ipset - build a country ipset from an accepted list and save its dump
+# -------------------------------------------------------------------------------------------------
+# Args:
+#   $1 - country code
+#   $2 - dump directory
+#   $3 - the accepted list (_ipset_fetch), a network per line
+#   $4 - its network count, for the set's size
+# Returns 0 when the set holds the list, 1 when ipset refused it (the set is left as it was).
+# A dump that cannot be saved is a WARN: the set is built, and the next boot downloads it again.
 # -------------------------------------------------------------------------------------------------
 _build_country_ipset() {
-    local cc="$1" dump_dir="$2"
+    local cc="$1" dump_dir="$2" cidr_list="$3" cnt="${4:-0}"
     local set_name="$cc"
     local dump="${dump_dir}/${set_name}.dump"
-    local target_set cidr_list restore_script
-    local cnt=0 rc=0
+    local target_set restore_script
+    local rc=0
 
-    log "Building country ipset '$set_name'..."
+    log "Building country ipset '$set_name' ($cnt networks)..."
 
     # Decide whether we need a temporary set (for "hot" updates) or in-place create
     if _ipset_exists "$set_name"; then
@@ -813,16 +861,6 @@ _build_country_ipset() {
     else
         target_set="$set_name"
     fi
-
-    # Download CIDR list
-    cidr_list=$(tmp_file)
-    if ! _download_zone_multi_source "$cc" "$cidr_list"; then
-        rm -f "$cidr_list"
-        return 1
-    fi
-
-    cnt=$(wc -l < "$cidr_list")
-    log "Total CIDRs for ipset '$set_name': $cnt"
 
     # Generate an ipset-restore script
     restore_script=$(tmp_file)
@@ -842,7 +880,7 @@ _build_country_ipset() {
     # Apply
     log "Applying ipset '$set_name'..."
     ipset restore -! < "$restore_script" || rc=$?
-    rm -f "$restore_script" "$cidr_list"
+    rm -f "$restore_script"
 
     if [[ $rc -ne 0 ]]; then
         log -l ERROR "Failed to build ipset '$set_name'"
@@ -850,7 +888,9 @@ _build_country_ipset() {
     fi
 
     # Save dump
-    ipset save "$set_name" > "$dump"
+    if ! ipset save "$set_name" > "$dump"; then
+        log -l WARN "Cannot save the dump of ipset '$set_name'; the next boot downloads it again"
+    fi
 
     cnt=$(_ipset_count "$set_name")
     if [[ $target_set == "$set_name" ]]; then
@@ -920,12 +960,13 @@ ipset_status() {
 # Usage:
 #   ipset_ensure "ru"           # ensure country ipset 'ru' exists
 #
-# Input is normalized and validated (trim, lowercase, valid ISO codes).
-# Combo sets (comma-separated) are no longer supported.
+# The dump restores the set, unless IPSET_FORCE_UPDATE=1 (apply --force) asks for a download or
+# there is no usable dump; then ipset_update. Returns 0 while the set holds a list, 1 when it
+# holds none. Input is normalized and validated (trim, lowercase, valid ISO codes); combo sets
+# (comma-separated) are no longer supported.
 # -------------------------------------------------------------------------------------------------
 ipset_ensure() {
-    local raw_spec="$1" spec
-    local dump_dir="${IPS_BDR_DIR:-/opt/vpn-director/data}/ipsets"
+    local raw_spec="$1" spec dump_dir rc=0
 
     # Normalize and validate input
     if ! spec=$(_normalize_spec "$raw_spec"); then
@@ -933,44 +974,88 @@ ipset_ensure() {
         return 1
     fi
 
+    dump_dir="$(_ipset_dump_dir)"
     mkdir -p "$dump_dir"
 
-    # Single country set only (combo support removed)
-    local set_name="$spec"
-    local dump="${dump_dir}/${set_name}.dump"
-
     # Try restore from cache first (skip if IPSET_FORCE_UPDATE is set)
-    if _restore_from_cache "$set_name" "$dump" "${IPSET_FORCE_UPDATE:-0}"; then
+    if _restore_from_cache "$spec" "$dump_dir/$spec.dump" "${IPSET_FORCE_UPDATE:-0}"; then
         return 0
     fi
 
-    # Need to download and build
-    _build_country_ipset "$spec" "$dump_dir"
+    ipset_update "$spec" || rc=$?
+    [[ $rc -ne 2 ]]
 }
 
 # -------------------------------------------------------------------------------------------------
-# ipset_update - force fresh download of ipset
+# ipset_update - download a fresh list of a country and build its set from it
 # -------------------------------------------------------------------------------------------------
 # Usage:
 #   ipset_update "ru"           # force update country ipset 'ru'
 #
-# Input is normalized and validated (trim, lowercase, valid ISO codes).
-# Combo sets (comma-separated) are no longer supported.
+# A country whose sources give no acceptable file keeps the list its set holds: the loaded set,
+# or its dump restored when the set is not loaded. Callers run it on the left of "||", where
+# errexit is off: every failure that matters is checked here.
+#
+# Returns:
+#   0 - updated; its facts recorded (_facts_accept)
+#   1 - not updated; the set holds the list it held
+#   2 - no list at all: no file accepted, no set, no dump (also for an invalid spec)
 # -------------------------------------------------------------------------------------------------
 ipset_update() {
-    local raw_spec="$1" spec
-    local dump_dir="${IPS_BDR_DIR:-/opt/vpn-director/data}/ipsets"
+    local raw_spec="$1" spec dump_dir list
 
     # Normalize and validate input
     if ! spec=$(_normalize_spec "$raw_spec"); then
         log -l ERROR "ipset_update: invalid spec '$raw_spec'"
+        return 2
+    fi
+
+    dump_dir="$(_ipset_dump_dir)"
+    if ! mkdir -p "$dump_dir"; then
+        log -l WARN "Cannot create $dump_dir"
+    fi
+
+    list=$(tmp_file)
+    if _ipset_fetch "$spec" "$list" &&
+        _build_country_ipset "$spec" "$dump_dir" "$list" "$IPSET_FETCHED_NETWORKS"; then
+        _facts_accept "$spec" "$IPSET_FETCHED_SOURCE" "$IPSET_FETCHED_HASH" \
+            "$IPSET_FETCHED_ADDRESSES" "$(_ipset_now)" || true
+        rm -f "$list"
+        return 0
+    fi
+    rm -f "$list"
+
+    if _ipset_exists "$spec" || _restore_from_cache "$spec" "$dump_dir/$spec.dump" 0; then
+        log -l WARN "Country list '$spec' not updated; kept the list it holds"
         return 1
     fi
 
-    mkdir -p "$dump_dir"
+    log -l ERROR "No country list for '$spec'"
+    return 2
+}
 
-    # Single country set - force rebuild
-    _build_country_ipset "$spec" "$dump_dir"
+# -------------------------------------------------------------------------------------------------
+# ipset_update_all - ipset_update every country given, whatever happened to the ones before it
+# -------------------------------------------------------------------------------------------------
+# Hosts that did not answer start over with the run. Sets IPSET_NOT_UPDATED (the countries that
+# kept the list they held) and IPSET_MISSING (the countries with no list at all); returns 0.
+# -------------------------------------------------------------------------------------------------
+ipset_update_all() {
+    local cc rc
+    _IPSET_DOWN_HOSTS=""
+    IPSET_NOT_UPDATED=()
+    IPSET_MISSING=()
+    for cc in "$@"; do
+        [[ -n $cc ]] || continue
+        rc=0
+        ipset_update "$cc" || rc=$?
+        case $rc in
+            0) ;;
+            1) IPSET_NOT_UPDATED+=("$cc") ;;
+            *) IPSET_MISSING+=("$cc") ;;
+        esac
+    done
+    return 0
 }
 
 # -------------------------------------------------------------------------------------------------
