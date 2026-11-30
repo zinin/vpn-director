@@ -288,7 +288,7 @@ modem's ping-check rebuilt filter, mangle and nat and left `ip rule`, the tables
 back. Nor whether NDM adds a rule without a pref or holds one at pref 1: its sources are closed, and
 a rule of NDM's that lands at pref 0 would sit ahead of its own policies and its LTE backup. A new
 function of the platform contract says whether the fuse is on: Merlin yes, KeeneticOS no until
-checked on the KN-4521, a remote router nobody can reach on site now. Where it is off, nothing of
+checked on the KN-4521, a remote router nobody can reach on site now (issue #77 holds the check). Where it is off, nothing of
 section 1 is written or required; the minute check's firmware-tunnel part (section 3) runs on both.
 
 ### 6. Docs
