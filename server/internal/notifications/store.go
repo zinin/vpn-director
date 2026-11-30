@@ -73,6 +73,7 @@ type Store struct {
 	pending         map[int64][]storedEvent
 	closed          map[int64]map[watchdapi.EventID]time.Time
 	health          map[string]json.RawMessage
+	ipsetHealth     *ipsetHealthState
 	storageError    string
 	// resolve answers the path of a store OpenStore could not open yet; nil
 	// once the store is open. backlog holds what Publish got meanwhile,
