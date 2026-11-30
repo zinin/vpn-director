@@ -165,7 +165,7 @@ func (c *Checker) notifyUsers(ctx context.Context, release *updater.Release) {
 		err := c.sender.SendWithKeyboard(user.ChatID, msg, keyboard)
 
 		if err != nil {
-			if isBlockedError(err) {
+			if telegram.IsBlockedError(err) {
 				slog.Info("User blocked bot, marking inactive", "username", user.Username)
 				_ = c.store.SetInactive(user.Username)
 			} else {
@@ -206,12 +206,4 @@ func (c *Checker) formatNotification(release *updater.Release) (string, tgbotapi
 	)
 
 	return sb.String(), keyboard
-}
-
-// isBlockedError checks if error indicates bot was blocked.
-func isBlockedError(err error) bool {
-	errStr := err.Error()
-	return strings.Contains(errStr, "bot was blocked") ||
-		strings.Contains(errStr, "chat not found") ||
-		strings.Contains(errStr, "user is deactivated")
 }
