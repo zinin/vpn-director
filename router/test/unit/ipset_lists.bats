@@ -849,3 +849,36 @@ restore_spy() {
     assert_success
     assert_output "1 256"
 }
+
+# ============================================================================
+# A dump that would not be restored is no list
+# ============================================================================
+
+@test "ipset_verdict: a dump that would not be restored is no list once the set is gone" {
+    load_ipset_module; export VPD_NOW=$NOW
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    # The mock holds no set "by"; the dumps are fresh, and there are no facts.
+    local c
+    for c in '' 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\nflush XRAY_CLIENTS\n'; do
+        printf '%b' "$c" > "$IPS_BDR_DIR/ipsets/by.dump"
+        run ipset_verdict by
+        assert_success
+        assert_output "by: no list"
+    done
+    printf 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\n' > "$IPS_BDR_DIR/ipsets/by.dump"
+    run ipset_verdict by
+    assert_success
+    assert_output ""
+}
+
+@test "_ipset_baseline: a dump that would not be restored is no baseline" {
+    load_ipset_module
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    printf 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\nadd XRAY_CLIENTS 0.0.0.0/1\n' > "$IPS_BDR_DIR/ipsets/by.dump"
+    run _ipset_baseline '{}' Loyalsoldier "$IPS_BDR_DIR/ipsets/by.dump"
+    assert_success
+    assert_output ""
+    printf 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\n' > "$IPS_BDR_DIR/ipsets/by.dump"
+    run _ipset_baseline '{}' Loyalsoldier "$IPS_BDR_DIR/ipsets/by.dump"
+    assert_output 256
+}

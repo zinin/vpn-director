@@ -781,7 +781,9 @@ ipset_verdict() {
     for cc in "$@"; do
         [[ -n $cc ]] || continue
         dump="$dump_dir/$cc.dump"
-        if ! _ipset_exists "$cc" && [[ ! -f $dump ]]; then
+        # Without its set, a country has a list only in a dump _restore_from_cache would restore:
+        # an empty or foreign one is no list, whatever its date.
+        if ! _ipset_exists "$cc" && ! _ipset_dump_entries "$dump" "$cc" > /dev/null; then
             printf '%s: no list\n' "$cc"
             all_unchanged=0
             continue
@@ -941,12 +943,15 @@ _try_manual_fallback() {
 # only as a whole number of addresses IPv4 can hold, as it goes into arithmetic.
 # -------------------------------------------------------------------------------------------------
 _ipset_baseline() {
-    local facts="$1" source="$2" dump="$3" count
+    local facts="$1" source="$2" dump="$3" count set_name
     count=$(jq -r --arg src "$source" '
         (.sources[$src].addresses // .addresses // empty)
         | select(type == "number" and . >= 0 and . <= 4294967296 and . == floor) | tostring
         ' <<< "$facts" 2>/dev/null) || count=""
-    if [[ -z $count ]]; then
+    # A dump is the list the set holds only when _restore_from_cache would restore it.
+    set_name="${dump##*/}"
+    set_name="${set_name%.dump}"
+    if [[ -z $count ]] && _ipset_dump_entries "$dump" "$set_name" > /dev/null; then
         count=$(_dump_addresses "$dump" 2>/dev/null) || count=""
     fi
     _ipset_digits count

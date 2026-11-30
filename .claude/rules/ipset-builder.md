@@ -56,8 +56,8 @@ file without an IPv4 network (`no IPv4 network`). The accepted list is `a.b.c.d/
 **Size check** (`_ipset_fetch`): a file covering less than `IPSET_MIN_SHARE` (80) % of the
 addresses of its baseline is refused, `<pct>% of its previous list`. The baseline
 (`_ipset_baseline`) is the last list accepted from the same source; for a source that gave none,
-the list the set holds (facts `.addresses`, else `_dump_addresses` of the dump); with neither, any
-file with a network passes. Addresses, not lines: ipverse's `by` has 60% of Loyalsoldier's lines
+the list the set holds (facts `.addresses`, else `_dump_addresses` of a dump `_ipset_dump_entries`
+takes); with neither, any file with a network passes. Addresses, not lines: ipverse's `by` has 60% of Loyalsoldier's lines
 for the same addresses. An address several networks hold counts once (`_zone_count` merges the
 ranges): a list or a dump may nest a block in another, and a source that drops the redundant entry
 has not shrunk. `IPSET_ACCEPT_SMALLER=1` - `--force` on `update` and `apply` - skips it.
@@ -92,7 +92,7 @@ only as a whole number IPv4 can hold (`_ipset_baseline`).
 
 | Rule | Reason |
 |------|--------|
-| A required country has no set and no dump | `<cc>: no list` |
+| A required country has no set and no dump `_restore_from_cache` would restore | `<cc>: no list` |
 | No file accepted from Loyalsoldier for more than `IPSET_STALE_DAYS` (7), and none from any source either | `<cc>: no list accepted since <date>; Loyalsoldier <outcome>` |
 | The same, while ipverse's lists keep coming | `<cc>: no list from Loyalsoldier since <date>, on ipverse; Loyalsoldier <outcome>` |
 | Every required country unchanged at its current source for more than `IPSET_UNCHANGED_DAYS` (14) | `<cc>: unchanged at <source> since <date>`, one per country |
