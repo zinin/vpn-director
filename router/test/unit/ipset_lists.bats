@@ -364,3 +364,138 @@ fake_downloads() {
     IPSET_FORCE_UPDATE=1 run ipset_ensure ru
     assert_success
 }
+
+# ============================================================================
+# ipset_verdict, ipset_verdict_write - are the lists stale, and the file for watchd
+# ============================================================================
+
+@test "ipset_verdict: fresh lists give no reason" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    run ipset_verdict ru
+    assert_success
+    assert_output ""
+}
+
+@test "ipset_verdict: a required country without a set or a dump has no list" {
+    load_ipset_module; export VPD_NOW=$NOW
+    run ipset_verdict by
+    assert_output "by: no list"
+}
+
+@test "ipset_verdict: nothing accepted for more than 7 days" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - 8 * DAY))
+    _facts_turned_down ru Loyalsoldier "not downloaded" "" $((NOW - DAY))
+    run ipset_verdict ru
+    assert_output "ru: no list accepted since 2026-01-23; Loyalsoldier not downloaded"
+}
+
+@test "ipset_verdict: a week on ipverse while Loyalsoldier is refused" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - 8 * DAY))
+    _facts_accept ru ipverse xxx 1024 $((NOW - DAY))
+    _facts_turned_down ru Loyalsoldier refused "71% of its previous list" $((NOW - DAY))
+    run ipset_verdict ru
+    assert_output "ru: no list from Loyalsoldier since 2026-01-23, on ipverse; Loyalsoldier refused: 71% of its previous list"
+}
+
+@test "ipset_verdict: a country Loyalsoldier never served counts from its first list" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru ipverse xxx 1024 $((NOW - 8 * DAY))
+    _facts_accept ru ipverse xxx 1024 $((NOW - DAY))
+    run ipset_verdict ru
+    assert_output "ru: no list from Loyalsoldier since 2026-01-23, on ipverse; Loyalsoldier not tried yet"
+}
+
+@test "ipset_verdict: every list unchanged for more than 14 days" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - 15 * DAY))
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    _facts_accept us Loyalsoldier bbb 1024 $((NOW - 30 * DAY))
+    _facts_accept us Loyalsoldier bbb 1024 $((NOW - DAY))
+    run ipset_verdict ru us
+    assert_output $'ru: unchanged at Loyalsoldier since 2026-01-16\nus: unchanged at Loyalsoldier since 2026-01-01'
+}
+
+@test "ipset_verdict: a small unchanged list beside a changing one is no reason" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    _facts_accept us Loyalsoldier bbb 1024 $((NOW - 30 * DAY))
+    _facts_accept us Loyalsoldier bbb 1024 $((NOW - DAY))
+    run ipset_verdict ru us
+    assert_output ""
+}
+
+@test "ipset_verdict: a country without a change history keeps rule 3 quiet" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - 15 * DAY))
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    run ipset_verdict ru us
+    assert_output ""
+}
+
+@test "ipset_verdict: a clock that went back counts no time" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW + 30 * DAY))
+    run ipset_verdict ru
+    assert_output ""
+}
+
+@test "ipset_verdict: a list from before this version counts from its dump" {
+    load_ipset_module; export VPD_NOW=$NOW
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    printf 'create us hash:net family inet hashsize 1024 maxelem 1024\nadd us 192.0.2.0/24\n' > "$IPS_BDR_DIR/ipsets/us.dump"
+    touch -d "@$((NOW - 8 * DAY))" "$IPS_BDR_DIR/ipsets/us.dump"
+    run ipset_verdict us
+    assert_output "us: no list accepted since 2026-01-23; Loyalsoldier not tried yet"
+}
+
+@test "ipset_verdict_write: writes the verdict for watchd" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    ipset_verdict_write ru by
+    run jq -c . "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output '{"version":1,"checked":"2026-01-31T00:00:00Z","countries":["by","ru"],"stale":true,"reasons":["by: no list"]}'
+    run stat -c %a "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output 644
+    [ "${IPSET_REASONS[*]}" = "by: no list" ]
+}
+
+@test "ipset_verdict_write: fresh lists, and none required, are not stale" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    ipset_verdict_write ru
+    run jq -c '[.stale, .reasons]' "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output '[false,[]]'
+    ipset_verdict_write
+    run jq -c '[.countries, .stale]' "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output '[[],false]'
+}
+
+@test "ipset_verdict_write: at most 16 reasons of at most 200 characters" {
+    load_ipset_module; export VPD_NOW=$NOW
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - 8 * DAY))
+    _facts_turned_down ru Loyalsoldier refused "$(printf 'x%.0s' {1..300})" $((NOW - DAY))
+    ipset_verdict_write ru ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be
+    run jq -r '.reasons | length, .[15], (map(length) | max)' "$IPS_BDR_DIR/ipsets/freshness.json"
+    assert_output $'16\nand 6 more\n200'
+}
+
+@test "ipset_verdict_write: a verdict that cannot be written is a WARN" {
+    load_ipset_module; export VPD_NOW=$NOW
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    chmod 555 "$IPS_BDR_DIR/ipsets"
+    run ipset_verdict_write ru
+    chmod 755 "$IPS_BDR_DIR/ipsets"
+    assert_success
+    assert_output --partial "Cannot write $IPS_BDR_DIR/ipsets/freshness.json; watchd keeps the last verdict"
+}
+
+@test "ipset_verdict_write: nothing is written while the clock reads before 2026" {
+    load_ipset_module; export VPD_NOW=1500000000
+    run ipset_verdict_write ru
+    assert_success
+    assert_output --partial "The clock reads before 2026; the verdict of the country lists is not written"
+    [ ! -e "$IPS_BDR_DIR/ipsets/freshness.json" ]
+}

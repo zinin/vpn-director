@@ -648,6 +648,161 @@ ipset_facts_prune() {
     return 0
 }
 
+###################################################################################################
+# The verdict on the country lists - are they stale - and the file watchd reads
+# -------------------------------------------------------------------------------------------------
+# The lists are stale when a required country has no list (no set, no dump); when one has had no
+# file accepted from IPSET_PRIMARY_SOURCE for more than IPSET_STALE_DAYS; or when every required
+# country's list from its current source has gone more than IPSET_UNCHANGED_DAYS without a change.
+# The last rule takes them all at once: a small list can stay unchanged for weeks at a live source,
+# and a country without a change history keeps it from firing. An age is never negative: a clock
+# that went back counts as no time passed.
+###################################################################################################
+
+# _ipset_date <epoch> - the UTC date of an epoch time, YYYY-MM-DD
+_ipset_date() {
+    jq -rn --argjson t "$1" '$t | todate[0:10]'
+}
+
+# _ipset_age <now> <then> - the seconds from <then> to <now>, never negative
+_ipset_age() {
+    local age=$(( $1 - $2 ))
+    if (( age < 0 )); then
+        age=0
+    fi
+    printf '%s\n' "$age"
+}
+
+# -------------------------------------------------------------------------------------------------
+# ipset_verdict <cc>... - the reasons the lists of the countries given are stale, one per line
+# -------------------------------------------------------------------------------------------------
+# Nothing when they are fresh. The reasons of each country come in the order given, those of the
+# last rule after them all:
+#   <cc>: no list
+#   <cc>: no list accepted since <date>; <primary's outcome>
+#   <cc>: no list from <primary> since <date>, on <source>; <primary's outcome>
+#   <cc>: unchanged at <source> since <date>
+# <primary's outcome> is "<primary> refused: <why>", "<primary> not downloaded" or "<primary> not
+# tried yet". A list from before the facts counts as accepted when its dump was written.
+# -------------------------------------------------------------------------------------------------
+ipset_verdict() {
+    local now dump_dir cc dump facts fields since source accepted p_accepted p_outcome p_why changed
+    local dump_time accepted_at primary_at primary_said all_unchanged=1
+    local stale_after=$(( IPSET_STALE_DAYS * 86400 )) unchanged_after=$(( IPSET_UNCHANGED_DAYS * 86400 ))
+    local -a unchanged=()
+
+    now=$(_ipset_now)
+    dump_dir="$(_ipset_dump_dir)"
+
+    for cc in "$@"; do
+        [[ -n $cc ]] || continue
+        dump="$dump_dir/$cc.dump"
+        if ! _ipset_exists "$cc" && [[ ! -f $dump ]]; then
+            printf '%s: no list\n' "$cc"
+            all_unchanged=0
+            continue
+        fi
+
+        facts=$(_facts_read "$cc")
+        fields=$(jq -r --arg p "$IPSET_PRIMARY_SOURCE" '[
+                (.since // ""), (.source // ""), (.accepted // ""),
+                (.sources[$p].accepted // ""), (.sources[$p].outcome // ""), (.sources[$p].why // ""),
+                ((.sources[.source // ""] // {}).changed // "")
+            ] | map(tostring) | join("\u001f")' <<< "$facts") || fields=""
+        IFS=$'\x1f' read -r since source accepted p_accepted p_outcome p_why changed <<< "$fields" || true
+
+        dump_time=""
+        if [[ -f $dump ]]; then
+            dump_time=$(date -r "$dump" +%s 2>/dev/null) || dump_time=""
+        fi
+        accepted_at="${accepted:-$dump_time}"
+        primary_at="${p_accepted:-${since:-$dump_time}}"
+
+        if [[ -n $primary_at ]] && (( $(_ipset_age "$now" "$primary_at") > stale_after )); then
+            case $p_outcome in
+                refused) primary_said="$IPSET_PRIMARY_SOURCE refused: $p_why" ;;
+                "not downloaded") primary_said="$IPSET_PRIMARY_SOURCE not downloaded" ;;
+                *) primary_said="$IPSET_PRIMARY_SOURCE not tried yet" ;;
+            esac
+            if [[ -z $accepted_at ]] || (( $(_ipset_age "$now" "$accepted_at") > stale_after )); then
+                printf '%s: no list accepted since %s; %s\n' \
+                    "$cc" "$(_ipset_date "${accepted_at:-$primary_at}")" "$primary_said"
+            else
+                printf '%s: no list from %s since %s, on %s; %s\n' \
+                    "$cc" "$IPSET_PRIMARY_SOURCE" "$(_ipset_date "$primary_at")" "$source" "$primary_said"
+            fi
+        fi
+
+        if [[ -n $source && -n $changed ]] && (( $(_ipset_age "$now" "$changed") > unchanged_after )); then
+            unchanged+=("$cc: unchanged at $source since $(_ipset_date "$changed")")
+        else
+            all_unchanged=0
+        fi
+    done
+
+    if [[ $all_unchanged -eq 1 && ${#unchanged[@]} -gt 0 ]]; then
+        printf '%s\n' "${unchanged[@]}"
+    fi
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# ipset_verdict_write <cc>... - write the verdict on the countries given for watchd
+# -------------------------------------------------------------------------------------------------
+# <data_dir>/ipsets/freshness.json, version 1, through a temp file beside it, mode 0644:
+#   {"version": 1, "checked": "<UTC RFC 3339>", "countries": [<sorted>], "stale": <bool>,
+#    "reasons": [...]}
+# At most 16 reasons - more become the first 15 and "and <N> more" - of at most 200 characters:
+# watchd refuses a file past those bounds. Sets IPSET_REASONS to the reasons written. Returns 0:
+# a file that cannot be written is a WARN, and watchd keeps the state it had; while the clock reads
+# before IPSET_CLOCK_FLOOR nothing is written either.
+# -------------------------------------------------------------------------------------------------
+ipset_verdict_write() {
+    local now dir file tmp verdict countries_json reasons_json json more i
+    local -a reasons=()
+
+    now=$(_ipset_now)
+    dir="$(_ipset_dump_dir)"
+    file="$dir/freshness.json"
+
+    verdict=$(ipset_verdict "$@")
+    if [[ -n $verdict ]]; then
+        mapfile -t reasons <<< "$verdict"
+    fi
+    if (( ${#reasons[@]} > 16 )); then
+        more=$(( ${#reasons[@]} - 15 ))
+        reasons=("${reasons[@]:0:15}" "and $more more")
+    fi
+    for i in "${!reasons[@]}"; do
+        reasons[i]="${reasons[i]:0:200}"
+    done
+    IPSET_REASONS=(${reasons[@]+"${reasons[@]}"})
+
+    if (( now < IPSET_CLOCK_FLOOR )); then
+        log -l WARN "The clock reads before 2026; the verdict of the country lists is not written"
+        return 0
+    fi
+
+    countries_json=$(printf '%s\n' "$@" | LC_ALL=C sort -u | jq -Rnc '[inputs | select(length > 0)]')
+    reasons_json=$(for i in ${reasons[@]+"${!reasons[@]}"}; do printf '%s\n' "${reasons[i]}"; done |
+        jq -Rnc '[inputs]')
+    json=$(jq -nc --argjson now "$now" --argjson countries "$countries_json" --argjson reasons "$reasons_json" \
+        '{version: 1, checked: ($now | todate), countries: $countries, stale: ($reasons | length > 0),
+          reasons: $reasons}')
+
+    mkdir -p "$dir" 2>/dev/null || true
+    if ! tmp=$(mktemp "$dir/.freshness.XXXXXX" 2>/dev/null); then
+        log -l WARN "Cannot write $file; watchd keeps the last verdict"
+        return 0
+    fi
+    if ! printf '%s\n' "$json" > "$tmp" || ! chmod 644 "$tmp" || ! mv -f "$tmp" "$file"; then
+        rm -f "$tmp"
+        log -l WARN "Cannot write $file; watchd keeps the last verdict"
+        return 0
+    fi
+    return 0
+}
+
 # -------------------------------------------------------------------------------------------------
 # _try_manual_fallback - prompt user to manually download zone file (interactive only)
 # -------------------------------------------------------------------------------------------------
