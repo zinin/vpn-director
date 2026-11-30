@@ -270,6 +270,18 @@ func TestIsBlockedError(t *testing.T) {
 	}
 }
 
+func TestIsForbidden(t *testing.T) {
+	kicked := &tgbotapi.Error{Code: 403, Message: "Forbidden: bot was kicked from the group chat"}
+	if !IsForbidden(kicked) || !IsForbidden(fmt.Errorf("send: %w", kicked)) {
+		t.Error("IsForbidden missed a 403")
+	}
+	for _, err := range []error{nil, &tgbotapi.Error{Code: 400}, &tgbotapi.Error{Code: 429}, errors.New("Forbidden")} {
+		if IsForbidden(err) {
+			t.Errorf("IsForbidden(%v) = true", err)
+		}
+	}
+}
+
 func TestIsBadRequest(t *testing.T) {
 	refusal := &tgbotapi.Error{Code: 400, Message: "Bad Request: can't parse entities"}
 	if !IsBadRequest(refusal) || !IsBadRequest(fmt.Errorf("send: %w", refusal)) {

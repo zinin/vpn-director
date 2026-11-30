@@ -1063,6 +1063,9 @@ _ipset_fetch() {
     local cc="$1" dest="$2"
     local dump facts raw parsed id template url host started now counts nets addresses base share
     local hash named owned
+    # A reason the primary source's own file gave stands over a later URL that brings no file, as
+    # a size refusal does in the facts (size_refused below).
+    local file_reason=0
     named=$(_ipset_accepted_fingerprint "$cc")
     if [[ -n $named ]]; then
         IPSET_ACCEPT_RESULT[$cc]="$IPSET_PRIMARY_SOURCE was not tried"
@@ -1096,7 +1099,7 @@ _ipset_fetch() {
                 skipped="$skipped$id "
                 _facts_turned_down "$cc" "$id" "not downloaded" "" "$(_ipset_now)" || true
             fi
-            if [[ $owned -eq 1 ]]; then
+            if [[ $owned -eq 1 && $file_reason -eq 0 ]]; then
                 IPSET_ACCEPT_RESULT[$cc]="$id did not answer"
             fi
             continue
@@ -1110,10 +1113,10 @@ _ipset_fetch() {
             if (( now - started >= IPSET_DOWNLOAD_TIMEOUT )); then
                 _IPSET_DOWN_HOSTS="$_IPSET_DOWN_HOSTS $host"
                 log -l WARN "$host did not answer; skipping it for the rest of this run"
-                if [[ $owned -eq 1 ]]; then
+                if [[ $owned -eq 1 && $file_reason -eq 0 ]]; then
                     IPSET_ACCEPT_RESULT[$cc]="$id did not answer"
                 fi
-            elif [[ $owned -eq 1 ]]; then
+            elif [[ $owned -eq 1 && $file_reason -eq 0 ]]; then
                 IPSET_ACCEPT_RESULT[$cc]="$id was not downloaded"
             fi
             log -l WARN "$id: the list of '$cc' was not downloaded"
@@ -1130,6 +1133,7 @@ _ipset_fetch() {
             fi
             if [[ $owned -eq 1 ]]; then
                 IPSET_ACCEPT_RESULT[$cc]="$id's file was refused: $counts"
+                file_reason=1
             fi
             continue
         fi
@@ -1160,6 +1164,7 @@ _ipset_fetch() {
                 size_refused="$size_refused$id "
                 if [[ $owned -eq 1 ]]; then
                     IPSET_ACCEPT_RESULT[$cc]="$id now gives another file, $share% of its previous list"
+                    file_reason=1
                 fi
                 continue
             fi
@@ -1562,6 +1567,10 @@ ipset_update() {
         return 0
     fi
     rm -f "$list"
+    # A file the owner accepted is taken only once its set holds it: one whose build failed was not.
+    if [[ ${IPSET_ACCEPT_RESULT[$spec]:-} == taken ]]; then
+        IPSET_ACCEPT_RESULT[$spec]="the set of $spec could not be built"
+    fi
 
     if [[ $had_set -eq 0 ]] && _ipset_exists "$spec"; then
         ipset destroy "$spec" 2>/dev/null || true

@@ -35,11 +35,11 @@ func NewListsHandler(sender telegram.MessageSender, dataDir func() (string, erro
 	}
 }
 
-// HandleCallback handles "lists:accept:<country>:<fingerprint prefix>". The data comes from the
-// chat and is checked like any input: only a fingerprint the verdict file lists as pending reaches
-// the shell, as an argument of its own.
+// HandleCallback handles "lists:accept:<country>:<fingerprint prefix>", which the bot has already
+// acknowledged, as it does every callback. The data comes from the chat and is checked like any
+// input: only a fingerprint the verdict file lists as pending reaches the shell, as an argument of
+// its own.
 func (h *ListsHandler) HandleCallback(cb *tgbotapi.CallbackQuery) {
-	_ = h.sender.AckCallback(cb.ID)
 	if cb.Message == nil || cb.Message.Chat == nil {
 		return
 	}
@@ -94,16 +94,18 @@ func (h *ListsHandler) find(country, prefix string) (countrylists.Pending, bool)
 	return countrylists.Pending{}, false
 }
 
-// accept runs the update and answers by its exit status: 0 or 1 took the file - the button leaves
-// the pressed message - 3 did not, and anything else failed.
+// accept runs the update and answers by what the script said. Its "Accepted: <country>" took the
+// file - the button leaves the pressed message, and a status other than 0 adds the run's last line
+// - while no exit status says so: a --wait that runs out exits 1 before the update starts. Without
+// that line, 3 did not take it, and anything else failed.
 func (h *ListsHandler) accept(chatID int64, messageID int, text string, p countrylists.Pending) {
 	result, err := h.accepter.UpdateAccept(p.Country, p.Fingerprint)
 	switch {
 	case err != nil:
 		_ = h.sender.SendPlain(chatID, fmt.Sprintf("%s: the update failed: %v", p.Country, err))
-	case result.ExitCode == 0 || result.ExitCode == 1:
+	case accepted(result.Output, p.Country):
 		reply := fmt.Sprintf("%s: %s's list accepted (%d%% of the last one)", p.Country, p.Source, p.Share)
-		if result.ExitCode == 1 {
+		if result.ExitCode != 0 {
 			if line := logMessage(lastOutputLine(result.Output)); line != "" {
 				reply += "\n" + line
 			}
@@ -117,6 +119,18 @@ func (h *ListsHandler) accept(chatID int64, messageID int, text string, p countr
 	default:
 		_ = h.sender.SendPlain(chatID, fmt.Sprintf("%s: the update failed: %s", p.Country, logMessage(lastOutputLine(result.Output))))
 	}
+}
+
+// accepted reports whether the output holds the script's "Accepted: <country>", which it logs once
+// the set holds the file.
+func accepted(output, country string) bool {
+	want := "Accepted: " + country
+	for _, line := range strings.Split(output, "\n") {
+		if logMessage(strings.TrimSpace(line)) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // notAcceptedReason is what the script said after "Not accepted: <country>: ", its last such line;

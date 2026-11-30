@@ -109,8 +109,12 @@ func newListsHandler(dir string, sender *listsSender, accepter *fakeAccepter) *L
 	return h
 }
 
+// acceptedBy is the line the script logs once it has taken the file of by.
+const acceptedBy = "2026-12-03T03:04:10 INFO  [vpn-director] - Accepted: by\n"
+
 func TestListsAcceptRunsTheNamedFile(t *testing.T) {
-	sender, accepter := &listsSender{}, &fakeAccepter{result: service.AcceptResult{ExitCode: 0}}
+	output := acceptedBy + "2026-12-03T03:05:00 INFO  [vpn-director] - Update complete\n"
+	sender, accepter := &listsSender{}, &fakeAccepter{result: service.AcceptResult{ExitCode: 0, Output: output}}
 	h := newListsHandler(listsDir(t, listsFP1), sender, accepter)
 
 	h.HandleCallback(press("lists:accept:by:" + listsFP1[:16]))
@@ -125,8 +129,8 @@ func TestListsAcceptRunsTheNamedFile(t *testing.T) {
 	if !reflect.DeepEqual(sender.plain, wantPlain) {
 		t.Errorf("replies = %q", sender.plain)
 	}
-	if !reflect.DeepEqual(sender.acks, []string{"cb1"}) {
-		t.Errorf("acks = %v", sender.acks)
+	if len(sender.acks) != 0 {
+		t.Errorf("acks = %v; the bot acknowledges every callback before routing it", sender.acks)
 	}
 	if len(sender.edits) != 1 {
 		t.Fatalf("edits = %+v; want the button taken off the pressed message", sender.edits)
@@ -139,12 +143,65 @@ func TestListsAcceptRunsTheNamedFile(t *testing.T) {
 }
 
 func TestListsAcceptExitOneAddsTheLastLine(t *testing.T) {
-	output := "2026-12-03T03:05:00 INFO  [vpn-director] - Update complete\n" +
+	output := acceptedBy + "2026-12-03T03:05:00 INFO  [vpn-director] - Update complete\n" +
 		"2026-12-03T03:05:00 ERROR [vpn-director] - Country lists out of date: ru: unchanged at Loyalsoldier since 2026-11-01\n"
 	sender, accepter := &listsSender{}, &fakeAccepter{result: service.AcceptResult{ExitCode: 1, Output: output}}
 	newListsHandler(listsDir(t, listsFP1), sender, accepter).HandleCallback(press("lists:accept:by:" + listsFP1[:16]))
 	want := "by: Loyalsoldier's list accepted (79% of the last one)\n" +
 		"Country lists out of date: ru: unchanged at Loyalsoldier since 2026-11-01"
+	if len(sender.plain) != 2 || sender.plain[1] != want {
+		t.Errorf("replies = %q; want %q last", sender.plain, want)
+	}
+	if len(sender.edits) != 1 {
+		t.Errorf("edits = %d; the list was taken", len(sender.edits))
+	}
+}
+
+// TestListsAcceptWantsTheScriptsWord: an exit status of 0 or 1 alone does not say the file was
+// taken - a --wait that runs out exits 1 before the update starts - so only the script's
+// "Accepted: <country>" counts, and without it the button stays.
+func TestListsAcceptWantsTheScriptsWord(t *testing.T) {
+	for name, tc := range map[string]struct {
+		result service.AcceptResult
+		want   string
+	}{
+		"the wait for the lock ran out": {
+			service.AcceptResult{ExitCode: 1, Output: "2026-12-03T03:07:00 ERROR [vpn-director] - " +
+				"Timed out waiting for lock (lock: /var/lock/vpn-director.lock, waited 120s)\n"},
+			"by: the update failed: Timed out waiting for lock (lock: /var/lock/vpn-director.lock, waited 120s)",
+		},
+		"a script without --accept": {
+			service.AcceptResult{ExitCode: 1, Output: "Unknown option: --accept\n"},
+			"by: the update failed: Unknown option: --accept",
+		},
+		"another country's word": {
+			service.AcceptResult{ExitCode: 0, Output: "2026-12-03T03:04:10 INFO  [vpn-director] - Accepted: ru\n" +
+				"2026-12-03T03:05:00 INFO  [vpn-director] - Update complete\n"},
+			"by: the update failed: Update complete",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sender := &listsSender{}
+			newListsHandler(listsDir(t, listsFP1), sender, &fakeAccepter{result: tc.result}).
+				HandleCallback(press("lists:accept:by:" + listsFP1[:16]))
+			if len(sender.plain) != 2 || sender.plain[1] != tc.want {
+				t.Errorf("replies = %q; want %q last", sender.plain, tc.want)
+			}
+			if len(sender.edits) != 0 {
+				t.Errorf("the button was taken off a list the script did not take: %+v", sender.edits)
+			}
+		})
+	}
+}
+
+// TestListsAcceptTheWordOutweighsTheStatus: a run that took the file and then ended in its apply,
+// with whatever status, still took it; its last line says what went wrong after.
+func TestListsAcceptTheWordOutweighsTheStatus(t *testing.T) {
+	output := acceptedBy + "iptables: Resource temporarily unavailable.\n"
+	sender := &listsSender{}
+	newListsHandler(listsDir(t, listsFP1), sender, &fakeAccepter{result: service.AcceptResult{ExitCode: 4, Output: output}}).
+		HandleCallback(press("lists:accept:by:" + listsFP1[:16]))
+	want := "by: Loyalsoldier's list accepted (79% of the last one)\niptables: Resource temporarily unavailable."
 	if len(sender.plain) != 2 || sender.plain[1] != want {
 		t.Errorf("replies = %q; want %q last", sender.plain, want)
 	}
@@ -248,8 +305,8 @@ func TestListsAcceptRefusesForgedData(t *testing.T) {
 	} {
 		h.HandleCallback(press(data))
 	}
-	if len(sender.acks) != 3 {
-		t.Errorf("acks = %v; every callback is acknowledged", sender.acks)
+	if len(sender.acks) != 0 {
+		t.Errorf("acks = %v; the bot acknowledges every callback before routing it", sender.acks)
 	}
 	if len(sender.plain) != 0 || len(accepter.calls) != 0 {
 		t.Errorf("forged data got replies %q, runs %v", sender.plain, accepter.calls)

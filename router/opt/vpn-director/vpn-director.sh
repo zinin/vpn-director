@@ -111,6 +111,12 @@ done
 # Phase 2: Default command
 COMMAND="${COMMAND:-help}"
 
+# --accept names a file update takes; any other command would ignore it without a word.
+if [[ ${#ACCEPT_LISTS[@]} -gt 0 && $COMMAND != update ]]; then
+    echo "--accept goes with update" >&2
+    exit 1
+fi
+
 # Debug mode
 if [[ $VERBOSE -eq 1 ]]; then
     set -x
@@ -540,7 +546,7 @@ cmd_update() {
     acquire_lock "vpn-director"
     _load_modules
 
-    local required_ipsets value cc
+    local required_ipsets value cc seen=" "
     required_ipsets=$(_required_ipsets)
 
     # --accept names the refused files the owner accepted (the bot's question). A value that is no
@@ -554,6 +560,12 @@ cmd_update() {
                 log -l ERROR "--accept $value: not <country>=<fingerprint> of a required country"
                 return 2
             fi
+            cc="${value%%=*}"
+            if [[ $seen == *" $cc "* ]]; then
+                log -l ERROR "--accept $value: $cc is named twice"
+                return 2
+            fi
+            seen="$seen$cc "
         done
         if [[ -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
             for value in "${ACCEPT_LISTS[@]}"; do
@@ -587,6 +599,7 @@ cmd_update() {
     ipset_facts_prune $required_ipsets
     # shellcheck disable=SC2086
     ipset_verdict_write $required_ipsets
+    _update_accepted
 
     # A country with no list at all cannot be applied, as in cmd_apply: the run ends here.
     if [[ ${#IPSET_MISSING[@]} -gt 0 ]]; then
@@ -610,6 +623,20 @@ cmd_update() {
     _update_report || rc=$?
     _update_accept_report || return 3
     return "$rc"
+}
+
+# _update_accepted - "Accepted: <cc>" for each file --accept named that the run took, as soon as it
+# has: the set holds the file, and the facts and the verdict say so. The caller's evidence that the
+# file was taken, which no exit status gives - a --wait that runs out exits 1 before the update
+# starts, and an apply that ends the run after the take exits 1 as well
+_update_accepted() {
+    local value cc
+    for value in ${ACCEPT_LISTS[@]+"${ACCEPT_LISTS[@]}"}; do
+        cc="${value%%=*}"
+        if [[ ${IPSET_ACCEPT_RESULT[$cc]:-} == taken ]]; then
+            log "Accepted: $cc"
+        fi
+    done
 }
 
 # _update_accept_report - "Not accepted: <cc>: <reason>" for each file --accept named that the run

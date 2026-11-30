@@ -143,8 +143,9 @@ func (c *Checker) ask(user chatstore.UserChat, p countrylists.Pending, key, text
 		}
 		slog.Info("Asked about a country list the size check refused",
 			"username", user.Username, "country", p.Country, "share", p.Share)
-	case telegram.IsBlockedError(err):
-		slog.Info("User blocked bot, marking inactive", "username", user.Username)
+	case telegram.IsBlockedError(err) || telegram.IsForbidden(err):
+		slog.Info("Telegram takes no message to the chat, marking it inactive",
+			"username", user.Username, "error", err)
 		_ = c.store.SetInactive(user.Username)
 	case telegram.IsBadRequest(err):
 		slog.Error("Telegram refused a country list question; it is not sent again",

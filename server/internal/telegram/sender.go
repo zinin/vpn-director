@@ -20,6 +20,13 @@ func IsBlockedError(err error) bool {
 		strings.Contains(errStr, "user is deactivated")
 }
 
+// IsForbidden reports whether Telegram forbids the bot to write to the chat (403): blocked, kicked
+// from a group, a user that cannot be written to first. No later message gets through either.
+func IsForbidden(err error) bool {
+	var apiErr *tgbotapi.Error
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Code == 403
+}
+
 // IsBadRequest reports whether Telegram refused the request itself (400, such as a text it cannot
 // parse): the same request would be refused again.
 func IsBadRequest(err error) bool {

@@ -366,17 +366,21 @@ restart repeats no question and only another file brings another one:
 >
 > [Accept by (79%)]
 
-A send that fails is tried again on the next check; a chat that blocked the bot is marked inactive;
-a question Telegram refuses (400) counts as asked, with an ERROR, rather than one sent every minute.
+A send that fails is tried again on the next check; a chat that blocked the bot, or that Telegram
+forbids it otherwise (403: kicked from a group), is marked inactive; a question Telegram refuses
+(400) counts as asked, with an ERROR, rather than one sent every minute.
 
 The button (`lists:accept:<country>:<the fingerprint's first 16 hex digits>`, `ListsHandler`) reads
 `pending` again - no entry of that country with that prefix: `by: this list is no longer waiting
 for a decision` - and runs `vpn-director.sh --wait update --accept <country>=<fingerprint>` in the
 background (`service.UpdateAccept`, `UpdateTimeout`), one at a time (`An acceptance is already
-running`). Its exit status decides the reply: 0 or 1 took the file (`by: Loyalsoldier's list
-accepted (79% of the last one)`, with 1 the run's last line after it), and the button leaves the
-pressed message; 3 did not, with the script's reason - another file, none, VPN Director stopped,
-which `update --accept` leaves stopped; anything else is `by: the update failed: <last line>`. The
+running`). The script's word decides the reply, not its exit status: with `Accepted: <country>` in
+its output the file was taken (`by: Loyalsoldier's list accepted (79% of the last one)`, the run's
+last line after it when the status is not 0), and the button leaves the pressed message. Without
+that line, 3 did not take it, with the script's reason - another file, none, the set not built,
+VPN Director stopped, which `update --accept` leaves stopped - and anything else is
+`by: the update failed: <last line>`: a `--wait` that ran out exits 1 before the update starts. The
+button stays on both. The bot acknowledges the press before it routes it, as every callback. The
 callback data is checked like any input (`listasks.ParseCallback`), and only a fingerprint the
 verdict lists reaches the shell, as an argument of its own. Dev mode runs no checker, as it runs
 no update checker: it keeps no `chatstore`.

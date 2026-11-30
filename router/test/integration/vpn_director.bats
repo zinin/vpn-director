@@ -511,6 +511,34 @@ FP=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     assert_failure 3
 }
 
+@test "vpn-director: update --accept says which files it took, ahead of the summary" {
+    IPSET_ACCEPT_RESULT_STUB=ru=taken IPSET_REASONS_STUB="ru: unchanged at Loyalsoldier since 2026-01-01" \
+        run_stubbed_cli update --accept "ru=$FP"
+    assert_failure 1
+    assert_line --partial "Accepted: ru"
+    [[ ${lines[-1]} == *"Country lists out of date: ru: unchanged"* ]]
+    IPSET_ACCEPT_RESULT_STUB=ru=taken run_stubbed_cli update --accept "ru=$FP"
+    assert_success
+    assert_line --partial "Accepted: ru"
+    IPSET_ACCEPT_RESULT_STUB="ru=Loyalsoldier was not downloaded" run_stubbed_cli update --accept "ru=$FP"
+    refute_line --partial "Accepted: ru"
+}
+
+@test "vpn-director: update --accept says it took the file before an apply that ends the run" {
+    TUNNEL_APPLY_RC=1 IPSET_ACCEPT_RESULT_STUB=ru=taken run_stubbed_cli update --accept "ru=$FP"
+    assert_failure 1
+    assert_line --partial "Accepted: ru"
+}
+
+@test "vpn-director: --accept goes with update alone, and names a country once" {
+    run_stubbed_cli apply --accept "ru=$FP"
+    assert_failure 1
+    assert_output --partial "--accept goes with update"
+    run_stubbed_cli update --accept "ru=$FP" --accept "ru=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert_failure 2
+    ! grep -q ipset_update_all "$BATS_TEST_TMPDIR/calls" 2>/dev/null
+}
+
 @test "vpn-director: update --accept with the file taken keeps the usual status" {
     IPSET_ACCEPT_RESULT_STUB=ru=taken IPSET_REASONS_STUB="ru: unchanged at Loyalsoldier since 2026-01-01" \
         run_stubbed_cli update --accept "ru=$FP"

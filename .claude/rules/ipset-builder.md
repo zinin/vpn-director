@@ -136,15 +136,24 @@ before the apply, as `apply` does; otherwise the apply as in `cmd_apply`, then `
 last line, an ERROR, names the countries not updated (`IPSET_NOT_UPDATED`) and the first reason the
 lists are out of date, and the exit status is 1. The Web UI's "Update IPsets" shows that line.
 
-`update --accept <cc>=<fingerprint>` (or `--accept=<cc>=<fingerprint>`, once or more) is what the
-button of the bot's question runs (`telegram-bot.md`): the primary source's file of `<cc>` whose
-fingerprint is the one given goes past the size check (`IPSET_ACCEPT`, `_ipset_fetch`); every other
-file and country keep it. A value that is no `<cc>=<64 hex>` of a required country ends the run
-with an ERROR before anything is downloaded, exit 2. While VPN Director is stopped, the run takes
-nothing and leaves it stopped: exit 3. A named file the run did not take - another file, none, the
-host did not answer - ends it with exit 3 and `Not accepted: <cc>: <reason>` as the last lines
-(`IPSET_ACCEPT_RESULT`, `_update_accept_report`), after the apply as usual; with every named file
-taken the status is the usual one.
+`update --accept <cc>=<fingerprint>` (or `--accept=<cc>=<fingerprint>`, once or more, a country
+once) is what the button of the bot's question runs (`telegram-bot.md`); the fingerprint is the
+refused file's, `pending[].fingerprint` in the verdict above. The primary source's file of `<cc>`
+with that fingerprint goes past the size check (`IPSET_ACCEPT`, `_ipset_fetch`); every other file
+and country keep it. `--accept` with another command than `update` is refused, exit 1; a value that
+is no `<cc>=<64 hex>` of a required country, or a country named twice, ends the run with an ERROR
+before anything is downloaded, exit 2. While VPN Director is stopped, the run takes nothing and
+leaves it stopped: exit 3.
+
+A named file is taken once its set holds it (`ipset_update`: a set that could not be built took
+nothing), and the run logs `Accepted: <cc>` right after the verdict, ahead of the apply, so a run
+the apply ends still says it. That line is the bot's evidence, which no exit status gives: a
+`--wait` that runs out exits 1 before the update starts. A named file the run did not take - another
+file, none, the host did not answer, the set not built - ends it with exit 3 and
+`Not accepted: <cc>: <reason>` as the last lines (`IPSET_ACCEPT_RESULT`, `_update_accept_report`),
+after the apply as usual; with every named file taken the status is the usual one. A reason the
+source's own file gave - refused, or another file - stands over a later URL of the source that
+brings no file.
 
 ## IPSet Types
 

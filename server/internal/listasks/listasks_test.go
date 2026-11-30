@@ -211,6 +211,17 @@ func TestCheckOnceMarksABlockedChatInactive(t *testing.T) {
 	}
 }
 
+func TestCheckOnceMarksAForbiddenChatInactive(t *testing.T) {
+	dir := t.TempDir()
+	writePending(t, dir, pendingEntry(fp1, "ipverse"))
+	store := &fakeStore{users: []chatstore.UserChat{{Username: "owner", ChatID: 1}}}
+	sender := &fakeSender{errs: []error{&tgbotapi.Error{Code: 403, Message: "Forbidden: bot was kicked from the group chat"}}}
+	New(dirOf(dir), store, sender, fakeAuth{"owner": true}).CheckOnce(context.Background())
+	if len(store.inactive) != 1 || store.inactive[0] != "owner" {
+		t.Errorf("inactive = %v; a chat Telegram forbids takes no question", store.inactive)
+	}
+}
+
 func TestCheckOnceWithoutAVerdict(t *testing.T) {
 	store := &fakeStore{users: []chatstore.UserChat{{Username: "owner", ChatID: 1}}}
 	sender := &fakeSender{}

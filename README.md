@@ -109,7 +109,7 @@ After installation, configs are located at:
 /opt/vpn-director/vpn-director.sh stop                # Stop all components
 /opt/vpn-director/vpn-director.sh restart             # Restart Xray, rebuild all in place without a stop
 /opt/vpn-director/vpn-director.sh update              # Download fresh country lists + reapply (--force: accept a list that shrank)
-/opt/vpn-director/vpn-director.sh update --accept CC=FP  # Take the refused list of CC the Telegram bot asked about
+/opt/vpn-director/vpn-director.sh update --accept CC=FP  # Take the refused list of CC the Telegram bot asked about (FP: pending[].fingerprint in data/ipsets/freshness.json)
 /opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route an interface tunnel lost (cron, every minute)
 /opt/vpn-director/vpn-director.sh hooks               # Merlin: put the VPN Director line back into the /jffs/scripts hooks (install and update do it)
 

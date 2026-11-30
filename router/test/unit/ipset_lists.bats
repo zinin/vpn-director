@@ -1069,3 +1069,29 @@ refused_facts() {
     [ "$IPSET_FETCHED_SOURCE" = Loyalsoldier ]
     [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier now gives another file, which passed the size check" ]
 }
+
+@test "_ipset_fetch: a later URL without a file keeps the reason a file gave" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 2)"
+    serve "$(source_url 3 ru)" "$(nets 4)"
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/list"
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "Loyalsoldier now gives another file, 50% of its previous list" ]
+}
+
+@test "ipset_update: a named file whose set fails to build is not taken" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1024 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 3)"
+    export IPSET_ACCEPT="ru=$(list_hash 3)"
+    # No set yet, and ipset restore refuses the build.
+    ipset() {
+        case $1 in
+            restore|list) return 1 ;;
+        esac
+        return 0
+    }
+    ipset_update ru || true
+    [ "${IPSET_ACCEPT_RESULT[ru]}" = "the set of ru could not be built" ]
+}

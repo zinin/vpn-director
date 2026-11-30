@@ -109,7 +109,7 @@ curl -fsSL \
 /opt/vpn-director/vpn-director.sh stop                # Остановить все компоненты
 /opt/vpn-director/vpn-director.sh restart             # Перезапустить Xray и пересобрать всё на месте, без остановки
 /opt/vpn-director/vpn-director.sh update              # Скачать свежие списки стран + применить (--force: принять уменьшившийся список)
-/opt/vpn-director/vpn-director.sh update --accept CC=FP  # Принять отвергнутый список страны CC, о котором спросил бот в Telegram
+/opt/vpn-director/vpn-director.sh update --accept CC=FP  # Принять отвергнутый список страны CC, о котором спросил бот в Telegram (FP — pending[].fingerprint в data/ipsets/freshness.json)
 /opt/vpn-director/vpn-director.sh ensure-routes       # Вернуть маршрут, потерянный туннелем-интерфейсом (cron, раз в минуту)
 /opt/vpn-director/vpn-director.sh hooks               # Merlin: вернуть строку VPN Director в хуки /jffs/scripts (это делают установка и обновление)
 
