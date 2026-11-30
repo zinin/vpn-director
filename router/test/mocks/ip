@@ -118,7 +118,9 @@ _rule_line() {
 _addr_line() {
     local iface="$1" cidr=""
     if [[ -n ${BATS_IP_ADDRS_FILE:-} ]]; then
-        cidr=$(awk -v i="$iface" '$1 == i { print $2; exit }' "$BATS_IP_ADDRS_FILE" 2>/dev/null)
+        # Everything after the name: "10.74.150.53/24", or "10.8.0.6 peer 10.8.0.5/32" for the
+        # point-to-point address a server's net30 or p2p topology gives.
+        cidr=$(awk -v i="$iface" '$1 == i { $1 = ""; sub(/^ +/, ""); print; exit }' "$BATS_IP_ADDRS_FILE" 2>/dev/null)
     else
         case "$iface" in
             br0)      cidr=192.168.1.1/24 ;;

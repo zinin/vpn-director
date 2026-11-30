@@ -617,8 +617,9 @@ platform_calls() {
     ip_links "$AWG1_UP"
     run vpd_tunnel_table awg1 3
     assert_output "2003"
+    # Merlin's own table of the slot: the platform answers, as iftunnel_* knows no wgc1.
     run vpd_tunnel_table wgc1 3
-    assert_output "wgc1"
+    assert_output "2003"
     run vpd_tunnel_iface awg1
     assert_output "awg1"
     run vpd_tunnel_iface ovpnc1
@@ -675,7 +676,7 @@ platform_calls() {
     run vpd_tunnel_slot_table awg1 3
     assert_output "2003"
     run vpd_tunnel_slot_table wgc1 3
-    assert_output "wgc1"
+    assert_output "2003"
     run vpd_tunnel_slot_table awg9 3
     assert_output "2005"
     run vpd_tunnel_slot_table awg7 3

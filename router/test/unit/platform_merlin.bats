@@ -233,12 +233,22 @@ esac"
     refute_output
 }
 
-@test "platform_tunnel_table: the id itself; main stays main" {
+@test "platform_tunnel_table: Merlin's firmware tunnels get 2000 + idx, main stays main" {
     load_platform
     run platform_tunnel_table wgc1 0
-    assert_output "wgc1"
-    run platform_tunnel_table main 3
+    assert_success
+    assert_output "2000"
+    run platform_tunnel_table ovpnc2 3
+    assert_success
+    assert_output "2003"
+    run platform_tunnel_table main 5
     assert_output "main"
+    run platform_tunnel_table ovpnc2 ""
+    assert_failure
+    refute_output
+    run platform_tunnel_table foo 1
+    assert_failure
+    refute_output
 }
 
 @test "platform_tunnel_table: an id that is not a tunnel fails" {
@@ -280,6 +290,14 @@ with_tun_addr() {
     assert_output "default via 10.74.150.254 dev tun12"
 }
 
+@test "platform_tunnel_route: a point-to-point address gives its peer as the gateway" {
+    load_platform
+    with_tun_addr "tun11 10.8.0.6 peer 10.8.0.5/32"
+    run platform_tunnel_route ovpnc1
+    assert_success
+    assert_output "default via 10.8.0.5 dev tun11"
+}
+
 @test "platform_tunnel_route: nothing while the OpenVPN tunnel has no address" {
     load_platform
     with_tun_addr "tun11 10.73.149.53/24"
@@ -299,10 +317,20 @@ with_tun_addr() {
     assert_success
     run platform_tunnel_route_ensure ovpnc2 1
     assert_success
-    assert_equal "$(grep -c 'ip route replace default via 10.74.150.1 dev tun12 table ovpnc2' /tmp/bats_ip_calls.log)" 2
+    assert_equal "$(grep -c 'ip route replace default via 10.74.150.1 dev tun12 table 2001' /tmp/bats_ip_calls.log)" 2
     run platform_tunnel_route_ensure wgc1 0 ""
     assert_success
-    grep -q 'ip route replace default dev wgc1 table wgc1' /tmp/bats_ip_calls.log
+    grep -q 'ip route replace default dev wgc1 table 2000' /tmp/bats_ip_calls.log
+}
+
+@test "platform_tunnel_route_ensure: the default goes into the tunnel's own table, never into ovpncN" {
+    load_platform
+    with_tun_addr "tun12 10.74.150.53/24"
+    : > /tmp/bats_ip_calls.log
+    run platform_tunnel_route_ensure ovpnc2 1
+    assert_success
+    grep -qx 'ip route replace default via 10.74.150.1 dev tun12 table 2001' /tmp/bats_ip_calls.log
+    refute grep -q 'table ovpnc2' /tmp/bats_ip_calls.log
 }
 
 @test "platform_tunnel_route_ensure: passes the gateway on and fails for a down OpenVPN tunnel" {
@@ -311,11 +339,11 @@ with_tun_addr() {
     : > /tmp/bats_ip_calls.log
     run platform_tunnel_route_ensure ovpnc2 1 10.74.150.254
     assert_success
-    grep -q 'ip route replace default via 10.74.150.254 dev tun12 table ovpnc2' /tmp/bats_ip_calls.log
+    grep -q 'ip route replace default via 10.74.150.254 dev tun12 table 2001' /tmp/bats_ip_calls.log
     : > /tmp/bats_ip_calls.log
     run platform_tunnel_route_ensure ovpnc1 0
     assert_failure
-    refute grep -q 'table ovpnc1' /tmp/bats_ip_calls.log
+    refute grep -q 'ip route replace' /tmp/bats_ip_calls.log
 }
 
 @test "platform_tunnel_route_ensure and _table_release: main touches no table" {
@@ -328,17 +356,18 @@ with_tun_addr() {
     [ ! -s /tmp/bats_ip_calls.log ]
 }
 
-# Unlike Keenetic, Merlin must not flush ovpncN/wgcN: firmware keeps LAN
-# routes, the tunnel prefix and DNS there. Stopping Tunnel Director only
-# drops the ip rule; the table stays.
-@test "platform_tunnel_table_release: does not flush a firmware table" {
+# The table is Tunnel Director's own, as on KeeneticOS: a release flushes it. The firmware's
+# ovpncN and wgcN are never flushed; in "No" mode the default an earlier version left in ovpncN
+# still goes.
+@test "platform_tunnel_table_release: flushes the tunnel's own table and keeps the No-mode cleanup" {
     load_platform
+    with_ovpn_modes 0 2
     : > /tmp/bats_ip_calls.log
-    run platform_tunnel_table_release ovpnc2 1
+    run platform_tunnel_table_release ovpnc1 2
     assert_success
-    run platform_tunnel_table_release wgc1 0
-    assert_success
-    [ ! -s /tmp/bats_ip_calls.log ]
+    grep -qx 'ip route del default dev tun11 table ovpnc1' /tmp/bats_ip_calls.log
+    grep -qx 'ip route flush table 2002' /tmp/bats_ip_calls.log
+    refute grep -q 'flush table ovpnc' /tmp/bats_ip_calls.log
 }
 
 # Out of VPN Director mode the client's table is the one the firmware routes the
@@ -394,7 +423,7 @@ with_tun_addr() {
     assert_success
     run platform_tunnel_table_release wgc1 0
     assert_success
-    [[ ! -s /tmp/bats_ip_calls.log ]]
+    refute grep -q 'ip route del' /tmp/bats_ip_calls.log
 }
 
 @test "_merlin_drop_default: only complete ovpncN ids can have a default removed" {

@@ -1282,7 +1282,7 @@ applied_then_moved_by_hand() {
     assert_success
     assert_equal "$(cat "$GUARD_STATE_DIR/direct")" 16894
     run ip rule show
-    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     jq '.advanced.tunnel_director.pref_base = 15000' \
         "$TEST_ROOT/fixtures/vpn-director.json" > "$VPD_CONFIG_FILE"
 
@@ -1292,7 +1292,7 @@ applied_then_moved_by_hand() {
     assert_output --partial "pref_base, mark_mask or mark_shift moved the direct rule from preference 16894 to 15510 since the last apply; Tunnel Director's rules have to move with it, so this apply runs in full"
     assert_output --regexp 'up-to-date|[Rr]ebuilding'
     run ip rule show
-    assert_line $'15000:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'15000:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'15510:\tfrom all fwmark 0x200/0x200 lookup main'
     refute_line --regexp '^16[0-9]{3}:'
     assert_equal "$(cat "$GUARD_STATE_DIR/direct")" 15510

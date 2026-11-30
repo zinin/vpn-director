@@ -441,7 +441,7 @@ marks_in_place() {
     assert_success
     assert_output --partial "route not installed"
     grep -q "ensure wgc1 0" "$BATS_TEST_TMPDIR/ensure.log"
-    grep -q 'ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup wgc1' /tmp/bats_ip_calls.log
+    grep -q 'ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup 2000' /tmp/bats_ip_calls.log
 }
 
 @test "tunnel_apply: warns when the failover tunnel is unknown to the platform" {
@@ -547,7 +547,7 @@ marks_in_place() {
     # the client's guard, which looks the same table up.
     platform_tunnel_route_ensure() { return 0; }
     ip() {
-        if [[ ${1:-} == rule && ${2:-} == add && $* == *fwmark*lookup\ ovpnc2* ]]; then
+        if [[ ${1:-} == rule && ${2:-} == add && $* == *fwmark*lookup\ 2001* ]]; then
             echo "ip $*" >> /tmp/bats_ip_calls.log
             return 1
         fi
@@ -587,7 +587,7 @@ marks_in_place() {
     source "$LIB_DIR/tunnel.sh" --source-only
     platform_tunnel_route_ensure() { return 0; }
     ip() {
-        if [[ ${1:-} == rule && ${2:-} == add && $* == *fwmark*lookup\ ovpnc2* ]]; then
+        if [[ ${1:-} == rule && ${2:-} == add && $* == *fwmark*lookup\ 2000* ]]; then
             return 1
         fi
         command ip "$@"
@@ -636,7 +636,7 @@ marks_in_place() {
     run tunnel_apply
     assert_success
     assert_output --partial "up-to-date"
-    refute grep -q "rule add pref .* lookup ovpnc2" /tmp/bats_ip_calls.log
+    refute grep -q "rule add pref .* lookup 2000" /tmp/bats_ip_calls.log
 }
 
 # Another rule can sit on the failover tunnel's preference - a firmware's, a
@@ -659,7 +659,7 @@ marks_in_place() {
     source "$LIB_DIR/tunnel.sh" --source-only
     platform_tunnel_route_ensure() { return 0; }
     ip() {
-        if [[ ${1:-} == rule && ${2:-} == add && $* == *fwmark*lookup\ ovpnc2* ]]; then
+        if [[ ${1:-} == rule && ${2:-} == add && $* == *fwmark*lookup\ 2000* ]]; then
             return 1
         fi
         command ip "$@"
@@ -675,7 +675,7 @@ marks_in_place() {
     assert_success
     assert_output --partial "up-to-date"
     run ip rule show
-    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup ovpnc2'
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     refute_line --partial "lookup ovpnc1"
     local ready="${TUN_DIR_FAILOVER_READY:-$TUN_DIRECTOR_DIR/failover_ready}"
     grep -qx ovpnc2 "$ready"
@@ -699,7 +699,7 @@ marks_in_place() {
     source "$LIB_DIR/tunnel.sh" --source-only
     platform_tunnel_route_ensure() { return 0; }
     ip() {
-        if [[ ${1:-} == rule && ${2:-} == add && $* == *fwmark*lookup\ ovpnc2* ]]; then
+        if [[ ${1:-} == rule && ${2:-} == add && $* == *fwmark*lookup\ 2000* ]]; then
             return 1
         fi
         command ip "$@"
@@ -868,7 +868,7 @@ load_tunnel_module_with() {
     : > /tmp/bats_ip_calls.log
     run tunnel_apply
     assert_success
-    grep -q 'ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup wgc1' /tmp/bats_ip_calls.log
+    grep -q 'ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup 2000' /tmp/bats_ip_calls.log
     run cat "$TUN_DIR_TABLES"
     assert_output $'0 wgc1\n1 wgc9'
     grep -q 'ip rule add pref 16640 fwmark 0x20000/0xff0000 prohibit' /tmp/bats_ip_calls.log
@@ -1396,7 +1396,7 @@ load_tunnel_module_with() {
 # started with the signal ignored.
 ip_rule_show_cut_short() {
     if [[ $1 == rule && $2 == show ]]; then
-        printf '0:\tfrom all lookup local\n16384:\tfrom all fwmark 0x10000/0xff0000 lookup ovpnc2\n' || return 141
+        printf '0:\tfrom all lookup local\n16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000\n' || return 141
         sleep 0.3
         printf '32766:\tfrom all lookup main\n32767:\tfrom all lookup default\n' || return 141
         return 0
@@ -1452,7 +1452,7 @@ ip_rule_show_cut_short() {
     _tunnel_init
     ip() {
         if [[ $1 == rule && $2 == show ]]; then
-            printf '0:\tfrom all lookup local\n16384:\tfrom all fwmark 0x10000 lookup ovpnc2\n'
+            printf '0:\tfrom all lookup local\n16384:\tfrom all fwmark 0x10000 lookup 2000\n'
             return 0
         fi
         echo "ip $*" >> "$BATS_TEST_TMPDIR/ip_writes.log"
@@ -1538,11 +1538,11 @@ ip_rule_show_cut_short() {
     run iptables -t mangle -S TUN_DIR
     assert_line '-A TUN_DIR -s 192.168.1.6 -m mark --mark 0x0/0xff0000 -j MARK --set-xmark 0x20000/0xff0000'
     refute grep -q 'pref 16385' /tmp/bats_ip_calls.log
-    grep -q 'ip rule del pref 16384 fwmark 0x10000/0xff0000 lookup wgc1' /tmp/bats_ip_calls.log
+    grep -q 'ip rule del pref 16384 fwmark 0x10000/0xff0000 lookup 2000' /tmp/bats_ip_calls.log
     run cat "$BATS_TEST_TMPDIR/release.log"
     assert_output 'release wgc1 0'
     run ip rule show
-    assert_line $'16385:\tfrom all fwmark 0x20000/0xff0000 lookup ovpnc2'
+    assert_line $'16385:\tfrom all fwmark 0x20000/0xff0000 lookup 2001'
     refute_line --partial '16384:'
 }
 
@@ -1570,13 +1570,13 @@ ip_rule_show_cut_short() {
     assert_line --index 0 'ip rule del pref 16640'
     assert_line --index 1 'ip rule add pref 16640 fwmark 0x20000/0xff0000 prohibit'
     assert_line --index 2 'ip rule del pref 16385'
-    assert_line --index 3 'ip rule add pref 16385 fwmark 0x20000/0xff0000 lookup ovpnc2'
+    assert_line --index 3 'ip rule add pref 16385 fwmark 0x20000/0xff0000 lookup 2001'
     assert_line --index 4 'iptables -t mangle -E TUN_DIR_NEW TUN_DIR'
-    assert_line --index 5 'ip rule add pref 16896 from 192.168.1.6 iif br0 lookup ovpnc2'
+    assert_line --index 5 'ip rule add pref 16896 from 192.168.1.6 iif br0 lookup 2001'
     assert_line --index 6 'ip rule add pref 16896 from 192.168.1.6 iif br0 prohibit'
-    assert_line --index 7 'ip rule del pref 16895 from 192.168.1.5 iif br0 lookup wgc1'
+    assert_line --index 7 'ip rule del pref 16895 from 192.168.1.5 iif br0 lookup 2000'
     assert_line --index 8 'ip rule del pref 16895 from 192.168.1.5 iif br0 prohibit'
-    assert_line --index 9 'ip rule del pref 16384 fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line --index 9 'ip rule del pref 16384 fwmark 0x10000/0xff0000 lookup 2000'
     assert_line --index 10 'ip rule del pref 16639 fwmark 0x10000/0xff0000 prohibit'
     assert_equal "${#lines[@]}" 11
 }
@@ -1827,7 +1827,7 @@ ip_rule_show_cut_short() {
     run iptables -t mangle -S TUN_DIR
     assert_line '-A TUN_DIR -s 192.168.1.5 -m mark --mark 0x0/0x30000 -j MARK --set-xmark 0x10000/0x30000'
     run ip rule show
-    assert_line $'16384:\tfrom all fwmark 0x10000/0x30000 lookup ovpnc2'
+    assert_line $'16384:\tfrom all fwmark 0x10000/0x30000 lookup 2000'
 }
 
 # ============================================================================
@@ -2135,7 +2135,7 @@ move_100_to_wgc1() {
     run full_apply
     assert_success
     run ip rule show
-    assert_line $'16895:\tfrom 192.168.1.5 iif br0 lookup wgc1'
+    assert_line $'16895:\tfrom 192.168.1.5 iif br0 lookup 2000'
     assert_line $'16895:\tfrom 192.168.1.5 iif br0 prohibit'
     assert_line $'16897:\tfrom 192.168.1.5 iif br0 prohibit'
 }
@@ -2269,7 +2269,7 @@ ovpn_mode() {
 }
 
 # tun11_addressed - tun11 carries 10.8.0.2/24, so a route ensure that is not
-# refused installs "default via 10.8.0.1 dev tun11 table ovpnc1".
+# refused installs "default via 10.8.0.1 dev tun11 table 2000".
 tun11_addressed() {
     export BATS_IP_ADDRS_FILE="$BATS_TEST_TMPDIR/addrs"
     printf '%s\n' "br0 192.168.1.1/24" "tun11 10.8.0.2/24" > "$BATS_IP_ADDRS_FILE"
@@ -2284,7 +2284,7 @@ tun11_addressed() {
     : > /tmp/bats_ip_calls.log
     run tunnel_apply
     assert_success
-    grep -qx 'ip route replace default via 10.8.0.1 dev tun11 table ovpnc1' /tmp/bats_ip_calls.log
+    grep -qx 'ip route replace default via 10.8.0.1 dev tun11 table 2000' /tmp/bats_ip_calls.log
     [[ -f "$TUN_DIR_HASH" ]]
 
     ovpn_mode 1 0
@@ -2344,7 +2344,7 @@ tun11_addressed() {
     assert_output --partial "not recorded as up-to-date"
     refute grep -q 'ip route replace' /tmp/bats_ip_calls.log
     grep -qx 'ip rule add pref 16639 fwmark 0x10000/0xff0000 prohibit' /tmp/bats_ip_calls.log
-    grep -qx 'ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup ovpnc1' /tmp/bats_ip_calls.log
+    grep -qx 'ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup 2000' /tmp/bats_ip_calls.log
     [[ ! -f "$TUN_DIR_HASH" ]]
 }
 
@@ -2392,7 +2392,7 @@ tun11_addressed() {
     run tunnel_apply
     assert_success
     assert_output --partial "Tunnel 'ovpnc1' is not on the platform's list: OpenVPN client 1 is not in VPN Director mode"
-    refute grep -qx 'ip rule del pref 16384 fwmark 0x10000/0xff0000 lookup ovpnc1' /tmp/bats_ip_calls.log
+    refute grep -qx 'ip rule del pref 16384 fwmark 0x10000/0xff0000 lookup 2000' /tmp/bats_ip_calls.log
     grep -qx 'ip route del default dev tun11 table ovpnc1' /tmp/bats_ip_calls.log
     run cat "$TUN_DIR_TABLES"
     assert_output "0 ovpnc1"
@@ -2471,7 +2471,7 @@ load_awg1() {
     load_tunnel_module_with '{"wgc1":{"clients":["192.168.1.5"]}}'
     run tunnel_apply
     assert_success
-    assert_equal "$(cat "$TUN_DIR_HASH")" "$(printf '%s\n%s\n%s' "$TUN_DIR_TUNNELS_JSON" 'direct_mark: 0x200' 'format: 2' | compute_hash)"
+    assert_equal "$(cat "$TUN_DIR_HASH")" "$(printf '%s\n%s\n%s' "$TUN_DIR_TUNNELS_JSON" 'direct_mark: 0x200' 'format: 3' | compute_hash)"
 
     export TUN_DIR_INTERFACES=awg1
     run tunnel_apply
@@ -2605,7 +2605,7 @@ load_awg1() {
     assert_success
     run tunnel_status
     assert_success
-    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'16639:\tfrom all fwmark 0x10000/0xff0000 prohibit'
 }
 
@@ -2625,7 +2625,7 @@ load_awg1() {
     assert_line --index 0 'ip rule del pref 16639'
     assert_line --index 1 'ip rule add pref 16639 fwmark 0x10000/0xff0000 prohibit'
     assert_line --index 2 'ip rule del pref 16384'
-    assert_line --index 3 'ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line --index 3 'ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup 2000'
 }
 
 # The upgrade: a router an earlier version applied has its hash, its chain and
@@ -2735,7 +2735,7 @@ refuse_block_rules() {
     run ip rule show
     refute_line --partial '16384:'
     refute_line --partial '16639:'
-    assert_line $'20000:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'20000:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'20255:\tfrom all fwmark 0x10000/0xff0000 prohibit'
 }
 
@@ -2750,7 +2750,7 @@ refuse_block_rules() {
     run ip rule show
     refute_line --partial '16384:'
     refute_line --partial '16639:'
-    assert_line $'20000:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'20000:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'20255:\tfrom all fwmark 0x10000/0xff0000 prohibit'
 }
 
@@ -2768,9 +2768,9 @@ refuse_block_rules() {
     run tunnel_apply
     assert_success
     run ip rule show
-    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'16639:\tfrom all fwmark 0x10000/0xff0000 prohibit'
-    assert_line $'20000:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'20000:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
 }
 
 @test "tunnel_apply: the rules a former pref_base left stay while the slot's new lookup rule is refused" {
@@ -2789,7 +2789,7 @@ refuse_block_rules() {
     run tunnel_apply
     assert_success
     run ip rule show
-    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'16639:\tfrom all fwmark 0x10000/0xff0000 prohibit'
 }
 
@@ -2803,7 +2803,7 @@ refuse_block_rules() {
     run tunnel_apply
     assert_success
     run ip rule show
-    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'16639:\tfrom all fwmark 0x10000/0xff0000 prohibit'
 }
 
@@ -2827,9 +2827,9 @@ refuse_block_rules() {
     run tunnel_apply
     assert_success
     run ip rule show
-    assert_line $'16385:\tfrom all fwmark 0x20000/0xff0000 lookup wgc2'
+    assert_line $'16385:\tfrom all fwmark 0x20000/0xff0000 lookup 2001'
     assert_line $'16640:\tfrom all fwmark 0x20000/0xff0000 prohibit'
-    assert_line $'16385:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'16385:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'16640:\tfrom all fwmark 0x10000/0xff0000 prohibit'
 }
 
@@ -2846,9 +2846,9 @@ refuse_block_rules() {
     run tunnel_apply
     assert_success
     run ip rule show
-    assert_line $'16385:\tfrom all fwmark 0x10000/0xff0000 lookup wgc1'
+    assert_line $'16385:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'16640:\tfrom all fwmark 0x10000/0xff0000 prohibit'
-    assert_line $'16386:\tfrom all fwmark 0x20000/0xff0000 lookup wgc2'
+    assert_line $'16386:\tfrom all fwmark 0x20000/0xff0000 lookup 2001'
     assert_line $'16641:\tfrom all fwmark 0x20000/0xff0000 prohibit'
     assert_equal "$(grep -c 'fwmark 0x[0-9a-f]*/0xff0000 ' <<< "$output")" 4
     refute_line --partial '16894:'
@@ -2856,7 +2856,7 @@ refuse_block_rules() {
     assert_line $'16895:\tfrom all fwmark 0x200/0x200 lookup main'
     assert_equal "$(grep -c 'iif br0' <<< "$output")" 4
     run guard_list tunnel
-    assert_output $'16896:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16896:\tfrom 192.168.1.5 iif br0 prohibit\n16896:\tfrom 192.168.1.6 iif br0 lookup wgc2\n16896:\tfrom 192.168.1.6 iif br0 prohibit'
+    assert_output $'16896:\tfrom 192.168.1.5 iif br0 lookup 2000\n16896:\tfrom 192.168.1.5 iif br0 prohibit\n16896:\tfrom 192.168.1.6 iif br0 lookup 2001\n16896:\tfrom 192.168.1.6 iif br0 prohibit'
 }
 
 # The rebuild's new slot makes way the same way: ovpnc1 takes the slot wgc1
@@ -2879,9 +2879,9 @@ refuse_block_rules() {
     run tunnel_apply
     assert_success
     run ip rule show
-    assert_line $'16385:\tfrom all fwmark 0x20000/0xff0000 lookup wgc2'
+    assert_line $'16385:\tfrom all fwmark 0x20000/0xff0000 lookup 2001'
     assert_line $'16640:\tfrom all fwmark 0x20000/0xff0000 prohibit'
-    assert_line $'16385:\tfrom all fwmark 0x10000/0xff0000 lookup ovpnc1'
+    assert_line $'16385:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
 }
 
 # A slot released after a change of pref_base loses the rules of the old layout
@@ -2896,7 +2896,7 @@ refuse_block_rules() {
     assert_success
     run ip rule show
     refute_line --partial 'fwmark 0x10000/0xff0000'
-    assert_line $'20001:\tfrom all fwmark 0x20000/0xff0000 lookup wgc2'
+    assert_line $'20001:\tfrom all fwmark 0x20000/0xff0000 lookup 2001'
 }
 
 @test "tunnel_stop: clears the rules a former pref_base left" {
@@ -3412,10 +3412,38 @@ firmware_masquerade() {
     assert_success
     assert_output --partial "Rules are applied and up-to-date"
 
-    _tunnel_format=3
+    _tunnel_format=4
     run tunnel_apply
     assert_success
     assert_output --partial "rebuilding in place"
+}
+
+# An earlier version routed a Merlin firmware tunnel through the firmware's own table, which
+# the firmware refills with main's routes - the default through the WAN among them - whenever
+# the client starts. The first apply after the upgrade moves the slot's lookup rule and the
+# client's guards to the tunnel's own table.
+@test "tunnel_apply: a router applied with ovpncN tables moves its lookup rule and guards to the tunnel's own table" {
+    load_common
+    source "$LIB_DIR/firewall.sh"
+    local tmp_cfg="$BATS_TEST_TMPDIR/vpn-director-own-tables.json"
+    jq '.tunnel_director.tunnels = {"ovpnc2": {"clients":["192.168.1.5"],"exclude":[]}}' \
+        "$TEST_ROOT/fixtures/vpn-director.json" > "$tmp_cfg"
+    export VPD_CONFIG_FILE="$tmp_cfg"
+    source "$LIB_DIR/config.sh"
+    source "$LIB_DIR/guard.sh"
+    source "$LIB_DIR/ipset.sh" --source-only
+    source "$LIB_DIR/tunnel.sh" --source-only
+    platform_tunnel_route_ensure() { return 0; }
+    mkdir -p "$(dirname "$TUN_DIR_TABLES")"
+    printf '0 ovpnc2\n' > "$TUN_DIR_TABLES"
+    printf 'the hash of an earlier version\n' > "$TUN_DIR_HASH"
+    printf '16384:\tfrom all fwmark 0x10000/0xff0000 lookup ovpnc2\n16895:\tfrom 192.168.1.5 iif br0 lookup ovpnc2\n' \
+        >> "${BATS_IP_RULES_FILE:-/tmp/bats_test_ip_rules}"
+    run tunnel_apply
+    assert_success
+    run ip rule show
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+    refute_line --partial 'lookup ovpnc2'
 }
 
 # From the swap on, the chain marks every excluded destination direct, and the
@@ -3553,7 +3581,7 @@ refuse_direct_rule() {
     run tunnel_apply
     assert_success
     run ip rule show
-    assert_line $'16895:\tfrom 192.168.1.5 iif br0 lookup wgc1'
+    assert_line $'16895:\tfrom 192.168.1.5 iif br0 lookup 2000'
     assert_line $'16895:\tfrom 192.168.1.5 iif br0 prohibit'
 }
 
@@ -3564,7 +3592,7 @@ refuse_direct_rule() {
     run tunnel_apply
     assert_success
     run guard_list tunnel
-    assert_output $'16895:\tfrom 192.168.1.5 to 192.168.100.0/24 iif br0 lookup main\n16895:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
+    assert_output $'16895:\tfrom 192.168.1.5 to 192.168.100.0/24 iif br0 lookup main\n16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
 }
 
 # A client of main goes direct anyway, and a guard sending it to main would take
@@ -3574,7 +3602,7 @@ refuse_direct_rule() {
     run tunnel_apply
     assert_success
     run guard_list tunnel
-    assert_output $'16895:\tfrom 192.168.1.0/24 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.0/24 iif br0 prohibit'
+    assert_output $'16895:\tfrom 192.168.1.0/24 iif br0 lookup 2001\n16895:\tfrom 192.168.1.0/24 iif br0 prohibit'
 }
 
 # The chain marks the failover clients first, so that an earlier entry that
@@ -3586,7 +3614,7 @@ refuse_direct_rule() {
     run tunnel_apply
     assert_success
     run guard_list tunnel
-    assert_output $'16895:\tfrom 192.168.1.7 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.7 iif br0 prohibit\n16895:\tfrom 192.168.1.0/24 iif br0 lookup wgc2\n16895:\tfrom 192.168.1.0/24 iif br0 prohibit'
+    assert_output $'16895:\tfrom 192.168.1.7 iif br0 lookup 2001\n16895:\tfrom 192.168.1.7 iif br0 prohibit\n16895:\tfrom 192.168.1.0/24 iif br0 lookup 2000\n16895:\tfrom 192.168.1.0/24 iif br0 prohibit'
 }
 
 # The chain marks a failover client once, ahead of its tunnel's other clients,
@@ -3597,10 +3625,10 @@ refuse_direct_rule() {
     _tunnel_init
     printf '0 wgc1\n' > "$BATS_TEST_TMPDIR/slots"
     # The slot's lookup rule, which its lookup guards follow.
-    ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup wgc1
+    ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup 2000
     run _tunnel_guard_lines "$BATS_TEST_TMPDIR/slots"
     assert_success
-    assert_output $'from 192.168.1.7 iif br0 lookup wgc1\nfrom 192.168.1.7 iif br0 prohibit\nfrom 192.168.1.0/24 iif br0 lookup wgc1\nfrom 192.168.1.0/24 iif br0 prohibit'
+    assert_output $'from 192.168.1.7 iif br0 lookup 2000\nfrom 192.168.1.7 iif br0 prohibit\nfrom 192.168.1.0/24 iif br0 lookup 2000\nfrom 192.168.1.0/24 iif br0 prohibit'
 }
 
 # One listing serves the lookup rule of every slot: each "ip rule show" is a
@@ -3621,7 +3649,7 @@ refuse_direct_rule() {
     load_tunnel_module_with '{"wgc1":{"clients":["192.168.1.5"]}}'
     _tunnel_init
     printf '0 wgc1\n' > "$BATS_TEST_TMPDIR/slots"
-    ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup wgc1
+    ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup 2000
     ip() {
         [[ ${1:-} == rule && ${2:-} == show ]] && return 1
         command ip "$@"
@@ -3645,7 +3673,7 @@ refuse_direct_rule() {
     assert_success
     assert_output --partial "Tunnel Director: cannot determine the LAN interfaces; the guards stay as they are"
     run guard_list tunnel
-    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
+    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
 }
 
 # A key the platform names no table for has the block rule alone on its slot:
@@ -3677,12 +3705,12 @@ refuse_direct_rule() {
 }
 
 # refuse_lookup_wgc9 - for the rest of the test, ip refuses every rule that looks
-# wgc9 up, as iproute2 does on an Asuswrt-Merlin whose rt_tables names no wgc9
-# ("invalid table ID"); every other ip call goes to the mock. Merlin's naming
-# convention accepts wgc9 all the same, so its slot gets a lookup rule to try.
+# up 2001, the table of wgc9's slot - a lookup rule the kernel refuses; every
+# other ip call goes to the mock. Merlin's naming convention accepts wgc9, so its
+# slot gets a lookup rule to try.
 refuse_lookup_wgc9() {
     ip() {
-        if [[ ${1:-} == rule && ${2:-} == add && " $* " == *" lookup wgc9 "* ]]; then
+        if [[ ${1:-} == rule && ${2:-} == add && " $* " == *" lookup 2001 "* ]]; then
             return 255
         fi
         command ip "$@"
@@ -3699,12 +3727,12 @@ refuse_lookup_wgc9() {
     refuse_lookup_wgc9
     run tunnel_apply
     assert_success
-    assert_output --partial "Failed to add ip rule: pref=16385 fwmark=0x20000 lookup=wgc9"
+    assert_output --partial "Failed to add ip rule: pref=16385 fwmark=0x20000 lookup=2001"
     refute_output --partial "Guard of tunnel not installed"
     assert_output --partial "a configured tunnel is not in the platform list"
     [ ! -f "$TUN_DIR_HASH" ]
     run guard_list tunnel
-    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.5 iif br0 prohibit\n16895:\tfrom 192.168.1.6 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.6 iif br0 prohibit\n16895:\tfrom 192.168.1.20 iif br0 prohibit'
+    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit\n16895:\tfrom 192.168.1.6 iif br0 lookup 2000\n16895:\tfrom 192.168.1.6 iif br0 prohibit\n16895:\tfrom 192.168.1.20 iif br0 prohibit'
 
     # 192.168.1.6 leaves Tunnel Director: TUN_DIR marks it no more, and its guards go.
     TUN_DIR_TUNNELS_JSON='{"wgc1":{"clients":["192.168.1.5"]},"wgc9":{"clients":["192.168.1.20"]}}'
@@ -3712,7 +3740,7 @@ refuse_lookup_wgc9() {
     assert_success
     refute_output --partial "Guard of tunnel not installed"
     run guard_list tunnel
-    assert_output $'16896:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16896:\tfrom 192.168.1.5 iif br0 prohibit\n16896:\tfrom 192.168.1.20 iif br0 prohibit'
+    assert_output $'16896:\tfrom 192.168.1.5 iif br0 lookup 2000\n16896:\tfrom 192.168.1.5 iif br0 prohibit\n16896:\tfrom 192.168.1.20 iif br0 prohibit'
 }
 
 # The same key no longer keeps the failover of another tunnel from being ready.
@@ -3733,7 +3761,7 @@ refuse_lookup_wgc9() {
     run tunnel_apply
     assert_success
     run guard_list tunnel
-    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
+    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
 }
 
 # Review Focus: what is no address to iptables - IPv6, or 010 that it would read
@@ -3744,7 +3772,7 @@ refuse_lookup_wgc9() {
     assert_success
     [ -f "$TUN_DIR_HASH" ]
     run guard_list tunnel
-    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
+    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
 }
 
 # Review Focus: config.sh takes a paused client out of every client list, so it
@@ -3763,7 +3791,7 @@ refuse_lookup_wgc9() {
     run tunnel_apply
     assert_success
     run guard_list tunnel
-    assert_output $'16895:\tfrom 192.168.50.7 iif br0 lookup wgc1\n16895:\tfrom 192.168.50.7 iif br0 prohibit'
+    assert_output $'16895:\tfrom 192.168.50.7 iif br0 lookup 2000\n16895:\tfrom 192.168.50.7 iif br0 prohibit'
 }
 
 # Review Focus: a client CIDR may hold the router's own LAN address (br0 is
@@ -3787,9 +3815,9 @@ refuse_lookup_wgc9() {
     run tunnel_apply
     assert_success
     run guard_list tunnel
-    assert_line $'16895:\tfrom 192.168.1.5 iif br0 lookup wgc1'
+    assert_line $'16895:\tfrom 192.168.1.5 iif br0 lookup 2000'
     assert_line $'16895:\tfrom 192.168.1.5 iif br0 prohibit'
-    assert_line $'16895:\tfrom 192.168.1.5 iif br1 lookup wgc1'
+    assert_line $'16895:\tfrom 192.168.1.5 iif br1 lookup 2000'
     assert_line $'16895:\tfrom 192.168.1.5 iif br1 prohibit'
     assert_equal "${#lines[@]}" 4
 }
@@ -3816,11 +3844,11 @@ refuse_lookup_wgc9() {
     assert_success
     local swap del
     swap=$(grep -nxF 'iptables -t mangle -E TUN_DIR_NEW TUN_DIR' "$BATS_TEST_TMPDIR/order.log" | cut -d: -f1)
-    del=$(grep -nxF 'ip rule del pref 16895 from 192.168.1.6 iif br0 lookup wgc1' "$BATS_TEST_TMPDIR/order.log" | cut -d: -f1)
+    del=$(grep -nxF 'ip rule del pref 16895 from 192.168.1.6 iif br0 lookup 2000' "$BATS_TEST_TMPDIR/order.log" | cut -d: -f1)
     [[ -n $swap && -n $del ]]
     (( swap < del ))
     run guard_list tunnel
-    assert_output $'16896:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16896:\tfrom 192.168.1.5 iif br0 prohibit'
+    assert_output $'16896:\tfrom 192.168.1.5 iif br0 lookup 2000\n16896:\tfrom 192.168.1.5 iif br0 prohibit'
 }
 
 # The rebuild that put a guard in recorded the hash, and every later apply takes
@@ -3860,7 +3888,7 @@ refuse_lookup_wgc9() {
     : > "$LOG_FILE"
     # Not through `run`: TUNNEL_UNCARRIED has to outlive the call.
     tunnel_apply
-    grep -qF "Guard of tunnel not installed at pref 16895: from 192.168.1.5 iif br0 lookup wgc1" "$LOG_FILE"
+    grep -qF "Guard of tunnel not installed at pref 16895: from 192.168.1.5 iif br0 lookup 2000" "$LOG_FILE"
     grep -qF "Tunnel Director: a guard did not go in; this apply is not recorded as up-to-date" "$LOG_FILE"
     [ ! -f "$TUN_DIR_HASH" ]
     [ ! -e "$TUN_DIR_FAILOVER_READY" ]
@@ -3872,7 +3900,7 @@ refuse_lookup_wgc9() {
     [ -f "$TUN_DIR_HASH" ]
     [ -f "$TUN_DIR_FAILOVER_READY" ]
     run guard_list tunnel
-    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
+    assert_output $'16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
 }
 
 # The same on the up-to-date path, which tries the guard again on every apply.
@@ -3962,5 +3990,5 @@ refuse_lookup_wgc9() {
     assert_success
     local section
     section=$(sed -n '/^--- Guards (ip rules by source) ---$/,/^$/p' <<< "$output")
-    assert_equal "$section" $'--- Guards (ip rules by source) ---\n16894:\tfrom all fwmark 0x200/0x200 lookup main\n16895:\tfrom 192.168.1.5 iif br0 lookup wgc1\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
+    assert_equal "$section" $'--- Guards (ip rules by source) ---\n16894:\tfrom all fwmark 0x200/0x200 lookup main\n16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
 }

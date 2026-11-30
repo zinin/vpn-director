@@ -113,8 +113,10 @@ TUNNEL_UNCARRIED=()
 # it whenever the same configuration is to give other rules: the first apply after the upgrade is
 # then a rebuild, where an unchanged hash would take the up-to-date path, which looks for the MARK
 # rules alone and leaves the old ones in place. 2: the offload opt-out opens each client's block,
-# and each exclusion sets the direct mark before it returns.
-_tunnel_format=2
+# and each exclusion sets the direct mark before it returns. 3: Asuswrt-Merlin's firmware tunnels
+# route through tables of their own (2000 + idx, platform_tunnel_table), no longer through the
+# firmware's ovpncN and wgcN.
+_tunnel_format=3
 
 ###################################################################################################
 # Internal helper functions (defined before --source-only for testability)
@@ -894,7 +896,7 @@ _tunnel_guard_lines() {
 #
 # The lookup follows the slot's own lookup rule, found in the listing <rules>
 # (_tunnel_rule_listed), so an unmarked packet goes where the slot sends its marks. While that rule
-# is not listed - refused, as Asuswrt-Merlin's iproute2 refuses a wgcN its rt_tables does not name;
+# is not listed - refused by the kernel, or by an iproute2 that does not know a table's name;
 # taken off a slot with no table to route through (_tunnel_unroute); never there for a key the
 # layer names no table for - the marks meet the block rule, and the guard is the refusal alone. A
 # line the kernel refuses on every apply would keep each sync from completing, and the list that
