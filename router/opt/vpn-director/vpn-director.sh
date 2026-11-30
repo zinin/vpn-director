@@ -492,6 +492,7 @@ cmd_apply() {
             tproxy_apply
             _prune_keeping "$(tunnel_clients)"
             guard_fuse_settle xray
+            _routes_cron_sync
             fwsnap_save
             ;;
         *)
@@ -758,16 +759,16 @@ _update_report() {
 ###################################################################################################
 _routes_cron_sync() {
     local cron_req
-    if [[ -s $IFTUNNEL_STATE_FILE ]]; then
+    if _routes_cron_wanted; then
         [[ ! -e $IFTUNNEL_CRON_MARKER ]] || return 0
         if platform_cron_add vpn_director_routes "* * * * *" "$SCRIPT_DIR/vpn-director.sh ensure-routes"; then
             if mkdir -p "$(dirname "$IFTUNNEL_CRON_MARKER")" && : > "$IFTUNNEL_CRON_MARKER"; then
-                log "Scheduled the route check of the interface tunnels (every minute)"
+                log "Scheduled the route check (every minute)"
             else
-                log -l WARN "Scheduled the route check of the interface tunnels, but cannot write $IFTUNNEL_CRON_MARKER; the next apply schedules it again"
+                log -l WARN "Scheduled the route check, but cannot write $IFTUNNEL_CRON_MARKER; the next apply schedules it again"
             fi
         else
-            log -l WARN "Could not schedule the route check of the interface tunnels; an interface re-created by its own scripts keeps its clients refused until the next apply"
+            log -l WARN "Could not schedule the route check; a tunnel that comes back without its route keeps its clients refused until the next apply, and so does a firmware flush of the ip rules"
             if cron_req="$(platform_cron_requirements)"; then
                 log -l WARN "$cron_req"
             fi
@@ -775,8 +776,16 @@ _routes_cron_sync() {
     elif [[ -e $IFTUNNEL_CRON_MARKER ]]; then
         platform_cron_del vpn_director_routes || true
         rm -f "$IFTUNNEL_CRON_MARKER"
-        log "Dropped the route check of the interface tunnels"
+        log "Dropped the route check"
     fi
+}
+
+# _routes_cron_wanted - is there anything for the minute check of ensure-routes to look at? An
+# interface tunnel (IFTUNNEL_STATE_FILE), a firmware tunnel routed through a table of Tunnel
+# Director's own (TUN_DIR_ROUTES), or a pair of the fuse on record - the protected clients, whose
+# anchor a firmware flush of the ip rules takes.
+_routes_cron_wanted() {
+    [[ -s $IFTUNNEL_STATE_FILE || -s $TUN_DIR_ROUTES || -s "${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/fuse/pairs" ]]
 }
 
 ###################################################################################################
@@ -795,9 +804,20 @@ _routes_cron_sync() {
 cmd_ensure_routes() {
     _load_common
     [[ ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]] || return 0
-    local missing
-    missing="$(iftunnel_routes_missing)" || return 0
-    log "Interface tunnel back without its route: ${missing//$'\n'/ }; applying Tunnel Director"
+    # The fuse's check needs guard.sh, which reads no config at all: firewall.sh and guard.sh alone.
+    . "$SCRIPT_DIR/lib/firewall.sh"
+    . "$SCRIPT_DIR/lib/guard.sh"
+    local missing fuse=0
+    if ! guard_fuse_check; then
+        fuse=1
+        log "The fuse's anchor is gone (a firmware flush?); applying"
+    fi
+    missing="$(vpd_routes_missing)" || missing=""
+    if [[ -n $missing ]]; then
+        log "Tunnel interface back without its route: ${missing//$'\n'/ }; applying Tunnel Director"
+    fi
+    [[ $fuse -eq 1 || -n $missing ]] || return 0
+    # An apply of Tunnel Director, which runs in full while the fuse is blown (cmd_apply).
     UNLESS_STOPPED=1
     COMPONENT=tunnel cmd_apply
 }

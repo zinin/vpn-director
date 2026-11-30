@@ -1153,6 +1153,36 @@ _tunnel_slot_release() {
     log "Tunnel '$tunnel': released slot $idx"
 }
 
+# _tunnel_routes_write - record "<iface> <table>" of every firmware tunnel of TUN_DIR_TABLES the
+# platform lists - main left out, and the interface tunnels, which IFTUNNEL_STATE_FILE records - for
+# the minute check (vpd_routes_missing): an interface that is UP while its table holds no default is
+# a tunnel that came back without its route. A tunnel the platform does not list - an OpenVPN client
+# out of VPN Director mode - is left out: its route never goes in, and the check would apply every
+# minute for it. Through a file beside it and a rename; no row removes the record. A write that
+# fails is a WARN.
+_tunnel_routes_write() {
+    local idx tunnel iface table lines="" new="$TUN_DIR_ROUTES.new"
+    if [[ -f $TUN_DIR_TABLES ]]; then
+        while read -r idx tunnel; do
+            [[ -n $tunnel && $tunnel != main ]] || continue
+            ! iftunnel_is "$tunnel" || continue
+            _tunnel_table_allowed "$tunnel" || continue
+            iface=$(vpd_tunnel_iface "$tunnel" 2>/dev/null) || continue
+            table=$(vpd_tunnel_table "$tunnel" "$idx" 2>/dev/null) || continue
+            lines+="$iface $table"$'\n'
+        done < "$TUN_DIR_TABLES"
+    fi
+    if [[ -z $lines ]]; then
+        rm -f "$TUN_DIR_ROUTES"
+        return 0
+    fi
+    if ! { mkdir -p "${TUN_DIR_ROUTES%/*}" && printf '%s' "$lines" > "$new" && mv -f "$new" "$TUN_DIR_ROUTES"; } 2>/dev/null; then
+        rm -f "$new" 2>/dev/null || true
+        log -l WARN "Tunnel Director: cannot write $TUN_DIR_ROUTES; ensure-routes does not see the firmware tunnels"
+    fi
+    return 0
+}
+
 # _tunnel_tables_write <file>... - make TUN_DIR_TABLES the lines of <file>...,
 # each once, in one step: they go into a file beside it, which a rename then
 # puts in its place. Written in place, the record was emptied before the new
@@ -1374,7 +1404,7 @@ tunnel_stop() {
     fi
 
     # Clear hash file
-    rm -f "$TUN_DIR_HASH" "$TUN_DIR_RESTORED" "$TUN_DIR_FAILOVER_READY" "$IFTUNNEL_STATE_FILE"
+    rm -f "$TUN_DIR_HASH" "$TUN_DIR_RESTORED" "$TUN_DIR_FAILOVER_READY" "$IFTUNNEL_STATE_FILE" "$TUN_DIR_ROUTES"
 
     log "Tunnel Director stopped"
     return 0
@@ -1563,6 +1593,7 @@ tunnel_apply() {
         fi
         iftunnel_state_write "$TUN_DIR_TABLES" ||
             log -l WARN "Tunnel Director: cannot write $IFTUNNEL_STATE_FILE; ensure-routes does not see the interface tunnels"
+        _tunnel_routes_write
         log "Rules are applied and up-to-date"
         return 0
     fi
@@ -1793,6 +1824,7 @@ tunnel_apply() {
         # a rebuild too, since this one records no hash.
         iftunnel_state_write "$TUN_DIR_TABLES" ||
             log -l WARN "Tunnel Director: cannot write $IFTUNNEL_STATE_FILE; ensure-routes does not see the interface tunnels"
+        _tunnel_routes_write
     fi
 
     # 4. The hash is what makes the next apply take the up-to-date branch, so it

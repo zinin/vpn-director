@@ -1020,7 +1020,7 @@ run_ensure_routes() {
     ip_links "awg1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1280"
     run_ensure_routes
     assert_success
-    assert_output --partial "Interface tunnel back without its route: awg1; applying Tunnel Director"
+    assert_output --partial "Tunnel interface back without its route: awg1; applying Tunnel Director"
     run cat "$BATS_TEST_TMPDIR/calls"
     assert_output "cmd_apply COMPONENT=tunnel UNLESS_STOPPED=1"
 }
@@ -1113,7 +1113,7 @@ run_ensure_routes() {
     chmod +x "$BATS_TEST_TMPDIR/bin/cru"
     PATH="$BATS_TEST_TMPDIR/bin:$PATH" run_stubbed_cli apply
     assert_success
-    assert_output --partial "Could not schedule the route check of the interface tunnels"
+    assert_output --partial "Could not schedule the route check;"
     [ ! -e "$IFTUNNEL_CRON_MARKER" ]
 }
 
@@ -1125,7 +1125,7 @@ run_ensure_routes() {
     printf 'awg1 2001\n' > "$IFTUNNEL_STATE_FILE"
     run_stubbed_cli apply
     assert_success
-    assert_output --partial "Scheduled the route check of the interface tunnels, but cannot write $IFTUNNEL_CRON_MARKER; the next apply schedules it again"
+    assert_output --partial "Scheduled the route check, but cannot write $IFTUNNEL_CRON_MARKER; the next apply schedules it again"
 }
 
 @test "vpn-director: cron remove drops the route check with the daily update" {
@@ -1942,4 +1942,67 @@ run_cli_noting() {
     assert_success
     run cat "$CALLS"
     assert_output $'fwsnap_remove\nfuse_clear \ntproxy_stop\ntunnel_stop'
+}
+
+# ============================================================================
+# ensure-routes: the fuse and the firmware tunnels' routes, every minute
+# ============================================================================
+
+@test "vpn-director: ensure-routes applies when the fuse is blown" {
+    ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    run_ensure_routes
+    assert_success
+    assert_output --partial "The fuse's anchor is gone (a firmware flush?); applying"
+    run cat "$BATS_TEST_TMPDIR/calls"
+    assert_output "cmd_apply COMPONENT=tunnel UNLESS_STOPPED=1"
+}
+
+@test "vpn-director: ensure-routes pulls the anchor over a recorded rule gone, then applies" {
+    mkdir -p "$GUARD_STATE_DIR/fuse"
+    printf '0: from 192.168.1.3 iif br0 goto 1\n0: from 192.168.1.3 iif br0 prohibit\n' > "$GUARD_STATE_DIR/fuse/pairs"
+    # The goto went - what the firmware's "ip rule del iif br0" does - and the anchor is still in.
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    ip rule add pref 1 nop
+    run_ensure_routes
+    assert_success
+    run cat "$BATS_TEST_TMPDIR/calls"
+    assert_output "cmd_apply COMPONENT=tunnel UNLESS_STOPPED=1"
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+}
+
+@test "vpn-director: ensure-routes applies Tunnel Director when a firmware tunnel is UP without its default" {
+    export TUN_DIR_ROUTES="$BATS_TEST_TMPDIR/routes"
+    printf 'tun12 2001\n' > "$TUN_DIR_ROUTES"
+    ip_links "tun12 <POINTOPOINT,NOARP,UP,LOWER_UP> 1500"
+    run_ensure_routes
+    assert_success
+    assert_output --partial "Tunnel interface back without its route: tun12; applying Tunnel Director"
+    run cat "$BATS_TEST_TMPDIR/calls"
+    assert_output "cmd_apply COMPONENT=tunnel UNLESS_STOPPED=1"
+}
+
+@test "vpn-director: ensure-routes reads no config and runs no jq on a quiet minute" {
+    export VPD_CONFIG_FILE="$BATS_TEST_TMPDIR/none.json"
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    printf '#!/bin/bash\necho "jq $*" >> "%s/jq.log"\nexit 1\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/bin/jq"
+    chmod +x "$BATS_TEST_TMPDIR/bin/jq"
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" run_ensure_routes
+    assert_success
+    refute_output
+    [ ! -e "$BATS_TEST_TMPDIR/calls" ]
+    [ ! -e "$BATS_TEST_TMPDIR/jq.log" ]
+}
+
+@test "vpn-director: the route check is scheduled for protected clients without interface tunnels" {
+    export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+    mkdir -p "$GUARD_STATE_DIR/fuse"
+    printf '0: from 192.168.1.3 iif br0 goto 1\n0: from 192.168.1.3 iif br0 prohibit\n' > "$GUARD_STATE_DIR/fuse/pairs"
+    : > /tmp/bats_cru_calls.log
+    run_stubbed_cli apply xray
+    assert_success
+    grep -qF "cru a vpn_director_routes" /tmp/bats_cru_calls.log
+    [ -e "$IFTUNNEL_CRON_MARKER" ]
 }

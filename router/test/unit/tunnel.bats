@@ -4032,3 +4032,33 @@ refuse_lookup_wgc9() {
     run guard_held tunnel.slots
     assert_output '16639: from all fwmark 0x10000/0xff0000 prohibit'
 }
+
+# ============================================================================
+# The record of the firmware tunnels' routes, for the minute check (vpd_routes_missing)
+# ============================================================================
+
+@test "tunnel_apply: records the interface and table of every routed firmware tunnel" {
+    load_tunnel_module_with '{"wgc1":{"clients":["192.168.1.5"]},"main":{"clients":["192.168.1.6"]}}'
+    run tunnel_apply
+    assert_success
+    run cat "$TUN_DIR_ROUTES"
+    assert_output 'wgc1 2000'
+}
+
+@test "tunnel_apply: a Merlin tunnel in No mode is not in the routes record" {
+    load_tunnel_module_with '{"wgc1":{"clients":["192.168.1.5"]},"ovpnc1":{"clients":["192.168.1.7"]}}'
+    ovpn_mode 1 0
+    run tunnel_apply
+    assert_success
+    run cat "$TUN_DIR_ROUTES"
+    assert_output 'wgc1 2000'
+}
+
+@test "tunnel_stop: removes the routes record" {
+    load_tunnel_module_with '{"wgc1":{"clients":["192.168.1.5"]}}'
+    run tunnel_apply
+    [ -s "$TUN_DIR_ROUTES" ]
+    run tunnel_stop
+    assert_success
+    [ ! -e "$TUN_DIR_ROUTES" ]
+}

@@ -740,3 +740,21 @@ platform_calls() {
     assert_success
     assert_output "'br0' is a LAN interface"
 }
+
+# The minute check reads both records: the interface tunnels' and the firmware tunnels' tables of
+# Tunnel Director's own (TUN_DIR_ROUTES, tunnel.sh).
+@test "vpd_routes_missing: an interface of either record that is UP without its default" {
+    load_iftunnel "awg1"
+    export TUN_DIR_ROUTES="$BATS_TEST_TMPDIR/routes"
+    printf 'awg1 2003\n' > "$IFTUNNEL_STATE_FILE"
+    printf 'wgc1 2000\n' > "$TUN_DIR_ROUTES"
+    ip_links "awg1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1280" "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+    run vpd_routes_missing
+    assert_success
+    assert_output $'awg1\nwgc1'
+    ip route replace default dev awg1 table 2003
+    ip route replace default dev wgc1 table 2000
+    run vpd_routes_missing
+    assert_failure
+    refute_output
+}
