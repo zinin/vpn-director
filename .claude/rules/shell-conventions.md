@@ -525,6 +525,26 @@ repair's scans in `install.sh` and the update template are written that way, and
 (`merlin_find`) and `script_test.go` (`merlinFind`) run them under a `find` that refuses what the
 router's refuses.
 
+### BusyBox awk before 1.36: octal input, `%` through a C int, no `^`
+
+**Problem**: BusyBox 1.25.1's `awk` on Asuswrt-Merlin parts from gawk and from a newer BusyBox in
+three ways, each of which changes a number without a word:
+
+- Built with `CONFIG_DESKTOP`, it reads a number with a leading zero in its input as octal (or
+  hex): `getvar_i` took every string through `my_strtod`, which hands one that starts `0<digit>`
+  to `strtoull(…, 0)`. `$1 + 0` of `0167772160` is 31454320; one holding an 8 or a 9 stays
+  decimal. 1.36 kept that for constants in the program. Whether the router's build has `DESKTOP`
+  is unchecked.
+- Before 1.34, `%` takes the quotient through a C int, `a - (int)(a / b) * b`: past 2^31 the int
+  saturates on ARM, so an address of 128.0.0.0 or more modulo 1 is not 0.
+- Built without `FEATURE_AWK_LIBM`, it refuses `^` and the math functions (`2 ^ n`).
+
+**Solution**: no number an awk reads begins with a zero - `_zone_count` sorts its ranges as
+fixed-width text and puts a `1` ahead of the zero padding, an offset every difference drops; `%`
+only where the quotient stays below 2^31 (`_IPSET_ZONE_AWK` checks no /32 for alignment); a power
+as a loop of doublings. `ipset_lists.bats` runs `_zone_parse` under awks that do the first two
+(`octal_input_awk`, `int_mod_awk`), and under BusyBox when the machine has one.
+
 ### jq reads number literals that are not JSON
 
 **Problem**: jq 1.8.1 takes number literals Go's `encoding/json` refuses:

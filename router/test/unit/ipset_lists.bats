@@ -69,6 +69,8 @@ parse() {
     assert_output "2 131073"
     parse '192.0.2.1/24\n'
     assert_output "line 1: bits set past the prefix"
+    parse '10.0.0.0/8\n10.0.0.0/9\n'
+    assert_output "2 16777216"
 }
 
 @test "_dump_addresses: counts the add lines of an ipset dump" {
@@ -552,6 +554,29 @@ WRAP
     assert_output "line 1: bits set past the prefix"
 }
 
+# octal_input_awk - for the rest of the test, an awk that reads a number with a leading zero in
+# its input as octal, as BusyBox's did before 1.36 when built with CONFIG_DESKTOP (getvar_i took
+# a string through my_strtod, strtoull base 0): BusyBox 1.25.1, Asuswrt-Merlin's, reads
+# "0167772160" as 31454320. gawk --non-decimal-data reads its input the same way.
+octal_input_awk() {
+    local gawk
+    gawk=$(command -v gawk) || skip "no gawk on this machine"
+    mkdir -p "$BATS_TEST_TMPDIR/octal"
+    printf '#!/bin/sh\nexec %s --non-decimal-data "$@"\n' "$gawk" > "$BATS_TEST_TMPDIR/octal/awk"
+    chmod +x "$BATS_TEST_TMPDIR/octal/awk"
+    PATH="$BATS_TEST_TMPDIR/octal:$PATH"
+    hash -r
+}
+
+@test "_zone_parse: an awk that reads a leading zero in its input as octal counts the same" {
+    load_ipset_module
+    octal_input_awk
+    # 1.0.0.0 is 16777216 and 10.0.0.0 is 167772160: below 10^9, and their digits all under 8.
+    parse '1.0.0.0/24\n10.0.0.0/8\n10.0.0.0/9\n'
+    assert_success
+    assert_output "3 16777472"
+}
+
 @test "ipset_verdict and status: a facts file with no numbers where times belong runs nothing" {
     load_ipset_module; export VPD_NOW=$NOW
     local mark="$BATS_TEST_TMPDIR/ran"
@@ -626,4 +651,56 @@ under_errexit() { ( set -euo pipefail; "$@" ); }
     assert_failure 1
     run facts by '.sources.Loyalsoldier.why'
     assert_output '"79% of its previous list"'
+}
+
+# ============================================================================
+# Fixes after the Codex review of PR #75
+# ============================================================================
+
+@test "_zone_parse: nested networks count their addresses once" {
+    load_ipset_module
+    parse '10.0.0.0/8\n10.0.0.0/9\n10.1.0.0/16\n192.0.2.0/24\n192.0.2.0/25\n'
+    assert_success
+    assert_output "5 16777472"
+}
+
+@test "_dump_addresses: nested entries of a dump count once" {
+    load_ipset_module
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 10.0.0.0/8\nadd ru 10.0.0.0/9\nadd ru 10.0.0.1\n' > "$BATS_TEST_TMPDIR/ru.dump"
+    run _dump_addresses "$BATS_TEST_TMPDIR/ru.dump"
+    assert_success
+    assert_output "16777216"
+}
+
+# half_made_ipset <cc> - for the rest of the test, an ipset whose restore creates the set <cc>
+# and then fails on an add, as one out of memory does; "list -n", "destroy" and the rest follow it
+half_made_ipset() {
+    export HALF_MADE="$1" HALF_MARK="$BATS_TEST_TMPDIR/$1.exists"
+    ipset() {
+        case $1 in
+            restore) : > "$HALF_MARK"; return 1 ;;
+            destroy) [[ ${2:-} == "$HALF_MADE" ]] && rm -f "$HALF_MARK"; return 0 ;;
+            list) [[ ${2:-} == -n && ${3:-} == "$HALF_MADE" && -e $HALF_MARK ]] ;;
+            *) return 0 ;;
+        esac
+    }
+}
+
+@test "ipset_update: a set its first build left half made is no list kept" {
+    load_ipset_module; fake_downloads
+    serve "$(source_url 1 by)" "$(nets 4)"
+    half_made_ipset by
+    run ipset_update by
+    assert_failure 2
+    [ ! -e "$HALF_MARK" ]
+}
+
+@test "_restore_from_cache: a set its restore left half made goes" {
+    load_ipset_module
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    printf 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\n' > "$IPS_BDR_DIR/ipsets/by.dump"
+    half_made_ipset by
+    run _restore_from_cache by "$IPS_BDR_DIR/ipsets/by.dump" 0
+    assert_failure
+    [ ! -e "$HALF_MARK" ]
 }

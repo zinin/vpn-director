@@ -42,7 +42,8 @@ Director lock while it downloads, and every `--wait` apply waits 120 s at most.
 
 `_zone_parse <in> <out>`: one awk pass, POSIX awk that BusyBox 1.25 awk and gawk both run under
 `LC_ALL=C`, without the power operator or a math function (a BusyBox built without
-`FEATURE_AWK_LIBM` refuses `2 ^ n`). A BOM on line 1, a trailing CR and surrounding blanks go;
+`FEATURE_AWK_LIBM` refuses `2 ^ n`), and with no number in what it reads that starts with a zero
+(BusyBox before 1.36 reads one as octal: `shell-conventions.md`). A BOM on line 1, a trailing CR and surrounding blanks go;
 empty and `#` lines are skipped; a line holding `:` must look like IPv6 and is skipped; every other
 line is an IPv4 address or CIDR as ipset reads it - octets without leading zeros, prefix 1-32 (a
 bare address is /32; `/0` refused), no bit set past the prefix. One bad line refuses the file
@@ -55,7 +56,9 @@ addresses of its baseline is refused, `<pct>% of its previous list`. The baselin
 (`_ipset_baseline`) is the last list accepted from the same source; for a source that gave none,
 the list the set holds (facts `.addresses`, else `_dump_addresses` of the dump); with neither, any
 file with a network passes. Addresses, not lines: ipverse's `by` has 60% of Loyalsoldier's lines
-for the same addresses. `IPSET_ACCEPT_SMALLER=1` - `--force` on `update` and `apply` - skips it.
+for the same addresses. An address several networks hold counts once (`_zone_count` merges the
+ranges): a list or a dump may nest a block in another, and a source that drops the redundant entry
+has not shrunk. `IPSET_ACCEPT_SMALLER=1` - `--force` on `update` and `apply` - skips it.
 
 ## Facts
 
@@ -131,6 +134,10 @@ freshness.json
 1. Restore from the dump
 2. If missing or forced (`apply --force`): `ipset_update` - download and rebuild
 3. Atomic swap: `create tmp → swap → destroy tmp`
+
+A set that did not exist is created in place; a build or a restore of it that fails part-way
+destroys it (`ipset restore` erases nothing it put in), and `ipset_update` keeps only a set that
+was there before its build: a half-made one is never taken for the list a country held.
 
 ## Long Set Names
 

@@ -437,20 +437,42 @@ function refuse(why) {
 # _zone_count - count the networks and addresses of a list of a.b.c.d[/len] lines
 # -------------------------------------------------------------------------------------------------
 # Args:    $1 - the list ("-" for stdin); a bare address is a /32
-# Output:  "<networks> <addresses>"
+# Output:  "<networks> <addresses>": every line is a network; an address several of them hold
+#          counts once - a list may nest a block in another, and so may a dump, so a source that
+#          drops a redundant entry does not look like a list that shrank. Each network becomes a
+#          range of fixed-width numbers, sorted as text, and overlapping ranges merge.
 # -------------------------------------------------------------------------------------------------
 _zone_count() {
+    # A "1" goes ahead of the zero padding: BusyBox awk before 1.36 reads a number in its input
+    # that starts with a zero as octal. Every difference drops the offset of 10^10.
     LC_ALL=C awk '
         {
             n = split($1, part, "/")
             plen = (n == 2) ? part[2] : 32
+            split(part[1], octet, ".")
+            start = ((octet[1] * 256 + octet[2]) * 256 + octet[3]) * 256 + octet[4]
             size = 1
             for (k = plen; k < 32; k++) size = size * 2
-            total += size
+            printf "1%010.0f 1%010.0f\n", start, start + size - 1
+        }
+    ' "$1" | LC_ALL=C sort | LC_ALL=C awk '
+        {
+            first = $1 + 0
+            last = $2 + 0
+            if (nets == 0 || first > high) {
+                if (nets > 0) total += high - low + 1
+                low = first
+                high = last
+            } else if (last > high) {
+                high = last
+            }
             nets++
         }
-        END { printf "%d %.0f\n", nets, total }
-    ' "$1"
+        END {
+            if (nets > 0) total += high - low + 1
+            printf "%d %.0f\n", nets, total
+        }
+    '
 }
 
 # -------------------------------------------------------------------------------------------------
@@ -1007,8 +1029,12 @@ _restore_from_cache() {
         ipset restore -! < "$restore_script" || rc=$?
         rm -f "$restore_script"
     else
-        # Set doesn't exist yet - restore directly
+        # Set doesn't exist yet - restore directly. One that fails part-way leaves the set half
+        # made, and restore erases nothing: it goes, so nothing takes it for the dump's list.
         ipset restore -! < "$dump" || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            ipset destroy "$set_name" 2>/dev/null || true
+        fi
     fi
 
     if [[ $rc -ne 0 ]]; then
@@ -1072,6 +1098,11 @@ _build_country_ipset() {
 
     if [[ $rc -ne 0 ]]; then
         log -l ERROR "Failed to build ipset '$set_name'"
+        # A set this build created is half made - restore erases nothing it put in - and must not
+        # pass for a list the set held; the temporary set of an update goes with the next build.
+        if [[ $target_set == "$set_name" ]]; then
+            ipset destroy "$set_name" 2>/dev/null || true
+        fi
         return 1
     fi
 
@@ -1260,6 +1291,13 @@ ipset_update() {
         log -l WARN "Cannot create $dump_dir"
     fi
 
+    # Only a set that was there before this build holds a list: one a failed first build left
+    # is half made.
+    local had_set=0
+    if _ipset_exists "$spec"; then
+        had_set=1
+    fi
+
     list=$(tmp_file)
     if _ipset_fetch "$spec" "$list" &&
         _build_country_ipset "$spec" "$dump_dir" "$list" "$IPSET_FETCHED_NETWORKS"; then
@@ -1270,7 +1308,11 @@ ipset_update() {
     fi
     rm -f "$list"
 
-    if _ipset_exists "$spec" || _restore_from_cache "$spec" "$dump_dir/$spec.dump" 0; then
+    if [[ $had_set -eq 0 ]] && _ipset_exists "$spec"; then
+        ipset destroy "$spec" 2>/dev/null || true
+    fi
+    if { [[ $had_set -eq 1 ]] && _ipset_exists "$spec"; } ||
+        _restore_from_cache "$spec" "$dump_dir/$spec.dump" 0; then
         log -l WARN "Country list '$spec' not updated; kept the list it holds"
         return 1
     fi
