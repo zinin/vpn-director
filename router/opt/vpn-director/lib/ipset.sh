@@ -1080,6 +1080,10 @@ ipset_status() {
 
     if [[ -z $ipsets ]]; then
         printf '%s\n' "No ipsets loaded."
+        printf '\n'
+        if [[ $# -gt 0 ]]; then
+            _ipset_lists_status "$@"
+        fi
         return 0
     fi
 
@@ -1106,7 +1110,58 @@ ipset_status() {
     done <<< "$ipsets"
 
     printf '\n'
+    if [[ $# -gt 0 ]]; then
+        _ipset_lists_status "$@"
+    fi
     return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_lists_status <cc>... - where the lists of the required countries came from, and the verdict
+# -------------------------------------------------------------------------------------------------
+# For each country its source and when its list was last accepted and last changed, then the
+# primary source's last outcome when it was no acceptance; then the verdict as ipset_verdict gives
+# it now, and when the last update wrote one for watchd.
+# -------------------------------------------------------------------------------------------------
+_ipset_lists_status() {
+    local dir checked cc facts fields source accepted changed p_outcome p_why line verdict reason
+
+    dir="$(_ipset_dump_dir)"
+    checked=$(jq -r '.checked // empty' "$dir/freshness.json" 2>/dev/null) || checked=""
+    printf 'Country lists (last update: %s):\n' "${checked:-never}"
+
+    for cc in "$@"; do
+        [[ -n $cc ]] || continue
+        facts=$(_facts_read "$cc")
+        fields=$(jq -r --arg p "$IPSET_PRIMARY_SOURCE" '[
+                (.source // ""), (.accepted // ""), ((.sources[.source // ""] // {}).changed // ""),
+                (.sources[$p].outcome // ""), (.sources[$p].why // "")
+            ] | map(tostring) | join("\u001f")' <<< "$facts") || fields=""
+        IFS=$'\x1f' read -r source accepted changed p_outcome p_why <<< "$fields" || true
+        if [[ -z $source || -z $accepted ]]; then
+            printf '  %s  no facts yet\n' "$cc"
+        else
+            line="  $cc  $source  accepted $(_ipset_date "$accepted")"
+            if [[ -n $changed ]]; then
+                line="$line  changed $(_ipset_date "$changed")"
+            fi
+            printf '%s\n' "$line"
+        fi
+        if [[ -n $p_outcome && $p_outcome != accepted ]]; then
+            printf '    %s %s%s\n' "$IPSET_PRIMARY_SOURCE" "$p_outcome" "${p_why:+: $p_why}"
+        fi
+    done
+
+    verdict=$(ipset_verdict "$@")
+    if [[ -z $verdict ]]; then
+        printf 'Verdict: fresh\n'
+    else
+        printf 'Verdict: out of date\n'
+        while IFS= read -r reason; do
+            printf '  - %s\n' "$reason"
+        done <<< "$verdict"
+    fi
+    printf '\n'
 }
 
 # -------------------------------------------------------------------------------------------------

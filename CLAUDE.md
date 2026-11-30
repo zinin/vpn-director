@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/zinin/vpn-director/master/install.s
 /opt/vpn-director/vpn-director.sh apply               # Apply configuration
 /opt/vpn-director/vpn-director.sh stop                # Stop Xray/routing; fence automation, leave daemons running
 /opt/vpn-director/vpn-director.sh restart             # Restart Xray, rebuild all in place without a stop
-/opt/vpn-director/vpn-director.sh update              # Update ipsets + reapply
+/opt/vpn-director/vpn-director.sh update              # Update ipsets + reapply; --force also accepts a list that shrank
 /opt/vpn-director/vpn-director.sh platform            # Platform facts as JSON (tunnels, WAN, password file)
 /opt/vpn-director/vpn-director.sh cron install        # Schedule the daily update (S99 does this)
 /opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route an interface tunnel lost (its cron job runs it every minute)
@@ -145,10 +145,10 @@ shutdown, durable notification and recovery contracts.
 
 **IPSet Types**: Country sets — 2-letter ISO codes from multi-source download
 
-**IPSet Sources** (priority order):
-1. GeoLite2 via GitHub (firehol/blocklist-ipsets)
-2. IPDeny via GitHub (firehol mirror)
-3. IPDeny direct (ipdeny.com)
+**IPSet Sources** (priority order; `ipset-builder.md` has the checks and the verdict):
+1. Loyalsoldier (MaxMind GeoLite2) via raw.githubusercontent.com
+2. The same via jsDelivr
+3. ipverse (registry records)
 4. Manual fallback (interactive)
 
 ## Config Files (after install)
@@ -160,7 +160,7 @@ shutdown, durable notification and recovery contracts.
 | `/opt/vpn-director/telegram-bot.json` | Telegram bot config (token, allowed users) |
 | `/opt/vpn-director/certs/server.{crt,key}` | Self-signed TLS certificate for the Web UI |
 
-**Data storage**: `data_dir` in vpn-director.json (default: `/opt/vpn-director/data`) — `subscriptions/<id>.json`, ipset dumps and `watchd-notifications.json` (watchd is its sole writer; bot uses IPC).
+**Data storage**: `data_dir` in vpn-director.json (default: `/opt/vpn-director/data`) — `subscriptions/<id>.json`, `ipsets/` (the dumps, `<cc>.facts.json` and the verdict `freshness.json`) and `watchd-notifications.json` (watchd is its sole writer; bot uses IPC).
 
 **Web UI settings**: the `webui` section of `vpn-director.json` — `port` (8444), `cert_file`, `key_file`, `jwt_secret` (auto-generated when empty), `log_level` (`debug|info|warn|error`).
 
@@ -194,7 +194,7 @@ See `.claude/rules/` for detailed docs:
 - `packet-flow.md` — packet processing order, Xray vs TD priority, fwmark bit layout
 - `keenetic.md` — KeeneticOS facts: NDM, RCI, hooks, marks, fast path, cron
 - `tunnel-director.md` — rule format, chain architecture, fwmark layout
-- `ipset-builder.md` — IPdeny sources, dump/restore, combo sets
+- `ipset-builder.md` — sources, validation, freshness, dump/restore
 - `xray-tproxy.md` — TPROXY chain, exclusions, fail-safe
 - `shell-conventions.md` — utilities from lib/common.sh, lib/firewall.sh, **known pitfalls**
 - `testing.md` — Bats framework, mocks, fixtures

@@ -108,7 +108,7 @@ After installation, configs are located at:
 /opt/vpn-director/vpn-director.sh apply               # Apply configuration
 /opt/vpn-director/vpn-director.sh stop                # Stop all components
 /opt/vpn-director/vpn-director.sh restart             # Restart Xray, rebuild all in place without a stop
-/opt/vpn-director/vpn-director.sh update              # Update ipsets + reapply
+/opt/vpn-director/vpn-director.sh update              # Download fresh country lists + reapply (--force: accept a list that shrank)
 /opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route an interface tunnel lost (cron, every minute)
 /opt/vpn-director/vpn-director.sh hooks               # Merlin: put the VPN Director line back into the /jffs/scripts hooks (install and update do it)
 
@@ -344,11 +344,23 @@ What remains:
 
 ### Country IPSets
 
-Country IP lists are downloaded automatically from multiple sources with fallback:
-1. GeoLite2 via GitHub (firehol/blocklist-ipsets) — most accurate
-2. IPDeny via GitHub mirror — not blocked in most regions
-3. IPDeny direct — may be blocked in some regions
-4. Manual fallback — interactive prompt if all sources fail
+The country lists behind `exclude` and `xray.exclude_sets` are downloaded by `apply` (a country without a saved list) and by `update` (every day at 03:00, and the Web UI's «Update IPsets»), from the first of these sources that gives an acceptable file:
+
+1. [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) — MaxMind GeoLite2 by geolocation, built weekly. CC BY-SA 4.0; includes GeoLite2 data created by MaxMind, available from [maxmind.com](https://www.maxmind.com).
+2. The same file through jsDelivr, for a network that cannot reach raw.githubusercontent.com.
+3. [ipverse/geo-ip-blocks](https://github.com/ipverse/geo-ip-blocks) — registry records, built daily, CC0. It shows where a block is registered rather than where it is used, so it is only the fallback.
+4. Manual — an interactive prompt for `/tmp/<cc>.zone` when every source fails.
+
+Every line of a file is checked: one that is no IPv4 network refuses the whole file (an error page, a cut download), and IPv6 lines are skipped. A file covering less than 80% of the addresses of the last list from the same source is refused too; `vpn-director.sh update --force` accepts it once you have checked that the country really shrank. A country that gets no acceptable file keeps the list it had, and `update` still applies everything else.
+
+The lists count as **out of date** when a required country has no list at all, has had no file from Loyalsoldier for more than 7 days (it may sit on the ipverse fallback meanwhile), or when every required country's list has gone more than 14 days without a change — the sign of a source that stopped updating. `vpn-director.sh status` shows each country's source, when its list was accepted and last changed, and the verdict; `update` logs the reasons as errors and ends with an error, which «Update IPsets» shows. The server monitor (`vpn-director-watchd`) sends «Country lists are out of date: …» to Telegram when they go out of date, «Country lists are up to date again» when they recover, and «… not checked since …» when the daily update has not run for a week.
+
+What to do about a reason:
+
+- **refused: N% of its previous list** — check the source; if the country really shrank, run `vpn-director.sh update --force`.
+- **not downloaded** — the router cannot reach raw.githubusercontent.com or cdn.jsdelivr.net.
+- **unchanged … since** — the source has stopped publishing new builds; check its repository.
+- **not checked since** — the daily `update` does not run: `vpn-director.sh cron install`.
 
 ## Startup Scripts
 
