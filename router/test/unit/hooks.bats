@@ -195,8 +195,19 @@ $VPD_SCRIPT --wait apply"
 # the log the restore notes its table in.
 setup_merlin_hook_env() {
     setup_hook_env
-    printf '#!/bin/sh\necho "$*" >> "%s/apply.log"\n' "$BATS_TEST_TMPDIR" > "$VPD_SCRIPT"
+    printf '#!/bin/sh\necho "$*" >> "%s/apply.log"\necho "VPD_FUSE_RECHECK=${VPD_FUSE_RECHECK:-}" >> "%s/env.log"\n' \
+        "$BATS_TEST_TMPDIR" "$BATS_TEST_TMPDIR" > "$VPD_SCRIPT"
     fake_restore "$BATS_TEST_TMPDIR/apply.log"
+}
+
+# wait_for_merlin_line <line> - until apply.log holds <line>, 3 s at most.
+wait_for_merlin_line() {
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        grep -qxF -- "$1" "$BATS_TEST_TMPDIR/apply.log" 2>/dev/null && return 0
+        sleep 0.2
+    done
+    return 1
 }
 
 # wait_for_merlin_applies <n> - until apply.log holds <n> detached applies, 3 s at most.
@@ -282,10 +293,37 @@ assert_no_merlin_apply() {
     run cat "$BATS_TEST_TMPDIR/apply.log"
     assert_output "restore mangle"
     wait_for_merlin_applies 1
+
+    rm -f "$BATS_TEST_TMPDIR/apply.log"
+    run_hook "$MERLIN_HOOKS/nat-start" 3>&-
+    assert_success
+    run cat "$BATS_TEST_TMPDIR/apply.log"
+    assert_output "restore nat"
+    wait_for_merlin_applies 1
+
+    rm -f "$BATS_TEST_TMPDIR/apply.log"
+    run_hook "$MERLIN_HOOKS/wan-event" 0 connected 3>&-
+    assert_success
+    [ ! -e "$BATS_TEST_TMPDIR/apply.log" ]
+    wait_for_merlin_applies 1
+
+    # The VPN clients' hooks, which OpenVPN and the WireGuard start wait for, likewise.
+    rm -f "$BATS_TEST_TMPDIR/apply.log"
+    export script_type=route-up
+    run_hook "$MERLIN_HOOKS/openvpn-event" tun12 1500 1553 10.8.0.6 10.8.0.5 init 3>&-
+    assert_success
+    [ ! -e "$BATS_TEST_TMPDIR/apply.log" ]
+    wait_for_merlin_line "--unless-stopped --wait apply"
+
+    rm -f "$BATS_TEST_TMPDIR/apply.log"
+    run_hook "$MERLIN_HOOKS/wgclient-start" 1 3>&-
+    assert_success
+    [ ! -e "$BATS_TEST_TMPDIR/apply.log" ]
+    wait_for_merlin_line "--unless-stopped --wait apply"
 }
 
 @test "Merlin hooks: are POSIX sh and executable in the tree" {
-    for hook in firewall-start wan-event nat-start; do
+    for hook in firewall-start wan-event nat-start openvpn-event wgclient-start; do
         [ -x "$MERLIN_HOOKS/$hook" ]
         head -n1 "$MERLIN_HOOKS/$hook" | grep -qx '#!/bin/sh'
         sh -n "$MERLIN_HOOKS/$hook"
@@ -456,4 +494,59 @@ EOF
         head -n1 "$HOOKS/$hook/50-vpn-director.sh" | grep -qx '#!/bin/sh'
         sh -n "$HOOKS/$hook/50-vpn-director.sh"
     done
+}
+
+# ============================================================================
+# The VPN clients' hooks: a tunnel that came back gets its routes back at once
+# ============================================================================
+
+# The firmware runs openvpn-event from OpenVPN's route-up script, synchronously, with dev first and
+# the event in $script_type: a client's route-up queues the apply, and the hook returns at once.
+@test "openvpn-event: a client's route-up queues the apply, unless stopped" {
+    setup_merlin_hook_env
+    export script_type=route-up
+    run_hook "$MERLIN_HOOKS/openvpn-event" tun12 1500 1553 10.8.0.6 10.8.0.5 init 3>&-
+    assert_success
+    wait_for_merlin_line "--unless-stopped --wait apply"
+}
+
+@test "openvpn-event: other events, servers and TAP devices queue nothing" {
+    setup_merlin_hook_env
+    export script_type=route-pre-down
+    run_hook "$MERLIN_HOOKS/openvpn-event" tun12 1500 1553 10.8.0.6 10.8.0.5 init 3>&-
+    assert_success
+    export script_type=route-up
+    run_hook "$MERLIN_HOOKS/openvpn-event" tun21 1500 1553 10.8.0.1 10.8.0.2 init 3>&-
+    assert_success
+    run_hook "$MERLIN_HOOKS/openvpn-event" tap11 1500 1553 10.8.0.6 10.8.0.5 init 3>&-
+    assert_success
+    sleep 0.5
+    [ ! -e "$BATS_TEST_TMPDIR/apply.log" ]
+}
+
+@test "wgclient-start: queues the apply, unless stopped" {
+    setup_merlin_hook_env
+    run_hook "$MERLIN_HOOKS/wgclient-start" 1 3>&-
+    assert_success
+    wait_for_merlin_line "--unless-stopped --wait apply"
+}
+
+# The fuse's anchor is checked once more a few seconds after an apply a firmware hook queued: the
+# firmware's flush of the ip rules can still be deleting when the commit checks.
+@test "Merlin hooks: every queued apply carries VPD_FUSE_RECHECK=3" {
+    setup_merlin_hook_env
+    run_hook "$MERLIN_HOOKS/firewall-start" eth0 3>&-
+    run_hook "$MERLIN_HOOKS/nat-start" 3>&-
+    run_hook "$MERLIN_HOOKS/wan-event" 0 connected 3>&-
+    run_hook "$MERLIN_HOOKS/wgclient-start" 1 3>&-
+    export script_type=route-up
+    run_hook "$MERLIN_HOOKS/openvpn-event" tun12 1500 1553 10.8.0.6 10.8.0.5 init 3>&-
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        [ "$(grep -c . "$BATS_TEST_TMPDIR/env.log" 2>/dev/null)" -ge 5 ] && break
+        sleep 0.2
+    done
+    run cat "$BATS_TEST_TMPDIR/env.log"
+    assert_equal "${#lines[@]}" 5
+    refute_line --regexp '^VPD_FUSE_RECHECK=([^3]|$)'
 }

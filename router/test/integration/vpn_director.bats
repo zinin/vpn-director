@@ -1788,7 +1788,7 @@ EOF
     assert_success
     assert_output --partial "$VPD_JFFS_SCRIPTS_DIR/firewall-start: created"
     local h
-    for h in firewall-start wan-event nat-start; do
+    for h in firewall-start wan-event nat-start openvpn-event wgclient-start; do
         grep -qF ' # vpn-director' "$VPD_JFFS_SCRIPTS_DIR/$h"
         [ -x "$VPD_JFFS_SCRIPTS_DIR/$h" ]
     done

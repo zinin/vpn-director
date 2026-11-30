@@ -39,6 +39,8 @@ common   router/opt/etc/init.d/S98vpn-director-watchd
 merlin   router/opt/vpn-director/hooks/firewall-start
 merlin   router/opt/vpn-director/hooks/wan-event
 merlin   router/opt/vpn-director/hooks/nat-start
+merlin   router/opt/vpn-director/hooks/openvpn-event
+merlin   router/opt/vpn-director/hooks/wgclient-start
 merlin   router/opt/vpn-director/hooks/legacy/firewall-start.v0.1.0
 merlin   router/opt/vpn-director/hooks/legacy/firewall-start.v0.2.0
 merlin   router/opt/vpn-director/hooks/legacy/firewall-start.v0.3.0

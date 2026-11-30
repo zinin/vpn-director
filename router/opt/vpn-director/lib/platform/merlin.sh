@@ -376,7 +376,7 @@ platform_cron_requirements() {
 # hooks/legacy/<hook>.<version>, are cut out where one is found whole.
 # VPD_JFFS_SCRIPTS_DIR and VPD_HOOKS_DIR move both directories for the tests.
 
-_MERLIN_HOOKS="firewall-start wan-event nat-start"
+_MERLIN_HOOKS="firewall-start wan-event nat-start openvpn-event wgclient-start"
 _MERLIN_HOOK_MARK=" # vpn-director"
 
 # _merlin_hook_line <hook> - our line for the shared <hook>: our hook with the

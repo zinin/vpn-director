@@ -1,0 +1,46 @@
+#!/bin/sh
+# Asuswrt-Merlin runs /jffs/scripts/openvpn-event from an OpenVPN client's
+# route-up and route-pre-down scripts, and from its servers' up and down,
+# through eval: OpenVPN waits for it. That file is shared with the owner and
+# other add-ons: VPN Director puts one line into it (vpn-director.sh hooks),
+# which calls this script with the same arguments - dev, the MTUs,
+# ifconfig_local, ifconfig_remote, script_context - and the event in
+# $script_type.
+#
+# A client's route-up is a tunnel that came up. When the firmware stopped or
+# restarted the client, the kernel took the route of Tunnel Director's own
+# table with the interface, and the client's devices are refused until an
+# apply puts it back: this one, queued at once. The apply is detached, its
+# descriptors closed, so OpenVPN goes on without waiting for it; it waits for
+# the commands after our line in the shared file instead. --unless-stopped: a
+# stopped VPN Director has no route to put back.
+
+# Asuswrt-Merlin runs everything under umask 0; nothing this creates may be writable by others.
+umask 022
+PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+VPD_SCRIPT="${VPD_SCRIPT:-/opt/vpn-director/vpn-director.sh}"
+
+[ "${script_type:-}" = "route-up" ] || exit 0
+# OpenVPN clients 1-5 run on tun11-tun15; a server's tun2N and a TAP device are none of ours.
+case "${1:-}" in
+    tun1[1-5]) ;;
+    *) exit 0 ;;
+esac
+
+if [ -x "$VPD_SCRIPT" ]; then
+    # The apply waits for the shell running the shared hook - VPD_HOOK_SHELL,
+    # which our line there passes - a minute at most, as the other hooks do.
+    # VPD_FUSE_RECHECK: the apply checks the fuse's anchor once more after its
+    # commit (vpn-director.sh).
+    (
+        n=0
+        while [ -n "${VPD_HOOK_SHELL:-}" ] && [ "$n" -lt 60 ] && kill -0 "$VPD_HOOK_SHELL" 2>/dev/null; do
+            sleep 1
+            n=$((n + 1))
+        done
+        export VPD_FUSE_RECHECK=3
+        exec "$VPD_SCRIPT" --unless-stopped --wait apply
+    ) </dev/null >/dev/null 2>&1 &
+else
+    logger -t "openvpn-event" "vpn-director not found at $VPD_SCRIPT"
+fi

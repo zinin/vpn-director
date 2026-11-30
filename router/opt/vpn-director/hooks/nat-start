@@ -34,6 +34,9 @@ if [ -x "$VPD_SCRIPT" ]; then
             sleep 1
             n=$((n + 1))
         done
+        # The apply checks the fuse's anchor once more after its commit: the firmware's flush of
+        # the ip rules can still be deleting when it commits (vpn-director.sh).
+        export VPD_FUSE_RECHECK=3
         exec "$VPD_SCRIPT" --wait apply
     ) </dev/null >/dev/null 2>&1 &
 else

@@ -634,9 +634,9 @@ shared_hook() {
     : | shared_hook wan-event
     run platform_hooks_install
     assert_success
-    [ "${#lines[@]}" -eq 3 ]
+    [ "${#lines[@]}" -eq 5 ]
     local h
-    for h in firewall-start wan-event nat-start; do
+    for h in firewall-start wan-event nat-start openvpn-event wgclient-start; do
         assert_line "ok: $VPD_JFFS_SCRIPTS_DIR/$h: created"
         [ -x "$VPD_JFFS_SCRIPTS_DIR/$h" ]
         assert_hook "$h" "$(printf '#!/bin/sh\n%s' "$(_merlin_hook_line "$h")")"
@@ -857,5 +857,7 @@ shared_hook() {
     assert_success
     assert_output "$VPD_JFFS_SCRIPTS_DIR/firewall-start: vpn-director line in place
 $VPD_JFFS_SCRIPTS_DIR/wan-event: not executable; run vpn-director.sh hooks
-$VPD_JFFS_SCRIPTS_DIR/nat-start: no vpn-director line; run vpn-director.sh hooks"
+$VPD_JFFS_SCRIPTS_DIR/nat-start: no vpn-director line; run vpn-director.sh hooks
+$VPD_JFFS_SCRIPTS_DIR/openvpn-event: no vpn-director line; run vpn-director.sh hooks
+$VPD_JFFS_SCRIPTS_DIR/wgclient-start: no vpn-director line; run vpn-director.sh hooks"
 }
