@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "countries": {
+    "ru": {
+      "active_source": "loyalsoldier",
+      "address_count": 257,
+      "sources": {
+        "loyalsoldier": {
+          "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "last_changed_at": 1794518400,
+          "last_seen_at": 1795814400,
+          "address_count": 257
+        }
+      }
+    }
+  }
+}

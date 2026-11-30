@@ -69,20 +69,26 @@ func (s *ConfigService) ScriptsDir() string {
 	return s.scriptsDir
 }
 
+// ResolveDataDir resolves cfg.DataDir against the directory containing
+// vpn-director.json, falling back to defaultDataDir when unset.
+func (s *ConfigService) ResolveDataDir(cfg *vpnconfig.VPNDirectorConfig) string {
+	if cfg != nil && cfg.DataDir != "" {
+		// Relative means "beside vpn-director.json". It cannot mean "beside
+		// the directory this daemon was started in": production daemons move
+		// to / at startup, and the directory before that was whatever the
+		// launcher had - after a self-update, one that has just been deleted.
+		return paths.Resolve(filepath.Dir(s.configPath), cfg.DataDir)
+	}
+	return s.defaultDataDir
+}
+
 // DataDir returns the data directory from config (no caching, returns error)
 func (s *ConfigService) DataDir() (string, error) {
 	cfg, err := s.LoadVPNConfig()
 	if err != nil {
 		return "", err
 	}
-	if cfg.DataDir != "" {
-		// Relative means "beside vpn-director.json". It cannot mean "beside
-		// the directory this daemon was started in": production daemons move
-		// to / at startup, and the directory before that was whatever the
-		// launcher had - after a self-update, one that has just been deleted.
-		return paths.Resolve(filepath.Dir(s.configPath), cfg.DataDir), nil
-	}
-	return s.defaultDataDir, nil
+	return s.ResolveDataDir(cfg), nil
 }
 
 // LoadVPNConfig loads the VPN Director configuration

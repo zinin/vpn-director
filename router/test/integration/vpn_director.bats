@@ -1799,3 +1799,55 @@ EOF
     assert_output --partial "WARN"
     assert_output --partial "country IP lists unchanged for 16d (>14d)"
 }
+
+@test "vpn-director: apply --force continues with cached/loaded set on download failure and aborts when set is missing" {
+    local data_dir="$BATS_TEST_TMPDIR/data"
+    mkdir -p "$data_dir/ipsets"
+    local cfg="$BATS_TEST_TMPDIR/vpn-director.json"
+    jq --arg d "$data_dir" '
+        .data_dir = $d
+        | .tunnel_director.tunnels.wgc1.exclude = []
+        | .xray.exclude_sets = ["ru"]
+    ' "$TEST_ROOT/fixtures/vpn-director.json" > "$cfg"
+    export VPD_CONFIG_FILE="$cfg"
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    local calls="$BATS_TEST_TMPDIR/calls"
+
+    # Case 1: download fails under --force, but set still exists in kernel -> apply completes
+    run bash -c '
+        script=$1 calls=$2
+        source "$script" --source-only --force apply
+        _load_modules
+        acquire_lock() { :; }
+        _ipset_boot_wait() { :; }
+        ipset_update() { return 1; }
+        _ipset_exists() { [[ $1 == "ru" ]]; }
+        tproxy_apply() { echo tproxy_apply >> "$calls"; }
+        tunnel_apply() { echo tunnel_apply >> "$calls"; }
+        tproxy_prune() { echo tproxy_prune >> "$calls"; }
+        _routes_cron_sync() { echo routes_cron_sync >> "$calls"; }
+        fwsnap_save() { echo fwsnap_save >> "$calls"; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$calls"
+    assert_success
+    run cat "$calls"
+    assert_output $'tproxy_apply\ntunnel_apply\ntproxy_prune\nroutes_cron_sync\nfwsnap_save'
+
+    # Case 2: download fails under --force and set is missing from kernel (no cache) -> apply aborts
+    rm -f "$calls"
+    run bash -c '
+        script=$1 calls=$2
+        source "$script" --source-only --force apply
+        _load_modules
+        acquire_lock() { :; }
+        _ipset_boot_wait() { :; }
+        ipset_update() { return 1; }
+        _ipset_exists() { return 1; }
+        _restore_from_cache() { return 1; }
+        tproxy_apply() { echo tproxy_apply >> "$calls"; }
+        tunnel_apply() { echo tunnel_apply >> "$calls"; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$calls"
+    assert_failure
+    [ ! -e "$calls" ]
+}

@@ -174,8 +174,8 @@ func run() int {
 			if err != nil {
 				return ipsethealth.Report{}, err
 			}
-			dataDir, err := configSvc.DataDir()
-			if err != nil || dataDir == "" {
+			dataDir := configSvc.ResolveDataDir(cfg)
+			if dataDir == "" {
 				return ipsethealth.Report{}, errors.New("ipset data path is unavailable")
 			}
 			return ipsetEval.Evaluate(filepath.Join(dataDir, "ipsets"), ipsethealth.ConfiguredCountries(cfg), time.Now()), nil

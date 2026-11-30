@@ -261,6 +261,8 @@ under_errexit() { ( set -euo pipefail; "$@" ); }
 @test "_is_valid_country_code: returns success for valid code" {
     load_ipset_module
     _is_valid_country_code "ru"
+    _is_valid_country_code "ad"
+    _is_valid_country_code "zw"
 }
 
 @test "_is_valid_country_code: returns failure for invalid code" {
@@ -582,9 +584,9 @@ EOF
     _try_download_zone() {
         call_count=$((call_count + 1))
         if [[ $call_count -eq 1 ]]; then
-            return 1  # geolite2 fails
+            return 1  # loyalsoldier-raw fails
         fi
-        # ipdeny-github succeeds
+        # loyalsoldier-jsdelivr succeeds
         echo "1.0.0.0/24" > "$3"
         return 0
     }
@@ -962,27 +964,27 @@ EOF
     local dest="$BATS_TEST_TMPDIR/zone.out"
     mkdir -p "$dump_dir"
 
-    # Legacy dump only (no state.json): 1024 + 1 = 1025 unique IPv4 addresses (including bare /32)
+    # Legacy dump only (no state.json): 256 + 256 + 128 + 64 + 1 = 705 unique IPv4 addresses (pure RFC 5737, including bare /32)
     cat > "$dump_dir/ru.dump" << 'EOF'
 create ru hash:net family inet hashsize 1024 maxelem 1024
 add ru 192.0.2.0/24
 add ru 198.51.100.0/24
-add ru 203.0.113.0/24
-add ru 192.0.3.0/24
-add ru 203.0.114.7
+add ru 203.0.113.0/25
+add ru 203.0.113.128/26
+add ru 203.0.113.200
 EOF
 
     run _ipset_prev_address_count "ru" "$dump_dir"
     assert_success
-    assert_output "1025"
+    assert_output "705"
 
-    # Loyalsoldier raw returns 512 addresses (50% < 80% -> rejected), jsDelivr fails, ipverse returns 1024 (~99.9% -> accepted)
+    # Loyalsoldier raw returns 512 addresses (72.6% < 80% -> rejected), jsDelivr fails, ipverse returns 640 (90.8% >= 80% -> accepted)
     download_file() {
         if [[ $1 == *"raw.githubusercontent.com/Loyalsoldier"* ]]; then
             printf '192.0.2.0/24\n198.51.100.0/24\n' > "$2"
             return 0
         elif [[ $1 == *"ipverse/geo-ip-blocks"* ]]; then
-            printf '192.0.2.0/24\n198.51.100.0/24\n203.0.113.0/24\n192.0.3.0/24\n' > "$2"
+            printf '192.0.2.0/24\n198.51.100.0/24\n203.0.113.0/25\n' > "$2"
             return 0
         fi
         return 1
@@ -991,7 +993,7 @@ EOF
 
     _download_zone_multi_source "ru" "$dest" "$dump_dir"
     assert_equal "$_IPSET_LAST_SOURCE" "ipverse"
-    assert_equal "$_IPSET_LAST_ADDR_COUNT" "1024"
+    assert_equal "$_IPSET_LAST_ADDR_COUNT" "640"
     run grep -c "WARN" "$LOG_FILE"
     [ "$output" -ge 1 ]
 }
@@ -1247,4 +1249,63 @@ EOF
     run under_errexit ipset_status
     assert_success
     assert_output --partial "WARNING: ru: no accepted download for 9d (>7d)"
+
+    # 4. Partial state.json with empty active_source -> must NOT shift last_accepted_at into source name
+    cat > "$dump_dir/state.json" << 'EOF'
+{"version":1,"countries":{"ru":{"active_source":"","last_accepted_at":1795814400,"address_count":256,"sources":{}}}}
+EOF
+    run under_errexit ipset_status
+    assert_success
+    refute_output --partial "ru (1795814400"
+    assert_output --partial "ru (cached dump, awaiting first update)"
+
+    # 5. Corrupt state.json with valid dump -> distinguishes unreadable state from awaiting first update
+    printf '{corrupt' > "$dump_dir/state.json"
+    run under_errexit ipset_status
+    assert_success
+    assert_output --partial "ru (cached dump, state unreadable)"
+    assert_output --partial "WARNING: state.json is unreadable or corrupt"
+}
+
+@test "_restore_from_cache: rejects empty, create-only, and corrupt dumps so ipset_ensure rebuilds" {
+    load_common
+    source "$LIB_DIR/ipset.sh" --source-only
+    local dump_dir="$BATS_TEST_TMPDIR/corrupt_cache"
+    mkdir -p "$dump_dir"
+
+    # Empty 0-byte dump
+    : > "$dump_dir/empty.dump"
+    run _restore_from_cache "ru" "$dump_dir/empty.dump" 0
+    assert_failure
+
+    # Create-only dump (0 add lines)
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\n' > "$dump_dir/no_adds.dump"
+    run _restore_from_cache "ru" "$dump_dir/no_adds.dump" 0
+    assert_failure
+
+    # Corrupt line inside dump
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru garbage\n' > "$dump_dir/bad.dump"
+    run _restore_from_cache "ru" "$dump_dir/bad.dump" 0
+    assert_failure
+
+    # ipset_ensure falls through to _build_country_ipset when cached dump is empty
+    local data_dir="$BATS_TEST_TMPDIR/ensure_data"
+    mkdir -p "$data_dir/ipsets"
+    : > "$data_dir/ipsets/ru.dump"
+    local rebuilt="$BATS_TEST_TMPDIR/rebuilt"
+    _build_country_ipset() {
+        printf '%s\n' "$1" > "$rebuilt"
+        return 0
+    }
+    IPS_BDR_DIR="$data_dir" run ipset_ensure "ru"
+    assert_success
+    [ -f "$rebuilt" ]
+    assert_equal "$(cat "$rebuilt")" "ru"
+}
+
+@test "parse_exclude_sets_from_json: rejects space-separated adjacent country codes like 'ae af'" {
+    load_ipset_module
+    local json='{"wgc1":{"exclude":["ru","ae af","by bz"]}}'
+    result=$(printf '%s\n' "$json" | parse_exclude_sets_from_json)
+    assert_equal "$result" "ru"
 }

@@ -4,7 +4,7 @@ paths: "router/opt/vpn-director/**"
 
 # IPSet Builder
 
-Builds country and combo ipsets for Tunnel Director and Xray TPROXY.
+Builds country ipsets for Tunnel Director and Xray TPROXY.
 
 Module location: `lib/ipset.sh`
 

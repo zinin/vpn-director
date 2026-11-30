@@ -1,0 +1,11 @@
+{
+  "countries": [
+    "ru"
+  ],
+  "initialized": true,
+  "healthy": false,
+  "reasons": [
+    "ru: no accepted download for 9d (>7d)",
+    "country IP lists unchanged for 16d (>14d)"
+  ]
+}

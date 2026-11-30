@@ -238,7 +238,8 @@ _derive_set_name() {
 # -------------------------------------------------------------------------------------------------
 _is_valid_country_code() {
     local code="$1"
-    [[ $code =~ ^[a-z]{2}$ ]] && [[ " $ALL_COUNTRY_CODES " == *" $code "* ]]
+    local codes=" ${ALL_COUNTRY_CODES//$'\n'/ } "
+    [[ $code =~ ^[a-z]{2}$ ]] && [[ $codes == *" $code "* ]]
 }
 
 # -------------------------------------------------------------------------------------------------
@@ -283,15 +284,13 @@ _normalize_spec() {
 # Output: one valid country code per line, sorted and deduplicated.
 # -------------------------------------------------------------------------------------------------
 parse_exclude_sets_from_json() {
-    local valid_codes="$ALL_COUNTRY_CODES"
-
     # Filter: only process objects with array-type exclude fields
     jq -r '
         [.[] | select(type == "object") | .exclude | select(type == "array") | .[]] | unique | .[]
     ' 2>/dev/null | while read -r code; do
         # Validate against known country codes
         code=$(printf '%s' "$code" | tr 'A-Z' 'a-z')
-        if [[ " $valid_codes " == *" $code "* ]]; then
+        if _is_valid_country_code "$code"; then
             printf '%s\n' "$code"
         fi
     done | sort -u
@@ -921,6 +920,12 @@ _restore_from_cache() {
         return 1
     fi
 
+    # Validate dump structure before handing it to ipset restore -! (which ignores errors)
+    if ! _ipset_validate_dump "$dump" "$set_name"; then
+        log -l WARN "Cached dump for ipset '$set_name' is unreadable or corrupt; will rebuild"
+        return 1
+    fi
+
     if _ipset_exists "$set_name"; then
         # Existing set: restore into a temp clone, then swap
         local tmp_set="${set_name}_tmp" restore_script
@@ -1160,7 +1165,7 @@ _ipset_health_check() {
             if [[ $state_ok -eq 1 ]]; then
                 info=$(jq -r --arg cc "$cc" '
                     (.countries[$cc] // null) as $c
-                    | if ($c | type) != "object" then "\t"
+                    | if ($c | type) != "object" then "|"
                       else
                         (if ($c.last_accepted_at | type) == "number" and $c.last_accepted_at > 0 and ($c.last_accepted_at | floor) == $c.last_accepted_at
                          then ($c.last_accepted_at | tostring) else "" end) as $acc
@@ -1170,10 +1175,10 @@ _ipset_health_check() {
                               and $c.sources[$c.active_source].last_changed_at > 0
                               and ($c.sources[$c.active_source].last_changed_at | floor) == $c.sources[$c.active_source].last_changed_at
                            then ($c.sources[$c.active_source].last_changed_at | tostring) else "" end) as $chg
-                        | "\($acc)\t\($chg)"
+                        | "\($acc)|\($chg)"
                       end
-                ' "$state_file" 2>/dev/null || printf '\t\n')
-                IFS=$'\t' read -r accepted changed <<< "$info"
+                ' "$state_file" 2>/dev/null || printf '|\n')
+                IFS='|' read -r accepted changed <<< "$info"
             fi
 
             if [[ $accepted =~ ^[1-9][0-9]*$ ]]; then
@@ -1269,10 +1274,13 @@ ipset_status() {
         local dump_dir="${IPS_BDR_DIR:-/opt/vpn-director/data}/ipsets"
         local state_file="${dump_dir}/state.json"
         local now="${VPD_NOW:-$(date +%s)}"
-        local state_ok=0
-        if [[ -f $state_file && ! -d $state_file && -r $state_file ]] &&
-           jq -e 'type == "object" and .version == 1 and (.countries | type) == "object"' "$state_file" >/dev/null 2>&1; then
-            state_ok=1
+        local state_present=0 state_ok=0
+        if [[ -e $state_file || -L $state_file ]]; then
+            state_present=1
+            if [[ -f $state_file && ! -d $state_file && -r $state_file ]] &&
+               jq -e 'type == "object" and .version == 1 and (.countries | type) == "object"' "$state_file" >/dev/null 2>&1; then
+                state_ok=1
+            fi
         fi
 
         local summary="" cc item info src acc chg upd_d chg_d
@@ -1281,7 +1289,7 @@ ipset_status() {
             if [[ $state_ok -eq 1 ]]; then
                 info=$(jq -r --arg cc "$cc" '
                     (.countries[$cc] // null) as $c
-                    | if ($c | type) != "object" then "\t\t"
+                    | if ($c | type) != "object" then "\n\n"
                       else
                         (if ($c.active_source | type) == "string" then $c.active_source else "" end) as $s
                         | (if ($c.last_accepted_at | type) == "number" and $c.last_accepted_at > 0 and ($c.last_accepted_at | floor) == $c.last_accepted_at
@@ -1291,10 +1299,14 @@ ipset_status() {
                               and $c.sources[$s].last_changed_at > 0
                               and ($c.sources[$s].last_changed_at | floor) == $c.sources[$s].last_changed_at
                            then ($c.sources[$s].last_changed_at | tostring) else "" end) as $ch
-                        | "\($s)\t\($a)\t\($ch)"
+                        | "\($s)\n\($a)\n\($ch)"
                       end
-                ' "$state_file" 2>/dev/null || printf '\t\t\n')
-                IFS=$'\t' read -r src acc chg <<< "$info"
+                ' "$state_file" 2>/dev/null || printf '\n\n\n')
+                {
+                    IFS= read -r src
+                    IFS= read -r acc
+                    IFS= read -r chg
+                } <<< "$info"
                 if [[ -n $src && $acc =~ ^[1-9][0-9]*$ ]]; then
                     upd_d=$(awk -v now="$now" -v ts="$acc" 'BEGIN { d = (now > ts) ? int((now - ts) / 86400) : 0; printf "%.0f\n", d }')
                     if [[ $chg =~ ^[1-9][0-9]*$ ]]; then
@@ -1307,7 +1319,11 @@ ipset_status() {
             fi
             if [[ -z $item ]]; then
                 if _ipset_validate_dump "${dump_dir}/${cc}.dump" "$cc"; then
-                    item="${cc} (cached dump, awaiting first update)"
+                    if [[ $state_present -eq 1 && $state_ok -eq 0 ]]; then
+                        item="${cc} (cached dump, state unreadable)"
+                    else
+                        item="${cc} (cached dump, awaiting first update)"
+                    fi
                 else
                     item="${cc} (no valid dump)"
                 fi

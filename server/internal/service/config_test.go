@@ -250,6 +250,27 @@ func TestConfigService_DataDir_ResolvesARelativeValueAgainstTheConfig(t *testing
 	}
 }
 
+func TestConfigService_ResolveDataDir_UsesLoadedConfigWithoutRereading(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "vpn-director.json")
+	defaultData := filepath.Join(dir, "default-data")
+	// Config file does not exist on disk: ResolveDataDir must not read it.
+	svc := NewConfigService(dir, defaultData, configPath)
+
+	if got := svc.ResolveDataDir(&vpnconfig.VPNDirectorConfig{DataDir: "rel/data"}); got != filepath.Join(dir, "rel", "data") {
+		t.Errorf("relative DataDir = %q, want %q", got, filepath.Join(dir, "rel", "data"))
+	}
+	if got := svc.ResolveDataDir(&vpnconfig.VPNDirectorConfig{DataDir: "/opt/custom/data"}); got != "/opt/custom/data" {
+		t.Errorf("absolute DataDir = %q, want /opt/custom/data", got)
+	}
+	if got := svc.ResolveDataDir(&vpnconfig.VPNDirectorConfig{}); got != defaultData {
+		t.Errorf("empty DataDir = %q, want %q", got, defaultData)
+	}
+	if got := svc.ResolveDataDir(nil); got != defaultData {
+		t.Errorf("nil cfg = %q, want %q", got, defaultData)
+	}
+}
+
 // newStoreWithData is a ConfigService whose config names dataDir.
 func newStoreWithData(t *testing.T) (*ConfigService, string) {
 	t.Helper()
