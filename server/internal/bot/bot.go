@@ -166,7 +166,8 @@ func New(ctx context.Context, cfg *config.Config, p paths.Paths, version, versio
 		excludeHandler := handler.NewExcludeHandler(deps)
 		clientsHandler := handler.NewClientsHandler(deps)
 		subsHandler := handler.NewSubsHandler(deps)
-		b.router = NewRouter(statusHandler, serversHandler, importHandler, miscHandler, updateHandler, wizardHandler, xrayHandler, excludeHandler, clientsHandler, subsHandler)
+		listsHandler := handler.NewListsHandler(sender, configSvc.DataDir, vpnSvc)
+		b.router = NewRouter(statusHandler, serversHandler, importHandler, miscHandler, updateHandler, wizardHandler, xrayHandler, excludeHandler, clientsHandler, subsHandler, listsHandler)
 	}
 
 	if err := b.Connect(cfg); err != nil {

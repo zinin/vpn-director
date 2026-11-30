@@ -42,6 +42,7 @@ server/
 │   │   ├── import.go         # /import
 │   │   ├── subs.go           # /subs: refresh, rename, delete a subscription
 │   │   ├── update.go         # /update (self-update from GitHub)
+│   │   ├── lists.go          # The country-list question's button: update --accept
 │   │   ├── xray.go           # /xray (quick server switch)
 │   │   └── wizard_*.go       # /configure wizard handlers
 │   ├── logging/              # Logging
@@ -75,6 +76,8 @@ server/
 │   │   └── sender.go         # Message sending, escaping
 │   ├── updatechecker/        # Automatic update notifications
 │   │   └── checker.go        # Background goroutine, per-user tracking
+│   ├── listasks/             # The question about a country list the size check refused
+│   │   └── listasks.go       # Reads the verdict's pending every minute, asks each chat once
 │   ├── updateflow/           # Update orchestration shared by the bot and the Web UI
 │   │   ├── flow.go           # Check with a 30-minute cache, typed errors
 │   │   └── start.go          # Pre-flight, lock, background handover
@@ -346,6 +349,37 @@ When `update_check_interval` is set, the bot periodically checks GitHub for new 
 - Reactivated automatically when user messages bot again
 
 **Disabled in dev mode:** Update checker does not run when `--dev` flag is used or version is "dev".
+
+## Country list questions (`listasks`, `handler/lists.go`)
+
+The day `vpn-director.sh update` refuses the primary source's (Loyalsoldier's) list of a required
+country for its size - under 80% of the addresses of its last list - the verdict file lists the
+refused file in `pending` (`ipset-builder.md`, "Verdict"), and the bot asks the owner about it.
+Every minute (`listasks.Interval`) the checker reads `<data_dir>/ipsets/freshness.json`
+(`countrylists.LoadPending`) and sends each active, authorized chat one question per file. The key
+`<country>:<fingerprint>` goes into the user's `chatstore` record (`asked_lists`, the last 20), so a
+restart repeats no question and only another file brings another one:
+
+> Country list by: Loyalsoldier's new list covers 79% of the addresses of the last one (1,489,000
+> of 1,887,613), and the size check refused it. Until you decide, by uses ipverse's list. Accept it
+> if the country really shrank; leave it, and the out-of-date alert follows in 7 days.
+>
+> [Accept by (79%)]
+
+A send that fails is tried again on the next check; a chat that blocked the bot is marked inactive;
+a question Telegram refuses (400) counts as asked, with an ERROR, rather than one sent every minute.
+
+The button (`lists:accept:<country>:<the fingerprint's first 16 hex digits>`, `ListsHandler`) reads
+`pending` again - no entry of that country with that prefix: `by: this list is no longer waiting
+for a decision` - and runs `vpn-director.sh --wait update --accept <country>=<fingerprint>` in the
+background (`service.UpdateAccept`, `UpdateTimeout`), one at a time (`An acceptance is already
+running`). Its exit status decides the reply: 0 or 1 took the file (`by: Loyalsoldier's list
+accepted (79% of the last one)`, with 1 the run's last line after it), and the button leaves the
+pressed message; 3 did not, with the script's reason - another file, none, VPN Director stopped,
+which `update --accept` leaves stopped; anything else is `by: the update failed: <last line>`. The
+callback data is checked like any input (`listasks.ParseCallback`), and only a fingerprint the
+verdict lists reaches the shell, as an argument of its own. Dev mode runs no checker, as it runs
+no update checker: it keeps no `chatstore`.
 
 ## Build
 

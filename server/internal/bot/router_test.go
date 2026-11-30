@@ -271,6 +271,26 @@ func TestRouter_RouteCallback_Servers(t *testing.T) {
 	}
 }
 
+type mockListsHandler struct {
+	callbackCalled bool
+}
+
+func (m *mockListsHandler) HandleCallback(cb *tgbotapi.CallbackQuery) { m.callbackCalled = true }
+
+func TestRouter_RouteCallback_Lists(t *testing.T) {
+	lh, wh := &mockListsHandler{}, &mockWizardHandler{}
+	router := &Router{lists: lh, wizard: wh}
+
+	router.RouteCallback(&tgbotapi.CallbackQuery{
+		Data:    "lists:accept:by:0123456789abcdef",
+		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 123}},
+	})
+
+	if !lh.callbackCalled || wh.callbackCalled {
+		t.Errorf("lists handler called %v, wizard called %v; want the lists handler alone", lh.callbackCalled, wh.callbackCalled)
+	}
+}
+
 func TestRouter_RouteCallback_ServersNoop(t *testing.T) {
 	h := &mockServersHandler{}
 	router := &Router{servers: h}
