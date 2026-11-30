@@ -87,3 +87,64 @@ parse() {
     run _dump_addresses "$BATS_TEST_TMPDIR/ru.dump"
     assert_failure 1
 }
+
+# ============================================================================
+# Facts - per country and per source, under <data_dir>/ipsets
+# ============================================================================
+
+# facts <cc> <jq filter> - a field of the facts file of <cc>, compact
+facts() { jq -c "$2" "$IPS_BDR_DIR/ipsets/$1.facts.json"; }
+
+@test "_facts_accept: a new fingerprint starts the source's clock, the same one keeps it" {
+    load_ipset_module
+    _facts_accept ru Loyalsoldier aaa 1000 1767300000
+    _facts_accept ru Loyalsoldier aaa 1100 1767400000
+    run facts ru '[.since, .source, .accepted, .addresses, .sources.Loyalsoldier.changed, .sources.Loyalsoldier.accepted, .sources.Loyalsoldier.outcome]'
+    assert_output '[1767300000,"Loyalsoldier",1767400000,1100,1767300000,1767400000,"accepted"]'
+    _facts_accept ru Loyalsoldier bbb 1100 1767500000
+    run facts ru '.sources.Loyalsoldier.changed'
+    assert_output '1767500000'
+}
+
+@test "_facts_accept: each source keeps its own clock" {
+    load_ipset_module
+    _facts_accept ru Loyalsoldier aaa 1000 1767300000
+    _facts_accept ru ipverse xxx 1000 1767400000
+    _facts_accept ru Loyalsoldier aaa 1000 1767500000
+    run facts ru '[.source, .sources.Loyalsoldier.changed, .sources.ipverse.changed]'
+    assert_output '["Loyalsoldier",1767300000,1767400000]'
+}
+
+@test "_facts_turned_down: records the outcome and keeps the baseline" {
+    load_ipset_module
+    _facts_accept ru Loyalsoldier aaa 1000 1767300000
+    _facts_turned_down ru Loyalsoldier refused "71% of its previous list" 1767400000
+    run facts ru '.sources.Loyalsoldier | [.outcome, .why, .at, .addresses, .accepted]'
+    assert_output '["refused","71% of its previous list",1767400000,1000,1767300000]'
+}
+
+@test "_facts_read: a file that is no facts object counts as none" {
+    load_ipset_module
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    printf 'garbage' > "$IPS_BDR_DIR/ipsets/ru.facts.json"
+    [ "$(_facts_read ru 2>/dev/null)" = '{}' ]
+    grep -q "Facts of 'ru' cannot be read; they start over" "$LOG_FILE"
+}
+
+@test "facts: nothing is recorded while the clock reads before 2026" {
+    load_ipset_module
+    run _facts_accept ru Loyalsoldier aaa 1000 1500000000
+    assert_failure 1
+    run _facts_turned_down ru Loyalsoldier "not downloaded" "" 1500000000
+    assert_failure 1
+    [ ! -e "$IPS_BDR_DIR/ipsets/ru.facts.json" ]
+}
+
+@test "ipset_facts_prune: drops the facts of countries no longer required" {
+    load_ipset_module
+    _facts_accept ru Loyalsoldier aaa 1000 1767300000
+    _facts_accept by Loyalsoldier bbb 1000 1767300000
+    ipset_facts_prune ru
+    [ -e "$IPS_BDR_DIR/ipsets/ru.facts.json" ]
+    [ ! -e "$IPS_BDR_DIR/ipsets/by.facts.json" ]
+}

@@ -102,6 +102,18 @@ sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr
 um us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw
 '
 
+# The primary source of the country lists: a required country that has had no file accepted from
+# it for longer than IPSET_STALE_DAYS makes the lists stale, whatever a fallback gave meanwhile.
+IPSET_PRIMARY_SOURCE='Loyalsoldier'
+IPSET_STALE_DAYS=7
+# Every required country unchanged at its current source for longer than this: the sources look
+# frozen. All of them at once - a small list can stay unchanged for weeks at a live source.
+IPSET_UNCHANGED_DAYS=14
+# No fact and no verdict is written while the clock reads before 2026-01-01T00:00:00Z: a router
+# that has not set its clock yet (before NTP at boot) would date them decades back, and a list
+# "unchanged since 1970" would raise a false alarm once the clock is right.
+IPSET_CLOCK_FLOOR=1767225600
+
 # Source URLs for country zone files (priority order)
 # 1. GeoLite2 via FireHOL GitHub (most accurate)
 GEOLITE2_GITHUB_URL='https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/geolite2_country'
@@ -472,6 +484,142 @@ _dump_addresses() {
     [[ -n $nets ]] || return 1
     counts=$(printf '%s\n' "$nets" | _zone_count -) || return 1
     printf '%s\n' "${counts#* }"
+}
+
+###################################################################################################
+# Country list facts - <data_dir>/ipsets/<cc>.facts.json
+# -------------------------------------------------------------------------------------------------
+# What the verdict and the size check need to know of every country, across reboots, beside its
+# dump. Version 1, times in epoch seconds:
+#   since, source, accepted, addresses  - the first acceptance; the source, time and address count
+#                                         of the list the set holds
+#   sources.<id>.hash, changed          - the fingerprint of the last list accepted from <id>, and
+#                                         when it last changed: each source keeps its own clock, so
+#                                         a switch to the fallback and back resets nothing
+#   sources.<id>.accepted, addresses    - when <id> last gave a list, and that list's address count
+#                                         (the baseline of its size check)
+#   sources.<id>.outcome, at, why       - accepted, refused (and why) or not downloaded, and when
+# Facts that cannot be read count as none and never stop a set from building.
+###################################################################################################
+
+# _ipset_now - the time in epoch seconds; VPD_NOW stands in for the clock in tests
+_ipset_now() {
+    printf '%s\n' "${VPD_NOW:-$(date +%s)}"
+}
+
+# _ipset_dump_dir - where the dumps, the facts and the verdict live
+_ipset_dump_dir() {
+    printf '%s\n' "${IPS_BDR_DIR:-/opt/vpn-director/data}/ipsets"
+}
+
+# _facts_read <cc> - the facts object of <cc>: {} when there is none or it cannot be read
+_facts_read() {
+    local cc="$1" file
+    file="$(_ipset_dump_dir)/$cc.facts.json"
+    if [[ ! -e $file ]]; then
+        printf '{}\n'
+        return 0
+    fi
+    if ! jq -ce 'select(type == "object" and .version == 1)' "$file" 2>/dev/null; then
+        log -l WARN "Facts of '$cc' cannot be read; they start over"
+        printf '{}\n'
+    fi
+    return 0
+}
+
+# _facts_write <cc> <json> - put the facts of <cc> in place through a temp file beside them
+_facts_write() {
+    local cc="$1" json="$2" dir tmp
+    dir="$(_ipset_dump_dir)"
+    mkdir -p "$dir" 2>/dev/null || true
+    if ! tmp=$(mktemp "$dir/.$cc.facts.XXXXXX" 2>/dev/null); then
+        log -l WARN "Cannot write the facts of '$cc' in $dir"
+        return 1
+    fi
+    if ! printf '%s\n' "$json" > "$tmp" || ! chmod 644 "$tmp" || ! mv -f "$tmp" "$dir/$cc.facts.json"; then
+        rm -f "$tmp"
+        log -l WARN "Cannot write the facts of '$cc' in $dir"
+        return 1
+    fi
+    return 0
+}
+
+# _facts_clock_ok <now> - may facts be recorded at <now>? (IPSET_CLOCK_FLOOR)
+_facts_clock_ok() {
+    if [[ $1 -lt $IPSET_CLOCK_FLOOR ]]; then
+        log -l WARN "The clock reads before 2026; the facts of the country lists are not recorded"
+        return 1
+    fi
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# _facts_accept <cc> <source> <hash> <addresses> <now> - record a list the set now holds
+# -------------------------------------------------------------------------------------------------
+# The source's clock moves only when <hash> differs from the last list accepted from it. rc 1 and
+# a WARN when nothing was written (a clock before the floor, a failed write).
+# -------------------------------------------------------------------------------------------------
+_facts_accept() {
+    local cc="$1" source="$2" hash="$3" addresses="$4" now="$5" facts json
+    _facts_clock_ok "$now" || return 1
+    facts=$(_facts_read "$cc")
+    if ! json=$(jq -c --arg src "$source" --arg hash "$hash" \
+            --argjson n "$addresses" --argjson now "$now" '
+            .version = 1
+            | .since = (.since // $now)
+            | .source = $src | .accepted = $now | .addresses = $n
+            | .sources = (.sources // {})
+            | .sources[$src] = ((.sources[$src] // {}) as $old
+                | $old + {
+                    hash: $hash,
+                    changed: (if $old.hash == $hash and ($old.changed | type) == "number"
+                              then $old.changed else $now end),
+                    accepted: $now, addresses: $n, outcome: "accepted", at: $now, why: ""
+                })
+        ' <<< "$facts"); then
+        log -l WARN "Cannot record the facts of '$cc'"
+        return 1
+    fi
+    _facts_write "$cc" "$json"
+}
+
+# -------------------------------------------------------------------------------------------------
+# _facts_turned_down <cc> <source> <outcome> <why> <now> - record a file a source did not give
+# -------------------------------------------------------------------------------------------------
+# <outcome> is "refused" (with <why>) or "not downloaded". Everything else stays, the baseline of
+# the source's size check included. Same return codes as _facts_accept.
+# -------------------------------------------------------------------------------------------------
+_facts_turned_down() {
+    local cc="$1" source="$2" outcome="$3" why="$4" now="$5" facts json
+    _facts_clock_ok "$now" || return 1
+    facts=$(_facts_read "$cc")
+    if ! json=$(jq -c --arg src "$source" --arg outcome "$outcome" --arg why "$why" \
+            --argjson now "$now" '
+            .version = 1
+            | .sources = (.sources // {})
+            | .sources[$src] = ((.sources[$src] // {}) + {outcome: $outcome, at: $now, why: $why})
+        ' <<< "$facts"); then
+        log -l WARN "Cannot record the facts of '$cc'"
+        return 1
+    fi
+    _facts_write "$cc" "$json"
+}
+
+# -------------------------------------------------------------------------------------------------
+# ipset_facts_prune <cc>... - drop the facts of every country not given (no longer required)
+# -------------------------------------------------------------------------------------------------
+ipset_facts_prune() {
+    local keep=" $* " dir file cc
+    dir="$(_ipset_dump_dir)"
+    for file in "$dir"/*.facts.json; do
+        [[ -e $file ]] || continue
+        cc="${file##*/}"
+        cc="${cc%.facts.json}"
+        [[ $keep == *" $cc "* ]] && continue
+        rm -f "$file"
+        log "Dropped the facts of country list '$cc': no longer required"
+    done
+    return 0
 }
 
 # -------------------------------------------------------------------------------------------------
