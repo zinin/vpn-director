@@ -186,22 +186,39 @@ The rules of the fuse:
   rule list with holes. A flush that is still deleting while the second listing runs is caught by
   one more check a few seconds after a commit by an apply a firmware hook queued, and by the minute
   check.
-- **A component apply does not commit.** An apply of one component - `apply tunnel`, `apply xray`,
-  `restart tunnel`, `restart xray`, `ensure-routes` - that finds pairs on record and no anchor runs
-  in full instead, with a WARN that the firmware flushed the rule list: the flush took the other
-  component's rules too (as `guard_layout_moved` escalates today).
-- **Records.** The anchor's record lists the rules the commit checked, as `ip rule show` prints
-  them, for the minute check to compare without the config or jq (`GUARD_STATE_DIR`, held to the
-  same `OwnedDir` policy as the guard records).
-- **Pref 1 is ours.** A rule other than the anchor at pref 1 would resolve the gotos after a flush:
-  the commit refuses with an ERROR naming it, and the status shows it. `guard_layout_check` refuses
-  a `pref_base` or a `rule_pref` at or below the anchor's pref.
+- **Pairs only with the anchor.** A pair goes in through a full apply's commit, or through any
+  apply while the anchor is there: a client `apply tunnel` adds is fused at once. An apply of one
+  component - `apply tunnel`, `apply xray`, `restart tunnel`, `restart xray`, `ensure-routes` -
+  never commits. One that finds pairs listed at pref 0 and no anchor runs in full instead, with a
+  WARN that the firmware flushed the rule list: the flush took the other component's rules too (as
+  `guard_layout_moved` escalates today). One that finds neither applies as today and writes no pair
+  (my call): after a full `stop`, a server switch from the Web UI restarts Xray alone, as today, and
+  its clients have no fuse until a full apply - escalating would bring Tunnel Director back against
+  the stop.
+- **Records** (my call). What the anchor stands for is recorded in parts - Tunnel Director's rules,
+  Xray's, the direct rule, the pairs - as `ip rule show` prints them, for the minute check to
+  compare without the config or jq (`GUARD_STATE_DIR`, held to the same `OwnedDir` policy as the
+  guard records). The commit writes every part. While the anchor is there, each module's apply
+  rewrites its own part once its rules are in place, and its stop removes it. The minute check
+  compares the parts on record: after `stop tunnel` the anchor of Xray's clients is no flush to it,
+  and a changed list of guards is no missing rule.
+- **Pref 1 is ours.** A rule other than the anchor at pref 1 would resolve the gotos after a flush
+  and let the clients through. While one is there the fuse is off (my call): no pair, no anchor, an
+  ERROR naming the rule on every full apply, a line in the status, and a mark on record so that the
+  minute check does not run a full apply every minute over it; the clients are protected as today.
+  `guard_layout_check` refuses a `pref_base` or a `rule_pref` at or below the anchor's pref.
+- **A commit that does not go through** (my call) - the retries used up while flushes kept landing:
+  the pairs stay and refuse the protected clients, `failover_ready` and Xray's ready marker are
+  taken back (no protected client is carried), and the apply logs an ERROR and returns 0, as Tunnel
+  Director's other soft failures do: the watch reads the markers, not the exit status. The minute
+  check runs a full apply every minute until a commit goes through: the clients are refused
+  meanwhile, and getting them back is the point.
 - **Stop.** A full stop removes the pairs, then the anchor, then what it removes today. A component's
   stop removes the pairs of the clients only it guards; the anchor goes with the last pair.
-- **Status.** `status` shows the anchor - present, or missing: the firmware flushed the rule list
-  and protected clients are refused until the next full apply - the number of pairs, and a rule at
-  pref 0 that is neither the local rule nor ours (one added without a pref). `status tunnel|xray`
-  list the pairs.
+- **Status.** `status` shows the fuse: on, with the number of pairs; blown - the anchor missing, the
+  firmware flushed the rule list, and protected clients are refused until the next full apply; or
+  off, and why (the platform, a rule at pref 1). And a rule at pref 0 that is neither the local rule
+  nor ours (one added without a pref). `status tunnel|xray` list the pairs.
 
 While the anchor is gone, an Xray client is refused everything, its private ranges and
 `exclude_ips` too, which today's guards would send direct; a Tunnel Director client loses its
@@ -212,8 +229,11 @@ exclusions the same way. Seconds, until the full apply.
 - `platform_tunnel_table <id> <idx>`: `2000 + idx` for `wgcN` and `ovpncN` - the base
   `iftunnel.sh` and `keenetic.sh` use; a slot belongs to one tunnel - and `main` for main.
 - `platform_tunnel_route_ensure`: `ip route replace <spec> table <2000 + idx>`, the spec as today
-  (`default via <gateway, or the first host of tun1N> dev tun1N`; `default dev wgcN`), the refusal
-  of a client that is not in VPN Director mode as today.
+  (`default via <gateway> dev tun1N`; `default dev wgcN`), the refusal of a client that is not in
+  VPN Director mode as today. The gateway (my call): the configured one; else the peer of a
+  point-to-point address (`inet 10.8.0.6 peer 10.8.0.5/32`, a server's `net30` or `p2p` topology),
+  which `_merlin_first_host` cannot read and which the firmware's default in `ovpncN` covers today;
+  else the first host of the address's network, as today.
 - `platform_tunnel_table_release`: flushes that table, as on KeeneticOS, and keeps today's cleanup
   of a default an earlier version left in `ovpncN` in "No" mode (`_merlin_drop_default`).
 - Nothing of ours writes `ovpncN` or `wgcN` any more; they are the firmware's. A default an earlier
@@ -248,6 +268,10 @@ exclusions the same way. Seconds, until the full apply.
   A minute with nothing missing reads no config and runs no jq, as today. `_routes_cron_sync`
   schedules the job while any protected client or interface tunnel exists, no longer for interface
   tunnels alone.
+- **After a self-update** (my call): the update script ends with `vpn-director.sh --unless-stopped
+  --wait apply`, after `hooks`. Today it applies nothing, and the first apply after an update can be
+  a component one, which writes no pair: until a full apply the router would have no fuse, and a WAN
+  event in between could leak as it does today. The same apply moves the tables (format 3).
 
 ### 4. Xray
 
@@ -278,16 +302,21 @@ without a pref lands at 0), `testing.md` (the `ip` mock).
   held as a rule, and a test that every apply and stop leaves it.
 - `guard.bats`: pairs in order; one pair for a client both owners guard; a half pair rebuilt without
   a goto left alone; the commit refused over a missing rule, and the anchor taken out by the second
-  listing; a flush leaves the pairs and takes the anchor; stop.
-- `tunnel.bats`, `tproxy.bats`: the pairs follow the guards; the migration from `ovpncN` to
-  `2000 + idx` (format 3).
-- `platform_merlin.bats`: the tables, route ensure and release, the "No"-mode cleanup kept, the
-  contract's answer.
+  listing; a flush leaves the pairs and takes the anchor; a rule at pref 1 turns the fuse off, once;
+  a commit that does not go through takes the ready markers back; the record's parts follow a
+  component's apply and stop; stop.
+- `tunnel.bats`, `tproxy.bats`: the pairs follow the guards while the anchor is there, and none goes
+  in without it; the migration from `ovpncN` to `2000 + idx` (format 3).
+- `platform_merlin.bats`: the tables, route ensure and release, the gateway of a point-to-point
+  address, the "No"-mode cleanup kept, the contract's answer.
 - `platform_keenetic.bats`: the contract's answer (off).
 - `hooks.bats`: `openvpn-event` queues the apply on a client's route-up and returns at once, and
   ignores other events, servers and TAP; `wgclient-start`; both installed and reported by `hooks`.
 - `vpn_director.bats`: `ensure-routes` in each of its cases; a component apply that runs in full
-  without the anchor; the cron job with protected clients and no interface tunnels.
+  when pairs are listed without the anchor, and one that applies as today when neither is there;
+  `stop tunnel` followed by the minute check leaves Xray's anchor; the cron job with protected
+  clients and no interface tunnels.
+- `server/internal/updater/script_test.go`: the update script ends with the apply.
 
 ## Verification on the router (with the owner)
 
@@ -305,6 +334,8 @@ within seconds of the tunnel being up; unprotected devices unaffected.
 - The sequence that rebuilds a pair, within the rules of section 1.
 - The bound on the commit's retries; how the later check runs after a hook's apply.
 - Whether the new hooks coalesce queued applies.
+- The minute check leaving out a tunnel the platform refuses (not in VPN Director mode), so that it
+  does not apply every minute for it.
 - The wording of the status.
 
 ## Seen along the way, not in this change
