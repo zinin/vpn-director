@@ -47,9 +47,13 @@ Incoming packet from LAN (LAN interface)
 ┌─────────────────────────────────────────────────────────────┐
 │                    ip rule lookup                            │
 │                                                              │
+│  pref 0:     local table; the fuse (Merlin), from <client>  │
+│    iif br0: goto 1 ──► on, while the anchor is there,       │
+│    else (a flush took the anchor) ──► prohibit              │
+│  pref 1:     from all ──► nop (the anchor)                  │
 │  pref 200:   fwmark 0x100/0x100 ──► table 100 (Xray local)  │
-│  pref 16384: fwmark 0x10000/0xff0000 ──► table wgc1 / 2000  │
-│  pref 16385: fwmark 0x20000/0xff0000 ──► table ovpnc1 / 2001│
+│  pref 16384: fwmark 0x10000/0xff0000 ──► table 2000 (wgc1)  │
+│  pref 16385: fwmark 0x20000/0xff0000 ──► table 2001 (ovpnc1)│
 │  pref 16639+: same marks ──► prohibit (no route in table)   │
 │  pref 16894: fwmark 0x200/0x200 ──► table main (direct)     │
 │  pref 16895-16896: Tunnel Director guards, from <client>    │
@@ -76,6 +80,15 @@ follow the block range and move with `pref_base` (`lib/guard.sh`); an owner's ch
 in before the old one goes, and an extended one is appended at the same preference
 (`guard_sync`). The rules in full: `tunnel-director.md`, "The kill switch", and `xray-tproxy.md`,
 "Fail-Safe".
+
+On Asuswrt-Merlin a WAN coming up flushes the rule list, and every rule from pref 1 on goes with it
+("Left open" below). The flush leaves pref 0, where after the local rule each protected client -
+either owner's - has a pair per LAN interface, `goto 1` then `prohibit`, and pref 1 holds the
+anchor, `from all nop`. With the anchor a protected packet goes on through the list as above; once
+the flush took it, each goto is unresolved and the `prohibit` refuses the client, every
+destination, until a full apply commits the anchor again over a layout it checked whole
+(`guard_fuse_commit`; `tunnel-director.md`, "The fuse"). KeeneticOS has the fuse off
+(`platform_rule_fuse`).
 
 On KeeneticOS 5.1.5 pref 200 was free of NDM policies (no tables in the 40s).
 Built-in LTE backup stays at prefs 100/101, fwmark `0xffffaaa`, table 4096.
@@ -138,6 +151,19 @@ nothing; while the Xray process restarts, TPROXY drops what no socket takes.
 
 Left open:
 
+- A WAN coming up on Asuswrt-Merlin - the cable plugged back in, the backup WAN taking over or
+  handing back, an Apply on the WAN page - flushes the ip rule list after the firewall's start
+  (`add_multi_routes`), every rule of ours with it but the fuse at pref 0. The fuse refuses every
+  protected client, its exclusions, private ranges and `exclude_ips` included, which the guards
+  would send direct, until a full apply commits the anchor again: the hooks' applies, each of which
+  checks the fuse once more 3 s after its commit (`VPD_FUSE_RECHECK`), or the route check's within
+  a minute (`ensure-routes`). A flush still deleting after the commit's second listing leaves the
+  anchor over a rule list with holes, through which a protected client's packets reach main and the
+  WAN until that recheck or the minute check pulls the anchor. The firmware's `ip rule del iif br0`
+  takes the first rule with that iif, the goto of the first pair: its client is refused until the
+  minute check rebuilds the pair. Where the fuse is off - KeeneticOS until issue #77 is checked,
+  and while another owner's rule holds pref 1 - a flush of the list would leave the protected
+  clients without their rules until the next apply, as before the fuse.
 - A firewall rebuild of the firmware (Merlin's `iptables -t mangle -F` on a firewall start, an NDM
   rebuild on KeeneticOS, which on a KN-4521 with a DHCP WAN every renewal of the lease brought:
   `keenetic.md`) takes our chains away until the hook puts them back, and the guards route the
@@ -381,9 +407,9 @@ Typically (one LAN interface):
 
 ```bash
 # For each TD rule; the table is the one vpd_tunnel_table names for the tunnel id
-# (an interface tunnel: 2000+idx; otherwise platform_tunnel_table's: Merlin the id from
-# rt_tables, Keenetic 2000+idx), its route re-installed by vpd_tunnel_route_ensure:
-ip rule add pref {16384 + idx} fwmark {mark}/{mask} table {wgc1|ovpnc1|main|2000}
+# (an interface tunnel: 2000+idx; otherwise platform_tunnel_table's: Merlin and Keenetic
+# 2000+idx), its route re-installed by vpd_tunnel_route_ensure:
+ip rule add pref {16384 + idx} fwmark {mark}/{mask} table {2000 + idx|main}
 ```
 
 ```bash
@@ -399,6 +425,15 @@ ip rule add pref {16384 + 2 × 255} fwmark 0x200/0x200 lookup main
 ip rule add pref {16895|16896} from {client} to {address or CIDR exclusion} iif br0 lookup main
 ip rule add pref {16895|16896} from {client} iif br0 lookup {table}
 ip rule add pref {16895|16896} from {client} iif br0 prohibit
+```
+
+```bash
+# Asuswrt-Merlin (platform_rule_fuse): the fuse, per protected client and LAN interface - the pairs
+# of either owner's clients - goto first; the anchor last, by a full apply's commit
+# (guard_fuse_commit; tunnel-director.md, "The fuse"):
+ip rule add pref 0 from {client} iif br0 goto 1
+ip rule add pref 0 from {client} iif br0 prohibit
+ip rule add pref 1 nop
 ```
 
 ## Traffic Flow Examples
@@ -446,7 +481,7 @@ Packet from 192.168.1.5 to 8.8.8.8 (foreign):
 1. XRAY_TPROXY: src in XRAY_CLIENTS? No → RETURN
 2. TUN_DIR: src=192.168.1.5 + dst in excluded country? No
 3. TUN_DIR: src=192.168.1.5? Yes → **MARK 0x10000**
-4. ip rule pref 16384: fwmark 0x10000 → table ovpnc3
+4. ip rule pref 16384: fwmark 0x10000 → table 2000 (ovpnc3's own)
 5. **Goes through OpenVPN tunnel**
 
 Packet from 192.168.1.5 to 203.0.113.1 (excluded country):
@@ -506,6 +541,8 @@ Packet from 192.168.50.10 to 8.8.8.8 (foreign):
 | `/tmp/tunnel_director/tun_dir_tables` | Applied tunnels, `<idx> <id>` per line (`TUN_DIR_TABLES`); a tunnel keeps its idx while it has clients; during a rebuild, the union of both layouts |
 | `/tmp/tunnel_director/restored` | Marker: a firmware hook put the mangle rules back from the snapshot (`TUN_DIR_RESTORED`, `lib/fwsnap-restore.sh`); the next apply rebuilds, and no apply records the hash while it is there |
 | `/tmp/vpn-director/guards/{direct,tunnel,xray}` | The preferences the direct rule and each owner's guards last went in at (`GUARD_STATE_DIR`, `lib/guard.sh`) |
+| `/tmp/vpn-director/guards/fuse/<part>` | The fuse's records: the rules the anchor stands for, per part (`direct`, `tunnel.slots`, `tunnel.guards`, `xray.rule`, `xray.guards`, `pairs`), as `ip rule show` prints them, for the minute check; `off`, the rule at pref 1 that turned the fuse off |
+| `/tmp/tunnel_director/routes` | The applied firmware tunnels, `<iface> <table>` per line (`TUN_DIR_ROUTES`): the minute check applies when one is UP with no default in its table |
 | `/tmp/vpn-director/fwsnap/{mangle,nat}.rules` | The snapshot of our rules the last apply left, as `iptables-restore --noflush` input, for the firmware hooks to restore (`FWSNAP_DIR`, `lib/fwsnap.sh`); a full `stop` removes it, and a component's stop removes it before its teardown, then writes one of what keeps running |
 
 ## Key Code Locations
@@ -524,6 +561,8 @@ Packet from 192.168.50.10 to 8.8.8.8 (foreign):
 | `lib/platform/keenetic.sh` | `platform_tunnel_offload_target()` | `PPE` — takes every flow of a protected client out of the firmware fast path |
 | `lib/tunnel.sh` | `_tunnel_block_ensure()` | The slot's `prohibit` rule after its lookup rule |
 | `lib/guard.sh` | `guard_direct_ensure()`, `guard_sync()` | The direct rule; an owner's guards, the new list in before the old one goes |
+| `lib/guard.sh` | `guard_fuse_sync()`, `guard_fuse_commit()`, `guard_fuse_check()` | The fuse's pairs at pref 0; the anchor over a layout checked whole; the minute check's look |
+| `lib/platform/merlin.sh` | `platform_tunnel_table()` | `2000 + idx`: Tunnel Director's own table for `wgcN` and `ovpncN` |
 | `lib/fwsnap.sh` | `fwsnap_save()` | The snapshot of our rules each apply leaves |
 | `lib/fwsnap-restore.sh` | `restore_mangle()`, `restore_nat()` | The firmware hooks put the snapshot back before they queue the apply |
 | `lib/iftunnel.sh` | `iftunnel_route_ensure()`, `vpd_*` | Interface tunnels; the layer the core calls for any tunnel |

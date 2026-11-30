@@ -47,7 +47,7 @@ Routes LAN client traffic through VPN tunnels. All traffic goes through the tunn
 | Tunnel key | A tunnel id `platform_tunnels` lists (Merlin: `wgcN` from `/etc/iproute2/rt_tables`, and `ovpncN` while its OpenVPN client is in "VPN Director (policy rules)" mode, plus `main`; Keenetic: `OpenVPNN`, `WireguardN` from RCI, plus `main`), or a kept name of `interfaces`; see "Which tunnels the platform lists" and "Interface tunnels". A name that is empty or holds whitespace or a control character makes `tunnel_apply` refuse the whole configuration with an ERROR before touching a rule |
 | `clients` | Array of LAN IPs/CIDRs (RFC1918 only) |
 | `exclude` | Array of country codes, IPv4 addresses and CIDRs; a client's traffic to them goes direct |
-| `gateway` | Optional. OpenVPN next hop; ignored on WireGuard. On Merlin it fills ovpncN when the server does not push redirect-gateway |
+| `gateway` | Optional. OpenVPN next hop; ignored on WireGuard. Without it the first host of the tunnel's subnet - on Merlin the peer of a point-to-point address first. On Merlin it fills the tunnel's own table (see "Which tunnels the platform lists") |
 
 ## Behavior
 
@@ -69,6 +69,28 @@ Tunnel Director's fwmark rule, so a default there takes them all into the tunnel
 clients, the router itself, Xray's upstream and the other tunnels' clients. A WireGuard client has
 no such setting; the firmware routes every `wgcN` by VPN Director rules alone.
 
+Tunnel Director routes a Merlin tunnel through a table of its own, `2000 + idx`
+(`MERLIN_TABLE_BASE`, `platform_tunnel_table`), as KeeneticOS and the interface tunnels do. The
+firmware's `ovpncN` and `wgcN` are the firmware's to fill: on every start of an OpenVPN client it
+flushes `ovpncN` and copies main into it, the default through the current WAN among it, and
+replaces that default only when the server pushes a VPN gateway (`libovpn/openvpn_control.c`); a
+WireGuard client copies main into `wgcN` as well. A lookup there followed the WAN until an apply
+put the tunnel's default back. The own table holds the route into the tunnel alone
+(`platform_tunnel_route`: through `tun1N` via `gateway`, else via the peer of a point-to-point
+address - `inet 10.8.0.6 peer 10.8.0.5/32`, a server's `net30` or `p2p` topology - else via the
+first host of the subnet; `dev wgcN`), and the kernel deletes it with the interface when the
+firmware stops or restarts the client. The slot's block rule refuses its clients until the apply
+the client's hook queues puts the route back (`openvpn-event` on the `route-up` of `tun11`-`tun15`,
+`wgclient-start`; `--unless-stopped --wait apply`, detached), or the minute check's
+(`ensure-routes`, "Interface tunnels"). Nothing of ours writes `ovpncN` or `wgcN` any more, but for
+the cleanup in "No" mode below; a release flushes the own table (`platform_tunnel_table_release`).
+The networks only main knows go into the tunnel or nowhere ("The kill switch"). A router an earlier
+version applied moves with its first apply after the upgrade, a rebuild in place (`_tunnel_format`
+3, "Chain Architecture"): each slot's lookup rule makes way for the new one
+(`_tunnel_pref_make_way`), and the guards' lookup lines follow (`guard_sync`). A default an earlier
+version left in `ovpncN` stays until the client's next start flushes the table; no rule of ours
+reads it.
+
 If Merlin cannot read `rt_tables`, `platform_tunnels` returns an error while still printing `main`
 for local routing callers. The `platform` CLI propagates that error instead of reporting an empty
 tunnel list: the failover watch treats a successful empty Merlin list as no remaining exits, but a
@@ -79,18 +101,20 @@ The configuration can still name such a client, and `TUN_DIR_TABLES` can still h
 was switched after it was applied, which the up-to-date branch ensures like any tunnel on record.
 So Merlin's `platform_tunnel_route_ensure` refuses a client `platform_tunnels` does not list, and
 in "No" mode it and `platform_tunnel_table_release` take out a default through the tunnel
-(`ip route del default dev tun1N table ovpncN`). The firmware deletes its own default in that mode
-whenever the client comes up (`libovpn/openvpn_control.c`), so a default found there is one Tunnel
-Director left. In "Yes (all)" the default is the firmware's and stays.
+(`ip route del default dev tun1N table ovpncN`, `_merlin_drop_default`). The firmware deletes its
+own default in that mode whenever the client comes up (`libovpn/openvpn_control.c`), so a default
+found there is one an earlier version of Tunnel Director left. In "Yes (all)" the default is the
+firmware's and stays.
 
 The mode is read from nvram, and a switch in the router UI writes it just before the firmware
 restarts the client. An apply in between acts on the new mode while the firmware's rules are still
-those of the old one. From "No" to VPN Director, the route ensure puts the default into a table the
-`from all` rule still reads, and the whole router follows it into the tunnel until the client's stop
-takes the rule and the table away; the other way, the default goes a moment before the restart
-flushes the table anyway. A mode changed with `nvram set` and no restart of the client leaves the
-firmware's rules in the old mode until the client restarts, and Tunnel Director, which reads nvram
-alone, follows the new one all that time.
+those of the old one. From "No" to VPN Director, the route goes into Tunnel Director's own table,
+which the `from all` rule does not read (an earlier version put it into `ovpncN`, and the whole
+router followed it into the tunnel until the client's stop took the rule away); the other way, the
+cleanup takes a default out of `ovpncN` a moment before the restart flushes the table anyway. A mode
+changed with `nvram set` and no restart of the client leaves the firmware's rules in the old mode
+until the client restarts, and Tunnel Director, which reads nvram alone, follows the new one all
+that time.
 
 `tunnel.sh` asks `vpd_tunnel_unlisted_reason` why a tunnel is left out - a rejected name of
 `tunnel_director.interfaces` first, the platform's reason otherwise - and puts the answer in its
@@ -99,10 +123,11 @@ rules and the slot's block rule: `Tunnel 'ovpnc1' is not on the platform's list:
 is not in VPN Director mode ("Redirect Internet traffic through tunnel" is "No"); its clients are
 refused`, or `Tunnel 'wgc9' is not a tunnel this platform knows; its clients are refused`. When the
 layer still names its table - KeeneticOS's `WireguardN` by its naming convention while RCI is
-silent, Merlin's `ovpncN` - its route and lookup rule are ensured as for a listed tunnel, and the
-platform decides about the route: KeeneticOS still installs the route of a `WireguardN`, whose
-clients keep flowing; Merlin refuses `ovpncN` in every mode but VPN Director, and in "No" mode also
-takes out a default Tunnel Director left there. When it names none - for a typo, as a rule - or the tunnel is
+silent, Merlin's `wgcN` and `ovpncN` by their slot - its route and lookup rule are ensured as for a
+listed tunnel, and the platform decides about the route: KeeneticOS still installs the route of a
+`WireguardN`, whose clients keep flowing; Merlin refuses `ovpncN` in every mode but VPN Director,
+and in "No" mode also takes out a default an earlier version left in `ovpncN`, and a `wgcN` with no
+interface gets no route. When it names none - for a typo, as a rule - or the tunnel is
 an interface taken off `tunnel_director.interfaces`, the slot keeps the block rule alone, and the
 lookup rule and table a known past left go (`_tunnel_routeless`, `_tunnel_unroute`). An interface
 whose record is gone - an interrupted first apply, a failed write, a removed file - is cleaned the
@@ -159,9 +184,12 @@ apply that retries the rule within a minute.
 
 Deleting an interface takes its route along. Each apply records the interface tunnels in
 `/tmp/tunnel_director/iftunnels` (`<iface> <table>`), and the cron job `vpn_director_routes`, which
-an apply schedules while one exists, runs `vpn-director.sh ensure-routes` every minute: an
-interface that is UP with no default in its table makes it run `apply tunnel` (no config, no jq on
-a minute with nothing missing; nothing once `stop` has run). The interface's own init script can
+an apply schedules while one exists - or a firmware tunnel's route on record (`TUN_DIR_ROUTES`), or
+the fuse's pairs ("The fuse"; `_routes_cron_wanted`) - runs `vpn-director.sh ensure-routes` every
+minute: an interface of either record that is UP with no default in its table
+(`vpd_routes_missing`), or a fuse that needs a full apply (`guard_fuse_check`), makes it run
+`apply tunnel`, in full while the fuse is blown (no config, no jq on a minute with nothing missing;
+nothing once `stop` has run). The interface's own init script can
 run `vpn-director.sh --unless-stopped --wait apply tunnel` after bringing it up - in the background,
 its own lock descriptors closed - to make it seconds instead of a minute.
 
@@ -181,9 +209,12 @@ excluded destination still goes direct.
 
 A tunnel that carries nothing refuses everything its clients send that is not excluded, private
 networks beyond the LAN that only `main` knows included: a guest network, the modem on the WAN
-side, the clients of the router's own VPN server. An interface tunnel's table holds only its
-default route, and so does every Tunnel Director table on KeeneticOS, so while such a tunnel is up
-that traffic goes into it. Put such CIDRs in the tunnel's `exclude`. Both wizards (`configure.sh`,
+side, the clients of the router's own VPN server. Every Tunnel Director table holds the route into
+its tunnel alone - an interface tunnel's, a KeeneticOS tunnel's, and Asuswrt-Merlin's since its
+tunnels route through tables of their own ("Which tunnels the platform lists") - so while such a
+tunnel is up that traffic goes into it: the networks behind the WAN (the upstream router, the
+modem), the guest networks, the clients of the router's own VPN servers, the static routes. Put such
+CIDRs in the tunnel's `exclude`. Both wizards (`configure.sh`,
 the bot's `/configure`) keep the addresses and CIDRs of every tunnel they give clients - each entry
 with a `.`, `:` or `/` - and set only its countries.
 
@@ -201,10 +232,11 @@ The kill switch rests on the mark, and the firmware's firewall rebuilds take the
 away: KeeneticOS's NDM deletes `TUN_DIR` (every WAN lease renewal did on the KN-4521), Merlin's
 firewall start empties it (`iptables -t mangle -F`). Until the hook's apply puts it back, a client's
 packets carry no mark: the lookup and block rules never see them, and they would reach main and the
-WAN. ip rules survive both, so every client the chain marks for a tunnel also has guards
-(`lib/guard.sh`): ip rules by source and LAN interface (`platform_lan_ifaces`; `iif` takes one name,
-so each interface has its own) at Tunnel Director's guard preferences, 16895-16896, behind the
-direct rule at 16894. The client of awg1 in "Configuration Format", in slot 3:
+WAN. ip rules survive both - on Asuswrt-Merlin a WAN coming up flushes them too ("The fuse" below) -
+so every client the chain marks for a tunnel also has guards (`lib/guard.sh`): ip rules by source
+and LAN interface (`platform_lan_ifaces`; `iif` takes one name, so each interface has its own) at
+Tunnel Director's guard preferences, 16895-16896, behind the direct rule at 16894. The client of
+awg1 in "Configuration Format", in slot 3:
 
 ```
 16895: from 192.168.1.30 to 203.0.113.7 iif br0 lookup main   # each address or CIDR exclusion
@@ -223,9 +255,8 @@ LAN address - and the local table, at preference 0, answers traffic to the route
 the failover clients still on the failover tunnel first, then the clients of each slot. The lookup
 guard follows the slot's lookup rule: it is written only while that rule is listed (one
 `ip rule show` read for every slot), so an unmarked packet goes where the slot sends its marks. A
-slot whose lookup rule is not in place - refused, as Merlin's iproute2 refuses a `wgcN` its
-rt_tables does not name, or taken off a slot with no table to route through - gets the refusing
-guard alone, as its marks meet the block rule. A guard line refused on every apply would keep
+slot whose lookup rule is not in place - refused, or taken off a slot with no table to route
+through - gets the refusing guard alone, as its marks meet the block rule. A guard line refused on every apply would keep
 `guard_sync` from ever completing: the list that guarded before would stay at its other preference,
 less the guards of the clients the new list no longer names, and the failover would never be ready.
 No guard goes to a client of `main` - it goes direct anyway, and a guard sending it to main would
@@ -246,6 +277,83 @@ records no hash, so the next apply retries it, and on either path the failover i
 client is not reported as not carried: while the chain is in place, it is. `status tunnel` lists
 the direct rule and the guards; the full `status` shows the direct rule and counts the guards per
 preference (`guard_status`), as the bot's `/status` keeps only the tail of it.
+
+### The fuse
+
+Asuswrt-Merlin flushes the ip rule list when a WAN comes up - the cable plugged back in, the backup
+WAN taking over or handing back, an Apply on the WAN page: `add_multi_routes()` (`rc/wan.c`) runs
+`ip rule flush` after the firewall's start and puts main's and default's rules back, and wanduck's
+switch does the same. Every rule above goes - the lookup and block rules, the direct rule, the
+guards, Xray's rule at 200 - and the marks the chains set lead nowhere: until the hooks' apply puts
+the rules back, the protected clients reach main and the WAN. The flush leaves the rules at pref 0:
+iproute2 deletes only the rules the kernel dumps with a priority, and the kernel (4.1 on the
+RT-AX86U) dumps none for pref 0. So `lib/guard.sh` puts a pair there per client either owner
+guards - Tunnel Director's of every slot but main's (`_tunnel_slot_guards`), every member of
+`XRAY_CLIENTS` (`_tproxy_guard_lines`) - and LAN interface, and one rule at pref 1, the anchor
+(`GUARD_ANCHOR_PREF`):
+
+```
+0:  from 192.168.1.30 iif br0 goto 1
+0:  from 192.168.1.30 iif br0 prohibit
+1:  from all nop
+```
+
+While the anchor is there, a protected packet jumps to it and goes on through the rule list as
+without the fuse: no rule sits between 0 and 1. The flush takes the anchor first, ahead of every
+other rule of ours; from that instant each goto is unresolved, the kernel skips it, and the
+`prohibit` after it refuses the client - every destination, its exclusions too - until a full apply
+commits the anchor again. The local rule comes first at pref 0, so traffic to the router is still
+answered, and an unprotected device meets no rule of the fuse. A client both owners guard gets one
+pair.
+
+- **Order.** A goto that no `prohibit` follows lets its client through once the anchor is gone. A
+  pair goes in goto first, and one found out of order or half - the firmware's `ip rule del iif
+  br0` takes the first rule with that iif, a goto among them - is rebuilt so that no moment leaves a
+  goto without its `prohibit` after it (`_guard_fuse_fix`); a `prohibit` without its goto refuses
+  the client for the moment of the rebuild.
+- **Never pref 0 by preference alone.** Every delete at pref 0 names the rule's selectors and its
+  action (`_guard_fuse_del`); the local rule and every rule of another shape there stay.
+- **The commit** (`guard_fuse_commit`, the end of every full apply, `_apply_all_routing`). The
+  flush can land in the middle of the hooks' apply and take rules the apply put in or found in
+  place before it, which a listing taken after the apply no longer shows. So each module holds what
+  it put in or found (`guard_held_add`, by part: `direct`, `tunnel.slots` - the slots' lookup and
+  block rules - `tunnel.guards`, `xray.rule`, `xray.guards`), and the commit lists the rules: every
+  one held there, it syncs the pairs (`guard_fuse_sync`), adds the anchor and lists the rules once
+  more. Anything missing either time takes the anchor out and returns 2, and the apply runs the
+  routing again, three times in all. After the third, the pairs refuse the protected clients,
+  `failover_ready` and Xray's ready marker are withdrawn, and an ERROR says so; the apply returns 0,
+  and the next one - the minute check's among them - tries again. An apply a firmware hook queued
+  (`VPD_FUSE_RECHECK=3`) checks the fuse once more 3 s after its commit (`guard_fuse_check`), for a
+  flush that was still deleting, and runs the routing again when it finds it blown.
+- **Pairs only with the anchor.** An apply of one component never commits. With the anchor in
+  place it syncs the pairs - a client `apply tunnel` adds is fused at once - and checks its own
+  parts and the pairs: one missing pulls the anchor, with a WARN (`guard_fuse_settle`). One that
+  finds pairs listed and no anchor runs in full instead, with a WARN, as the flush took the other
+  component's rules too (`guard_fuse_blown`, `cmd_apply`). One that finds neither applies alone and
+  puts in no pair: a pair without the anchor would refuse its client.
+- **Records.** The commit and the settle write each part as `ip rule show` prints it
+  (`$GUARD_STATE_DIR/fuse/<part>`, held to the same `OwnedDir` policy as the guards' records). The
+  minute check reads them without the config or jq (`guard_fuse_check`): pairs listed and no
+  anchor, or the anchor listed while a rule on record is gone - which pulls the anchor first, so
+  that the clients are refused rather than routed through the hole - make `ensure-routes` apply, in
+  full.
+- **Pref 1 is ours.** Another owner's rule at pref 1 would resolve the gotos after a flush and let
+  the clients through. While one is there the fuse is off: a full apply removes every pair and our
+  anchor, names the rule in an ERROR and keeps it in the record `off`, and the minute check leaves
+  the fuse alone. `guard_layout_check` refuses a `pref_base` or a `rule_pref` at or below 1.
+- **Stop.** A full stop removes every pair, then the anchor (`guard_fuse_clear`). A component's
+  stop (`guard_clear`) removes the pairs of the clients only it guards, and the anchor goes with the
+  last pair. A stop puts no pair in.
+- **Status.** `status` says `Fuse: on (<N> pairs)`, `Fuse: blown - ...` while pairs are listed
+  without the anchor, or `Fuse: off - <why>` (the platform, a rule at pref 1), and names every rule
+  at pref 0 that is neither the local rule nor the fuse's: a rule added without a pref lands there
+  once a rule of ours does (`fib_default_rule_pref`). `status tunnel` and `status xray` list their
+  clients' pairs.
+
+The fuse is on where `platform_rule_fuse` says the firmware flushes the rule list: Asuswrt-Merlin.
+KeeneticOS's NDM left the list alone through every rebuild measured, and the fuse stays off there
+until a pulled WAN cable and the switch to the LTE backup are checked on the KN-4521 (issue #77,
+`keenetic.md`): nothing of it is written or required.
 
 ## Chain Architecture
 
@@ -272,8 +380,8 @@ PREROUTING
 ```
 
 The routing table for each tunnel comes from `vpd_tunnel_table`: `IFTUNNEL_TABLE_BASE + idx` for
-an interface tunnel, the platform's `platform_tunnel_table` for any other id (Merlin: the id from
-`rt_tables`; Keenetic: `KEENETIC_TABLE_BASE + idx`).
+an interface tunnel, the platform's `platform_tunnel_table` for any other id (Merlin:
+`MERLIN_TABLE_BASE + idx`; Keenetic: `KEENETIC_TABLE_BASE + idx`; 2000 all three).
 
 Each client's block opens with the offload opt-out: `platform_tunnel_offload_target` prints `PPE`
 on Keenetic (nothing, rc 1 on Merlin), and `tunnel.sh` gives it the `MARK` rule's match, ahead of
@@ -291,11 +399,12 @@ too would no longer reach the tunnel. `guard_direct_ensure` puts the direct rule
 anything a rebuild puts in, and at the head of the up-to-date path; a rebuild without it records
 no hash, and either path leaves the failover not ready.
 
-The hash input ends with the direct mark and `format: 2` (`_tunnel_format`). A new `direct_mark`
+The hash input ends with the direct mark and `format: 3` (`_tunnel_format`). A new `direct_mark`
 rebuilds the chain in the same apply in which `guard_direct_ensure` takes the former direct rule
 away. A raised format makes the first apply after an upgrade that changes the rules a rebuild in
-place: the up-to-date path looks for the `MARK` rules alone and would leave the old ones - the
-bare `RETURN`s before format 2 - where they are.
+place: the up-to-date path looks for the `MARK` rules alone and would leave the old ones where
+they are - the bare `RETURN`s before format 2, the lookup rules into Merlin's `ovpncN` and `wgcN`
+before format 3.
 
 ## Advanced Configuration
 
@@ -314,8 +423,8 @@ Default: bits 16-23 (8 bits = 255 tunnels max)
 ## Stable slots and the rebuild in place
 
 A tunnel's slot `idx` gives its mark (`(idx + 1) << mark_shift`), its ip rule preferences
-(`pref_base + idx`, and `pref_base + field_max + idx` for the block rule) and, on Keenetic and for
-an interface tunnel, its table (`2000 + idx`). `_tunnel_collect_applied` reads the
+(`pref_base + idx`, and `pref_base + field_max + idx` for the block rule) and its table
+(`2000 + idx`, on either platform and for an interface tunnel). `_tunnel_collect_applied` reads the
 previous layout from `TUN_DIR_TABLES`: a tunnel in it keeps its idx, and a tunnel new to the layout
 takes the lowest idx that neither the previous nor the new layout holds, so an apply never reuses a
 slot it frees. The chain keeps the JSON order (the failover clients first), so the first match still
@@ -391,14 +500,16 @@ changed, when they apply in full, with a WARN (`guard_layout_moved`, `guard_dire
 | `/tmp/tunnel_director/tun_dir_rules.sha256` | Hash of last applied config (`TUN_DIR_HASH`) |
 | `/tmp/tunnel_director/tun_dir_tables` | Applied tunnels, `<idx> <id>` per line (`TUN_DIR_TABLES`) |
 | `/tmp/tunnel_director/iftunnels` | The applied interface tunnels, `<iface> <table>` per line (`IFTUNNEL_STATE_FILE`) |
+| `/tmp/tunnel_director/routes` | The applied firmware tunnels the platform lists, `<iface> <table>` per line (`TUN_DIR_ROUTES`, `_tunnel_routes_write`): what the minute check looks at beside `iftunnels` (`vpd_routes_missing`) |
 | `/tmp/tunnel_director/routes_cron` | Marker: the cron job of `ensure-routes` is scheduled (`IFTUNNEL_CRON_MARKER`) |
 | `/tmp/vpn-director/guards/{direct,tunnel,xray}` | The preferences the direct rule and each owner's guards last went in at, one line each: `16894`, `16895 16896`, `16897 16898` with the defaults (`GUARD_STATE_DIR`, `lib/guard.sh`) |
+| `/tmp/vpn-director/guards/fuse/<part>` | The fuse's records ("The fuse"): per part - `direct`, `tunnel.slots`, `tunnel.guards`, `xray.rule`, `xray.guards`, `pairs` - the rules the anchor stands for, as `ip rule show` prints them; `off` the rule at pref 1 that turned the fuse off |
 | `/tmp/vpn-director/fwsnap/{mangle,nat}.rules` | The snapshot of our rules the last apply left, as `iptables-restore --noflush` input, for the firmware hooks to restore after a rebuild of the firewall (`FWSNAP_DIR`, `lib/fwsnap.sh`) |
 | `/tmp/tunnel_director/restored` | Marker: a firmware hook put the mangle rules back from the snapshot (`TUN_DIR_RESTORED`, `lib/fwsnap-restore.sh`); the next apply rebuilds, and no apply records the hash while it is there |
 
-`tunnel_apply` writes the first three, `vpn-director.sh` the cron marker (`_routes_cron_sync`, after
-every `tunnel_apply`); `tunnel_stop` walks `TUN_DIR_TABLES` to release each tunnel's table through
-`vpd_tunnel_slot_release`, then removes the first three files and the restored marker.
+`tunnel_apply` writes the first four, `vpn-director.sh` the cron marker (`_routes_cron_sync`, after
+every apply); `tunnel_stop` walks `TUN_DIR_TABLES` to release each tunnel's table through
+`vpd_tunnel_slot_release`, then removes the first four files and the restored marker.
 
 `lib/guard.sh` keeps a record per kind of the preferences its rules last went in at, both modules'
 alike: the guards carry no mark a release could find them by. Once `guard_direct_ensure` has its
@@ -579,6 +690,8 @@ slot's table is never released: it is carrying traffic.
 | `_tunnel_routeless(tunnel, idx)` | Has a tunnel the platform does not list no table to route through? |
 | `_tunnel_unroute(idx, tunnel)` | Drop the lookup rule and the table a known past left on such a slot |
 | `_tunnel_tables_write(file...)` | Replace `TUN_DIR_TABLES` with the lines of the files, each once, through a file beside it and a rename |
+| `_tunnel_routes_write()` | Record `<iface> <table>` of every firmware tunnel of `TUN_DIR_TABLES` the platform lists in `TUN_DIR_ROUTES`, for the minute check |
+| `_tunnel_held_add(pref, mark_hex, action...)` | Hold a slot's lookup or block rule for the fuse's commit (`guard_held_add`, part `tunnel.slots`), as ip prints it |
 | `_tunnel_clients_of(tunnel)` | The clients of one tunnel, one per line; none for an entry that is no object or clients that are no array |
 | `_tunnel_not_carried(clients...)` | Add clients to `TUNNEL_UNCARRIED`, each once |
 | `_tunnel_not_carried_on(tunnel, clients...)` | The same for clients of one tunnel; nothing for `main` |
@@ -599,7 +712,8 @@ From `lib/ipset.sh`: `_ipset_exists`, `parse_exclude_sets_from_json`, `TUN_DIR_H
 `TUN_DIR_RESTORED`, `TUN_DIR_TABLES`
 
 From `lib/guard.sh`: `guard_layout_check`, `guard_direct_mark_hex`, `guard_direct_ensure`,
-`guard_direct_release`, `guard_sync`, `guard_clear`, `guard_status`
+`guard_direct_release`, `guard_sync`, `guard_clear`, `guard_status`, `guard_held_reset`,
+`guard_held_add`
 
 Through the `vpd_*` layer of `lib/iftunnel.sh` (sourced by `common.sh`): `vpd_tunnels`,
 `vpd_tunnel_unlisted_reason`, `vpd_tunnel_table`, `vpd_tunnel_route_ensure`,

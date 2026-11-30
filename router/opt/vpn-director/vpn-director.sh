@@ -789,17 +789,23 @@ _routes_cron_wanted() {
 }
 
 ###################################################################################################
-# cmd_ensure_routes - put back the route of an interface tunnel whose interface came back
+# cmd_ensure_routes - the minute check: the fuse, and the route of a tunnel whose interface came back
 # -------------------------------------------------------------------------------------------------
-# Deleting an interface takes its routes along: S51awg1's watchdog restarts awg1 with
-# "ip link del", and the tunnel's table stays empty - its clients refused - until an apply puts
-# the default back. The cron job vpn_director_routes runs this every minute. A minute with nothing
-# missing costs common.sh, one state file and two ip calls per interface tunnel: no config, no
-# jq. Once stop has run it does nothing. It does not wait for the lock (cmd_apply takes it
-# without --wait): a Tunnel Director apply that holds it does the same work, and when another
-# command holds it - restart xray-process, apply xray, restart xray, stop - or an apply passed its
-# route step before the interface came up, the route waits for the next minute in which the lock
-# is free, its clients refused meanwhile.
+# A WAN coming up on Asuswrt-Merlin flushes the ip rule list and the fuse's anchor with it: its
+# pairs refuse the protected clients until a full apply commits it again; a rule its records name
+# that went while the anchor stands pulls the anchor first (guard_fuse_check). Deleting an
+# interface takes its routes along: S51awg1's watchdog restarts awg1 with "ip link del", the
+# firmware re-creates an OpenVPN or WireGuard client's interface when it restarts the client, and
+# the tunnel's table stays empty - its clients refused - until an apply puts the default back
+# (vpd_routes_missing, over the interface tunnels' record and the firmware tunnels'). Either runs
+# an apply of Tunnel Director, in full while the fuse is blown (cmd_apply). The cron job
+# vpn_director_routes runs this every minute. A minute with nothing missing costs common.sh,
+# firewall.sh, guard.sh, the fuse's records, one ip rule listing and up to two ip calls per
+# recorded tunnel: no config, no jq. Once stop has run it does nothing. It does not wait for the
+# lock (cmd_apply takes it without --wait): a Tunnel Director apply that holds it does the same
+# work, and when another command holds it - restart xray-process, apply xray, restart xray, stop -
+# or an apply passed its route step before the interface came up, the route waits for the next
+# minute in which the lock is free, its clients refused meanwhile.
 ###################################################################################################
 cmd_ensure_routes() {
     _load_common
