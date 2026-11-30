@@ -783,9 +783,12 @@ _routes_cron_sync() {
 # _routes_cron_wanted - is there anything for the minute check of ensure-routes to look at? An
 # interface tunnel (IFTUNNEL_STATE_FILE), a firmware tunnel routed through a table of Tunnel
 # Director's own (TUN_DIR_ROUTES), or a pair of the fuse on record - the protected clients, whose
-# anchor a firmware flush of the ip rules takes.
+# anchor a firmware flush of the ip rules takes. Or pairs listed without their anchor and none on
+# record: a first commit that did not go through leaves them refusing the protected clients, and
+# only an apply - the minute check's - lets them through again (guard_fuse_blown).
 _routes_cron_wanted() {
-    [[ -s $IFTUNNEL_STATE_FILE || -s $TUN_DIR_ROUTES || -s "${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/fuse/pairs" ]]
+    [[ -s $IFTUNNEL_STATE_FILE || -s $TUN_DIR_ROUTES || -s "${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/fuse/pairs" ]] ||
+        guard_fuse_blown
 }
 
 ###################################################################################################

@@ -1995,6 +1995,17 @@ run_cli_noting() {
     [ ! -e "$BATS_TEST_TMPDIR/jq.log" ]
 }
 
+# A first commit that failed three times leaves its pairs in and the anchor out, and writes no record:
+# the protected clients are refused, and only an apply - the minute check's - lets them through again.
+@test "vpn-director: the route check is wanted while pairs are listed without their anchor, nothing on record" {
+    export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
+    export TUN_DIR_ROUTES="$BATS_TEST_TMPDIR/routes"
+    ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    run bash -c 'source "$1" --source-only; _load_modules; _routes_cron_wanted' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_success
+}
+
 @test "vpn-director: the route check is scheduled for protected clients without interface tunnels" {
     export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
     export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
