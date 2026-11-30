@@ -1289,9 +1289,13 @@ ipset_status() {
             if [[ $state_ok -eq 1 ]]; then
                 info=$(jq -r --arg cc "$cc" '
                     (.countries[$cc] // null) as $c
-                    | if ($c | type) != "object" then "\n\n"
+                    | if ($c | type) != "object" then "||"
                       else
-                        (if ($c.active_source | type) == "string" then $c.active_source else "" end) as $s
+                        (if ($c.active_source | type) == "string"
+                            and ($c.active_source | contains("|") | not)
+                            and ($c.active_source | contains("\n") | not)
+                            and ($c.active_source | contains("\r") | not)
+                         then $c.active_source else "" end) as $s
                         | (if ($c.last_accepted_at | type) == "number" and $c.last_accepted_at > 0 and ($c.last_accepted_at | floor) == $c.last_accepted_at
                            then ($c.last_accepted_at | tostring) else "" end) as $a
                         | (if $s != "" and ($c.sources | type) == "object" and ($c.sources[$s] | type) == "object"
@@ -1299,14 +1303,10 @@ ipset_status() {
                               and $c.sources[$s].last_changed_at > 0
                               and ($c.sources[$s].last_changed_at | floor) == $c.sources[$s].last_changed_at
                            then ($c.sources[$s].last_changed_at | tostring) else "" end) as $ch
-                        | "\($s)\n\($a)\n\($ch)"
+                        | "\($s)|\($a)|\($ch)"
                       end
-                ' "$state_file" 2>/dev/null || printf '\n\n\n')
-                {
-                    IFS= read -r src
-                    IFS= read -r acc
-                    IFS= read -r chg
-                } <<< "$info"
+                ' "$state_file" 2>/dev/null || printf '||\n')
+                IFS='|' read -r src acc chg <<< "$info"
                 if [[ -n $src && $acc =~ ^[1-9][0-9]*$ ]]; then
                     upd_d=$(awk -v now="$now" -v ts="$acc" 'BEGIN { d = (now > ts) ? int((now - ts) / 86400) : 0; printf "%.0f\n", d }')
                     if [[ $chg =~ ^[1-9][0-9]*$ ]]; then

@@ -1309,3 +1309,45 @@ EOF
     result=$(printf '%s\n' "$json" | parse_exclude_sets_from_json)
     assert_equal "$result" "ru"
 }
+
+@test "ipset_status: succeeds under real set -euo pipefail when state.json lacks a country or last_changed_at" {
+    local data_dir="$BATS_TEST_TMPDIR/data"
+    local dump_dir="$data_dir/ipsets"
+    mkdir -p "$dump_dir"
+
+    # Case 1: state.json exists, but configured country 'ru' has no entry and no dump yet
+    printf '{"version":1,"countries":{"us":{"active_source":"loyalsoldier","last_accepted_at":1795814400,"address_count":256,"sources":{"loyalsoldier":{"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","last_changed_at":1795641600,"last_seen_at":1795814400,"address_count":256}}}}}\n' > "$dump_dir/state.json"
+
+    run bash -euo pipefail -c '
+        source "$1/common.sh"
+        source "$1/ipset.sh" --source-only
+        IPS_BDR_DIR="$2"
+        TUN_DIR_TUNNELS_JSON="{}"
+        XRAY_EXCLUDE_SETS="ru"
+        VPD_NOW=1795900800
+        ipset_status
+        echo AFTER_STATUS
+    ' -- "$LIB_DIR" "$data_dir"
+    assert_success
+    assert_output --partial "ru (no valid dump)"
+    assert_output --partial "WARNING: ru: cache dump missing"
+    assert_output --partial "AFTER_STATUS"
+
+    # Case 2: state.json has active_source + last_accepted_at, but missing last_changed_at
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 192.0.2.0/24\n' > "$dump_dir/ru.dump"
+    printf '{"version":1,"countries":{"ru":{"active_source":"loyalsoldier","last_accepted_at":1795814400,"address_count":256,"sources":{}}}}\n' > "$dump_dir/state.json"
+
+    run bash -euo pipefail -c '
+        source "$1/common.sh"
+        source "$1/ipset.sh" --source-only
+        IPS_BDR_DIR="$2"
+        TUN_DIR_TUNNELS_JSON="{}"
+        XRAY_EXCLUDE_SETS="ru"
+        VPD_NOW=1795900800
+        ipset_status
+        echo AFTER_STATUS
+    ' -- "$LIB_DIR" "$data_dir"
+    assert_success
+    assert_output --partial "ru (loyalsoldier, updated 1d ago)"
+    assert_output --partial "AFTER_STATUS"
+}
