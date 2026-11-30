@@ -594,6 +594,39 @@ octal_input_awk() {
     [ ! -e "$mark" ]
 }
 
+@test "ipset_verdict and status: a text fact holding the field separator runs nothing" {
+    load_ipset_module; export VPD_NOW=$NOW
+    local mark="$BATS_TEST_TMPDIR/ran"
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    # The fields come back to the shell joined by \u001f: one inside a text fact would shift the
+    # payload after it into a time, and the time into bash arithmetic.
+    jq -n --arg x "BASH_VERSINFO[\$(touch $mark)]" --argjson t $((NOW - 20 * DAY)) '
+        {version: 1, since: $t, source: ("Loyalsoldier\u001f" + $x), accepted: $t, addresses: 1024,
+         sources: {Loyalsoldier: {hash: "aaa", changed: $t, accepted: $t, addresses: 1024,
+             outcome: ("refused\u001f" + $x), at: $t, why: ("x\u001f" + $x + "\u001f" + $x)}}}' \
+        > "$IPS_BDR_DIR/ipsets/ru.facts.json"
+    run ipset_verdict ru
+    assert_success
+    run _ipset_lists_status ru
+    assert_success
+    [ ! -e "$mark" ]
+    refute_output --partial $'\x1f'
+}
+
+@test "_ipset_baseline: a count that is no whole number of addresses is no baseline" {
+    load_ipset_module
+    local n
+    for n in 1.5 1e20 -5 4294967297; do
+        run _ipset_baseline "{\"version\": 1, \"sources\": {\"Loyalsoldier\": {\"addresses\": $n}}}" \
+            Loyalsoldier "$BATS_TEST_TMPDIR/none.dump"
+        assert_success
+        assert_output ""
+    done
+    run _ipset_baseline '{"version": 1, "sources": {"Loyalsoldier": {"addresses": 4294967296}}}' \
+        Loyalsoldier "$BATS_TEST_TMPDIR/none.dump"
+    assert_output 4294967296
+}
+
 @test "_ipset_fetch: a source whose hosts are all skipped is recorded as not downloaded" {
     load_ipset_module; fake_downloads
     export HANG_HOST="raw.githubusercontent.com cdn.jsdelivr.net"
@@ -704,4 +737,115 @@ half_made_ipset() {
     run _restore_from_cache by "$IPS_BDR_DIR/ipsets/by.dump" 0
     assert_failure
     [ ! -e "$HALF_MARK" ]
+}
+
+# ============================================================================
+# Dumps: written whole through a temp file, restored only as ipset save writes them
+# ============================================================================
+
+# restore_spy - for the rest of the test, an ipset that holds no set and keeps what restore is given
+restore_spy() {
+    ipset() {
+        case $1 in
+            restore) cat >> "$BATS_TEST_TMPDIR/restored" ;;
+            list) return 1 ;;
+        esac
+        return 0
+    }
+}
+
+@test "_restore_from_cache: a dump holding a line ipset save does not write is not restored" {
+    load_ipset_module; restore_spy
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    local dump="$IPS_BDR_DIR/ipsets/by.dump" c
+    for c in 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\nflush XRAY_CLIENTS\n' \
+             'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\nadd XRAY_CLIENTS 192.168.1.5\n' \
+             'create XRAY_CLIENTS hash:net family inet hashsize 1024 maxelem 1024\nadd XRAY_CLIENTS 192.0.2.0/24\n' \
+             'create by hash:ip family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.7\n' \
+             'create by hash:net family inet hashsize 1024 maxelem 1024\n' \
+             'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\nadd by 192.0.2.\n' \
+             'add by 192.0.2.0/24\n' \
+             ''; do
+        printf '%b' "$c" > "$dump"
+        run _restore_from_cache by "$dump" 0
+        assert_failure
+    done
+    [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "_restore_from_cache: a dump as ipset save writes it is restored" {
+    load_ipset_module; restore_spy
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    local dump="$IPS_BDR_DIR/ipsets/by.dump"
+    printf 'create by hash:net family inet hashsize 1024 maxelem 1024 bucketsize 12 initval 0x5c8e1a2b\nadd by 192.0.2.0/24\nadd by 198.51.100.7\n' > "$dump"
+    run _restore_from_cache by "$dump" 0
+    assert_success
+    cmp "$dump" "$BATS_TEST_TMPDIR/restored"
+}
+
+@test "_restore_from_cache: a symlink in place of the dump is not restored" {
+    load_ipset_module; restore_spy
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    printf 'create by hash:net family inet hashsize 1024 maxelem 1024\nadd by 192.0.2.0/24\n' > "$BATS_TEST_TMPDIR/elsewhere"
+    ln -s "$BATS_TEST_TMPDIR/elsewhere" "$IPS_BDR_DIR/ipsets/by.dump"
+    run _restore_from_cache by "$IPS_BDR_DIR/ipsets/by.dump" 0
+    assert_failure
+    [ ! -e "$BATS_TEST_TMPDIR/restored" ]
+}
+
+@test "_build_country_ipset: a dump ipset save cuts short leaves the dump before it in place" {
+    load_ipset_module
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    local dump="$IPS_BDR_DIR/ipsets/ru.dump"
+    printf 'create ru hash:net family inet hashsize 1024 maxelem 1024\nadd ru 192.0.2.0/24\n' > "$dump"
+    cp "$dump" "$BATS_TEST_TMPDIR/before"
+    # The set holds 1000 entries (the mock), and save stops after nine of them: a full disk.
+    ipset() {
+        if [[ $1 == save ]]; then command ipset "$@" | head -n 10; return 0; fi
+        command ipset "$@"
+    }
+    printf '192.0.2.0/24\n198.51.100.0/24\n' > "$BATS_TEST_TMPDIR/list"
+    run _build_country_ipset ru "$IPS_BDR_DIR/ipsets" "$BATS_TEST_TMPDIR/list" 2
+    assert_success
+    assert_output --partial "Cannot save the dump of ipset 'ru'"
+    cmp "$dump" "$BATS_TEST_TMPDIR/before"
+    run ls -A "$IPS_BDR_DIR/ipsets"
+    assert_output "ru.dump"
+}
+
+@test "_build_country_ipset: a symlink in place of the dump is replaced, not written through" {
+    load_ipset_module
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    : > "$BATS_TEST_TMPDIR/elsewhere"
+    ln -s "$BATS_TEST_TMPDIR/elsewhere" "$IPS_BDR_DIR/ipsets/ru.dump"
+    printf '192.0.2.0/24\n' > "$BATS_TEST_TMPDIR/list"
+    run _build_country_ipset ru "$IPS_BDR_DIR/ipsets" "$BATS_TEST_TMPDIR/list" 1
+    assert_success
+    [ ! -s "$BATS_TEST_TMPDIR/elsewhere" ]
+    [ ! -L "$IPS_BDR_DIR/ipsets/ru.dump" ]
+    run grep -c '^add ru ' "$IPS_BDR_DIR/ipsets/ru.dump"
+    assert_output 1000
+}
+
+# ============================================================================
+# IPv6 lines: skipped only when they are IPv6
+# ============================================================================
+
+@test "_zone_parse: a line with a colon that is no IPv6 network refuses the file" {
+    load_ipset_module
+    local c
+    for c in '1.2.3.4:80' '2001:db8::1::2' '2001:db8:::1' '12345::1' '2001:db8::/129' \
+             '2001:db8::/01' ':1:2:3' '1:2:3:' '1:2' '2001:db8::g' '::ffff:192.0.2.256' \
+             '1.2::3' '::ffff:192.0.2.1/24/8'; do
+        parse "192.0.2.0/24\n$c\n"
+        assert_failure
+        assert_output "line 2: not an IPv6 network"
+    done
+}
+
+@test "_zone_parse: IPv6 addresses and networks in every form are skipped" {
+    load_ipset_module
+    parse '192.0.2.0/24\n::/0\n::1\n::\n2001:db8::/32\nfe80::/10\n2001:db8:0:0:0:0:0:1/128\n1:2:3:4:5:6:7::\n::ffff:192.0.2.1\n2001:DB8::A/64\n'
+    assert_success
+    assert_output "1 256"
 }

@@ -44,7 +44,9 @@ Director lock while it downloads, and every `--wait` apply waits 120 s at most.
 `LC_ALL=C`, without the power operator or a math function (a BusyBox built without
 `FEATURE_AWK_LIBM` refuses `2 ^ n`), and with no number in what it reads that starts with a zero
 (BusyBox before 1.36 reads one as octal: `shell-conventions.md`). A BOM on line 1, a trailing CR and surrounding blanks go;
-empty and `#` lines are skipped; a line holding `:` must look like IPv6 and is skipped; every other
+empty and `#` lines are skipped; a line holding `:` must be an IPv6 address or network - groups of
+at most four hex digits, one `::` at most, an IPv4 address only as the last group, a prefix 0-128 -
+and is skipped (`1.2.3.4:80` is garbage, not IPv6); every other
 line is an IPv4 address or CIDR as ipset reads it - octets without leading zeros, prefix 1-32 (a
 bare address is /32; `/0` refused), no bit set past the prefix. One bad line refuses the file
 (`line <N>: not an IPv4 network`, `… not an IPv6 network`, `… bits set past the prefix`); so does a
@@ -77,6 +79,13 @@ written while the clock reads before `IPSET_CLOCK_FLOOR` (2026-01-01): a router 
 date a list decades back. `update` drops the facts of countries no longer required
 (`ipset_facts_prune`). A list from before the facts counts as accepted when its dump was written.
 
+Facts are input to code that runs as root, and bash arithmetic runs a command in an array
+subscript (`BASH_VERSINFO[$(cmd)]`, even under `set -u`). So a time reaches the shell only as a
+whole number of seconds in digits (`_IPSET_FACT_JQ`'s `epoch`, and `_ipset_digits` again before
+arithmetic), a text only as a string without a control character (`text`: the fields come back
+joined by `\x1f`, and one inside a text would shift a payload into a time), and an address count
+only as a whole number IPv4 can hold (`_ipset_baseline`).
+
 ## Verdict
 
 `ipset_verdict <cc>...` prints why the lists are stale, nothing when they are fresh:
@@ -93,8 +102,7 @@ countries at once (a small list such as `by` can stay unchanged for weeks at a l
 country without a change history keeps it quiet. Ages are never negative.
 
 `ipset_verdict_write <cc>...` writes `<data_dir>/ipsets/freshness.json` for watchd (`watchd.md`,
-"Durable notifications"), mode 0644, through a temp file (the shell reads a fact into arithmetic only as a whole number of seconds,
-`_IPSET_FACT_JQ`: a string such as `BASH_VERSINFO[$(cmd)]` would run `cmd`):
+"Durable notifications"), mode 0644, through a temp file:
 
 ```json
 {"version": 1, "checked": "2026-11-30T03:00:41Z", "countries": ["by", "ru"], "stale": true,
@@ -138,6 +146,14 @@ freshness.json
 A set that did not exist is created in place; a build or a restore of it that fails part-way
 destroys it (`ipset restore` erases nothing it put in), and `ipset_update` keeps only a set that
 was there before its build: a half-made one is never taken for the list a country held.
+
+A dump is restored only when it is what `ipset save` writes of its set (`_ipset_dump_entries`): a
+regular file, no symlink, a `create <set> hash:net` line, then `add <set> <IPv4 address or
+network>` lines, one at least. `ipset restore` runs every line it is given, so a dump holding a
+command on another set, cut short inside a line, or empty means a rebuild instead. A build writes
+the dump through a temp file beside it (`_ipset_dump_save`), which replaces the dump only when it
+holds every entry the set holds: `ipset save` cut short by a full disk leaves the dump before it in
+place, and a symlink there is replaced, not written through.
 
 ## Long Set Names
 
@@ -185,7 +201,10 @@ Config options in `vpn-director.json` (`advanced.boot`):
 | `_ipset_baseline(facts, source, dump)` | The size check's baseline |
 | `_facts_read(cc)`, `_facts_accept(...)`, `_facts_turned_down(...)` | The facts of a country |
 | `_build_country_ipset(cc, dump_dir, list, networks)` | Create, swap, dump |
-| `_restore_from_cache(name, dump, force)` | Atomic restore from dump |
+| `_restore_from_cache(name, dump, force)` | Atomic restore from a dump `_ipset_dump_entries` takes |
+| `_ipset_dump_entries(dump, set)` | Is the dump what `ipset save` writes of the set; its entry count |
+| `_ipset_dump_save(set, dump)` | Write the dump whole through a temp file, or leave the old one |
+| `_ipset_digits(name...)` | Empty each variable that is not a whole number in digits |
 | `_try_manual_fallback(cc, dest)` | Interactive manual fallback |
 | `_ipset_now()` | The clock; `VPD_NOW` in tests |
 | `_ipset_exists(name)` | Check if ipset is loaded |

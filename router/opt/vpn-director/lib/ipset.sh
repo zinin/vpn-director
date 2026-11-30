@@ -402,6 +402,34 @@ function refuse(why) {
     failed = 1
     exit 1
 }
+function is_ipv4_address(s,    octet, i) {
+    if (split(s, octet, ".") != 4) return 0
+    for (i = 1; i <= 4; i++)
+        if (octet[i] !~ /^(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])$/) return 0
+    return 1
+}
+# An IPv6 address or network as written: groups of at most four hex digits, one "::" at most and a
+# colon at either end only as half of it, an IPv4 address only as the last group, a prefix 0-128.
+# A garbage line holding a colon - "1.2.3.4:80" - is no IPv6 line to skip.
+function is_ipv6(s,    n, part, addr, at, groups, group, last, i) {
+    n = split(s, part, "/")
+    if (n > 2 || (n == 2 && part[2] !~ /^(0|[1-9][0-9]?|1[01][0-9]|12[0-8])$/)) return 0
+    addr = part[1]
+    if (addr !~ /^[0-9A-Fa-f:.]+$/ || index(addr, ":::")) return 0
+    at = index(addr, "::")
+    if (at && index(substr(addr, at + 2), "::")) return 0
+    if (addr ~ /^:[^:]/ || addr ~ /[^:]:$/) return 0
+    groups = split(addr, group, ":")
+    if (groups < 3 || groups > 9) return 0
+    last = groups
+    if (index(addr, ".")) {
+        if (!is_ipv4_address(group[groups])) return 0
+        last = groups - 1
+    }
+    for (i = 1; i <= last; i++)
+        if (length(group[i]) > 4 || group[i] !~ /^[0-9A-Fa-f]*$/) return 0
+    return 1
+}
 {
     line = $0
     if (NR == 1 && substr(line, 1, 3) == "\357\273\277") line = substr(line, 4)
@@ -410,7 +438,7 @@ function refuse(why) {
     sub(/[ \t]+$/, "", line)
     if (line == "" || substr(line, 1, 1) == "#") next
     if (index(line, ":")) {
-        if (line !~ /^[0-9A-Fa-f:.]+(\/[0-9]+)?$/) refuse("not an IPv6 network")
+        if (!is_ipv6(line)) refuse("not an IPv6 network")
         next
     }
     n = split(line, part, "/")
@@ -692,19 +720,36 @@ ipset_facts_prune() {
 # _IPSET_FACT_JQ - jq definitions for reading facts into the shell. A time reaches bash arithmetic,
 # where a string such as "BASH_VERSINFO[$(cmd)]" would run cmd - bash evaluates an array's
 # subscript even under set -u - so only a whole number of seconds in range passes, as digits; any
-# other value is "", no time known. A text field passes only as a string.
+# other value is "", no time known. A text field passes only as a string without a control
+# character: the fields come back joined by \u001f, and one inside a text would shift the fields
+# after it, a payload into a time. Entware's jq has no regex, hence explode. The shell checks every
+# time for digits again before arithmetic (_ipset_digits).
 _IPSET_FACT_JQ='
 def epoch: if type == "number" and . >= 0 and . < 100000000000 then floor | tostring else "" end;
-def text: if type == "string" then . else "" end;
+def text: if type == "string" and (explode | all(. >= 32 and (. < 127 or . > 159)))
+          then . else "" end;
 '
+
+# _ipset_digits <name>... - empty each variable whose value is not a whole number in digits
+_ipset_digits() {
+    local name
+    for name in "$@"; do
+        [[ ${!name:-} =~ ^[0-9]+$ ]] || printf -v "$name" '%s' ""
+    done
+}
 
 # _ipset_date <epoch> - the UTC date of an epoch time, YYYY-MM-DD
 _ipset_date() {
     jq -rn --argjson t "$1" '$t | todate[0:10]'
 }
 
-# _ipset_age <now> <then> - the seconds from <then> to <now>, never negative
+# _ipset_age <now> <then> - the seconds from <then> to <now>, never negative; 0 unless both are
+# whole numbers in digits, which is all that reaches arithmetic here
 _ipset_age() {
+    if [[ ! $1 =~ ^[0-9]+$ || ! $2 =~ ^[0-9]+$ ]]; then
+        printf '0\n'
+        return 0
+    fi
     local age=$(( $1 - $2 ))
     if (( age < 0 )); then
         age=0
@@ -750,6 +795,7 @@ ipset_verdict() {
                 (if $src == "" then "" else (.sources[$src].changed | epoch) end) ]
             | join("\u001f")' <<< "$facts" 2>/dev/null) || fields=""
         IFS=$'\x1f' read -r since source accepted p_accepted p_outcome p_why changed <<< "$fields" || true
+        _ipset_digits since accepted p_accepted changed
 
         dump_time=""
         if [[ -f $dump ]]; then
@@ -891,15 +937,19 @@ _try_manual_fallback() {
 # -------------------------------------------------------------------------------------------------
 # The last list accepted from the same source; for a source that has given none, the list the set
 # holds - its recorded count, or the count of its dump for a list from before the facts. Prints
-# nothing when there is no baseline: any file with a network then passes.
+# nothing when there is no baseline: any file with a network then passes. A recorded count is one
+# only as a whole number of addresses IPv4 can hold, as it goes into arithmetic.
 # -------------------------------------------------------------------------------------------------
 _ipset_baseline() {
     local facts="$1" source="$2" dump="$3" count
-    count=$(jq -r --arg src "$source" \
-        '(.sources[$src].addresses // .addresses // empty) | numbers' <<< "$facts" 2>/dev/null) || count=""
+    count=$(jq -r --arg src "$source" '
+        (.sources[$src].addresses // .addresses // empty)
+        | select(type == "number" and . >= 0 and . <= 4294967296 and . == floor) | tostring
+        ' <<< "$facts" 2>/dev/null) || count=""
     if [[ -z $count ]]; then
         count=$(_dump_addresses "$dump" 2>/dev/null) || count=""
     fi
+    _ipset_digits count
     printf '%s\n' "$count"
 }
 
@@ -1001,6 +1051,60 @@ _ipset_fetch() {
 }
 
 # -------------------------------------------------------------------------------------------------
+# _ipset_dump_entries <dump> <set> - is <dump> what ipset save writes of the country set <set>?
+# -------------------------------------------------------------------------------------------------
+# A regular file, no symlink, whose first line creates <set> as hash:net and whose every other line
+# adds an IPv4 address or network to it, one at least. Prints the number of entries; rc 1 for
+# anything else: empty, cut short inside a line, or holding a command ipset restore would run on
+# another set.
+# -------------------------------------------------------------------------------------------------
+_ipset_dump_entries() {
+    local dump="$1" set_name="$2"
+
+    [[ -f $dump && ! -L $dump && -r $dump ]] || return 1
+    LC_ALL=C awk -v set_name="$set_name" '
+        NR == 1 {
+            if ($1 != "create" || $2 != set_name || $3 != "hash:net") { bad = 1; exit 1 }
+            next
+        }
+        {
+            if (NF != 3 || $1 != "add" || $2 != set_name) { bad = 1; exit 1 }
+            n = split($3, part, "/")
+            if (n > 2 || (n == 2 && part[2] !~ /^([1-9]|[12][0-9]|3[0-2])$/)) { bad = 1; exit 1 }
+            if (split(part[1], octet, ".") != 4) { bad = 1; exit 1 }
+            for (i = 1; i <= 4; i++)
+                if (octet[i] !~ /^(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])$/) { bad = 1; exit 1 }
+            entries++
+        }
+        END {
+            if (bad || entries < 1) exit 1
+            print entries
+        }
+    ' "$dump"
+}
+
+# -------------------------------------------------------------------------------------------------
+# _ipset_dump_save <set> <dump> - write the dump of <set> whole, or leave <dump> as it was
+# -------------------------------------------------------------------------------------------------
+# Through a temp file beside it, which replaces it only when it is a dump of <set> holding every
+# entry the set holds: a full disk cuts ipset save short. A symlink in its place is replaced, not
+# written through. Mode 0644 whatever the umask.
+# -------------------------------------------------------------------------------------------------
+_ipset_dump_save() {
+    local set_name="$1" dump="$2" tmp entries
+
+    tmp=$(mktemp "${dump%/*}/.${set_name}.dump.XXXXXX" 2>/dev/null) || return 1
+    if ipset save "$set_name" > "$tmp" 2>/dev/null &&
+        entries=$(_ipset_dump_entries "$tmp" "$set_name") &&
+        [[ $entries == "$(_ipset_count "$set_name")" ]] &&
+        chmod 644 "$tmp" && mv -f "$tmp" "$dump"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# -------------------------------------------------------------------------------------------------
 # _restore_from_cache - restore ipset from dump file
 # -------------------------------------------------------------------------------------------------
 # Returns 0 on success, 1 if restore failed or dump not found.
@@ -1012,6 +1116,13 @@ _restore_from_cache() {
 
     # If forcing update or dump missing, signal caller to rebuild
     if [[ $force -eq 1 ]] || [[ ! -f $dump ]]; then
+        return 1
+    fi
+
+    # ipset restore runs every line it is given: only what ipset save writes of this set goes to
+    # it. A dump cut short, empty, or holding a command on another set means a rebuild.
+    if ! _ipset_dump_entries "$dump" "$set_name" > /dev/null; then
+        log -l WARN "The dump of ipset '$set_name' is not one ipset save wrote of it; will rebuild"
         return 1
     fi
 
@@ -1058,7 +1169,8 @@ _restore_from_cache() {
 #   $3 - the accepted list (_ipset_fetch), a network per line
 #   $4 - its network count, for the set's size
 # Returns 0 when the set holds the list, 1 when ipset refused it (the set is left as it was).
-# A dump that cannot be saved is a WARN: the set is built, and the next boot downloads it again.
+# A dump that cannot be saved whole is a WARN: the set is built, and the dump before it stays
+# (_ipset_dump_save); without one, the next boot downloads the list again.
 # -------------------------------------------------------------------------------------------------
 _build_country_ipset() {
     local cc="$1" dump_dir="$2" cidr_list="$3" cnt="${4:-0}"
@@ -1107,9 +1219,8 @@ _build_country_ipset() {
         return 1
     fi
 
-    # Save dump
-    if ! ipset save "$set_name" > "$dump"; then
-        log -l WARN "Cannot save the dump of ipset '$set_name'; the next boot downloads it again"
+    if ! _ipset_dump_save "$set_name" "$dump"; then
+        log -l WARN "Cannot save the dump of ipset '$set_name'; the dump it had stays as it was"
     fi
 
     cnt=$(_ipset_count "$set_name")
@@ -1192,7 +1303,7 @@ _ipset_lists_status() {
     local dir checked cc facts fields source accepted changed p_outcome p_why line verdict reason
 
     dir="$(_ipset_dump_dir)"
-    checked=$(jq -r '.checked // empty' "$dir/freshness.json" 2>/dev/null) || checked=""
+    checked=$(jq -r "$_IPSET_FACT_JQ"'.checked | text' "$dir/freshness.json" 2>/dev/null) || checked=""
     printf 'Country lists (last update: %s):\n' "${checked:-never}"
 
     for cc in "$@"; do
@@ -1205,6 +1316,7 @@ _ipset_lists_status() {
                 (.sources[$p].outcome | text), (.sources[$p].why | text) ]
             | join("\u001f")' <<< "$facts" 2>/dev/null) || fields=""
         IFS=$'\x1f' read -r source accepted changed p_outcome p_why <<< "$fields" || true
+        _ipset_digits accepted changed
         if [[ -z $source || -z $accepted ]]; then
             printf '  %s  no facts yet\n' "$cc"
         else
