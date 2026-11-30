@@ -510,8 +510,9 @@ fake_downloads() {
 # ============================================================================
 
 # int_mod_awk - for the rest of the test, an awk whose "%" takes the quotient as a C int, as
-# BusyBox's did before 1.34 (L_d -= (int)(L_d / R_d) * R_d), the int saturating on ARM: what
-# Asuswrt-Merlin's BusyBox 1.25.1 does with an address of 128.0.0.0 or more taken modulo 1.
+# BusyBox's did before 1.22 (L_d -= (int)(L_d / R_d) * R_d), the int saturating on ARM: an
+# address of 128.0.0.0 or more taken modulo 1 is not 0 there. From 1.22 on, Asuswrt-Merlin's
+# 1.25.1 among them, the quotient is a long long.
 int_mod_awk() {
     local real_awk
     real_awk=$(command -v awk)

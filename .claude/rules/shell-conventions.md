@@ -525,25 +525,26 @@ repair's scans in `install.sh` and the update template are written that way, and
 (`merlin_find`) and `script_test.go` (`merlinFind`) run them under a `find` that refuses what the
 router's refuses.
 
-### BusyBox awk before 1.36: octal input, `%` through a C int, no `^`
+### BusyBox awk before 1.36 reads input with a leading zero as octal
 
-**Problem**: BusyBox 1.25.1's `awk` on Asuswrt-Merlin parts from gawk and from a newer BusyBox in
-three ways, each of which changes a number without a word:
+**Problem**: BusyBox 1.25.1's `awk` on Asuswrt-Merlin parts from gawk in ways that change a
+number without a word:
 
 - Built with `CONFIG_DESKTOP`, it reads a number with a leading zero in its input as octal (or
-  hex): `getvar_i` took every string through `my_strtod`, which hands one that starts `0<digit>`
+  hex): `getvar_i` takes every string through `my_strtod`, which hands one that starts `0<digit>`
   to `strtoull(…, 0)`. `$1 + 0` of `0167772160` is 31454320; one holding an 8 or a 9 stays
-  decimal. 1.36 kept that for constants in the program. Whether the router's build has `DESKTOP`
-  is unchecked.
-- Before 1.34, `%` takes the quotient through a C int, `a - (int)(a / b) * b`: past 2^31 the int
-  saturates on ARM, so an address of 128.0.0.0 or more modulo 1 is not 0.
+  decimal. 1.36 kept that for constants in the program. Alpine 3.5's 1.25.1 does it; whether the
+  router's build has `DESKTOP` is unchecked.
 - Built without `FEATURE_AWK_LIBM`, it refuses `^` and the math functions (`2 ^ n`).
+- `%` takes the quotient through a `long long` since 1.22. Before, it took it through a C int,
+  `a - (int)(a / b) * b`, which an address of 128.0.0.0 or more modulo 1 overflows.
 
 **Solution**: no number an awk reads begins with a zero - `_zone_count` sorts its ranges as
-fixed-width text and puts a `1` ahead of the zero padding, an offset every difference drops; `%`
-only where the quotient stays below 2^31 (`_IPSET_ZONE_AWK` checks no /32 for alignment); a power
-as a loop of doublings. `ipset_lists.bats` runs `_zone_parse` under awks that do the first two
-(`octal_input_awk`, `int_mod_awk`), and under BusyBox when the machine has one.
+fixed-width text and puts a `1` ahead of the zero padding, an offset every difference drops; a
+power as a loop of doublings; and `_IPSET_ZONE_AWK` checks no /32 for alignment, so no quotient of
+its `%` reaches 2^31. `ipset_lists.bats` runs `_zone_parse` under awks that read input as octal
+(`octal_input_awk`) and take `%` through an int (`int_mod_awk`), and under BusyBox when the machine
+has one. The real 1.25.1 is a container away: `docker run --rm -i alpine:3.5 busybox awk …`.
 
 ### jq reads number literals that are not JSON
 

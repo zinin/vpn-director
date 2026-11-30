@@ -425,9 +425,10 @@ function refuse(why) {
     }
     size = 1
     for (k = plen; k < 32; k++) size = size * 2
-    # A /32 is aligned whatever its address. BusyBox before 1.34 takes "%" through a C int
-    # quotient - L_d -= (int)(L_d / R_d) * R_d - and an address of 128.0.0.0 or more divided by 1
-    # overflows it; from size 2 on, the quotient stays below 2^31.
+    # A /32 is aligned whatever its address. BusyBox before 1.22 took "%" through a C int
+    # quotient - L_d -= (int)(L_d / R_d) * R_d - which an address of 128.0.0.0 or more divided by
+    # 1 overflows; from size 2 on, the quotient stays below 2^31. From 1.22 on, the 1.25.1 of
+    # Asuswrt-Merlin among them, it casts the quotient to long long.
     if (size > 1 && addr % size != 0) refuse("bits set past the prefix")
     print part[1] "/" plen
 }
