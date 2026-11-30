@@ -1251,3 +1251,147 @@ log_rule_changes() {
     refute_line '16896: from 192.168.1.5 iif br0 prohibit'
     assert_equal "${#lines[@]}" 3
 }
+
+# ============================================================================
+# The fuse's pairs at pref 0: what refuses a protected client once the firmware's flush of the
+# ip rule list has taken the anchor at pref 1
+# ============================================================================
+
+# hold_guards <owner> <client>... - the owner's guards as an apply holds them: per client the
+# refusal at the owner's first preference.
+hold_guards() {
+    local owner="$1" pref client
+    shift
+    pref=$(guard_owner_prefs "$owner")
+    guard_held_reset "$owner.guards"
+    for client in "$@"; do
+        guard_held_add "$owner.guards" "${pref%% *}" from "$client" iif br0 prohibit
+    done
+}
+
+# fuse_rules - the rules at pref 0 but the local one, as listed.
+fuse_rules() {
+    ip rule show | awk 'NR > 1 && /^0:/'
+}
+
+@test "guard_fuse_sync: one goto then one prohibit per client and LAN interface, after the local rule" {
+    load_guard
+    hold_guards tunnel 192.168.1.3 192.168.1.8
+    guard_fuse_sync
+    run ip rule show
+    assert_line --index 0 $'0:\tfrom all lookup local'
+    assert_line --index 1 $'0:\tfrom 192.168.1.3 iif br0 goto 1 [unresolved]'
+    assert_line --index 2 $'0:\tfrom 192.168.1.3 iif br0 prohibit'
+    assert_line --index 3 $'0:\tfrom 192.168.1.8 iif br0 goto 1 [unresolved]'
+    assert_line --index 4 $'0:\tfrom 192.168.1.8 iif br0 prohibit'
+    assert_equal "$(guard_held pairs)" $'0: from 192.168.1.3 iif br0 goto 1\n0: from 192.168.1.3 iif br0 prohibit\n0: from 192.168.1.8 iif br0 goto 1\n0: from 192.168.1.8 iif br0 prohibit'
+}
+
+@test "guard_fuse_sync: a client both owners guard gets one pair" {
+    load_guard
+    hold_guards tunnel 192.168.1.3
+    hold_guards xray 192.168.1.3
+    guard_fuse_sync
+    run fuse_rules
+    assert_output $'0:\tfrom 192.168.1.3 iif br0 goto 1 [unresolved]\n0:\tfrom 192.168.1.3 iif br0 prohibit'
+}
+
+@test "guard_fuse_sync: a half pair is rebuilt goto first" {
+    load_guard
+    hold_guards tunnel 192.168.1.3
+    local start
+    for start in P PG G; do
+        ip rule flush
+        case "$start" in
+            P)  ip rule add pref 0 from 192.168.1.3 iif br0 prohibit ;;
+            PG) ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+                ip rule add pref 0 from 192.168.1.3 iif br0 goto 1 ;;
+            G)  ip rule add pref 0 from 192.168.1.3 iif br0 goto 1 ;;
+        esac
+        ip rule add pref 1 nop
+        guard_fuse_sync
+        run fuse_rules
+        assert_output $'0:\tfrom 192.168.1.3 iif br0 goto 1\n0:\tfrom 192.168.1.3 iif br0 prohibit'
+        ip rule del pref 0 from 192.168.1.3 iif br0 goto 1
+        ip rule del pref 0 from 192.168.1.3 iif br0 prohibit
+    done
+    [ ! -e /tmp/bats_test_ip_local_deleted ]
+}
+
+@test "guard_fuse_sync: a client no owner guards any more loses its pair, goto first" {
+    load_guard
+    ip rule add pref 0 from 192.168.1.9 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.9 iif br0 prohibit
+    hold_guards tunnel 192.168.1.3
+    : > /tmp/bats_ip_calls.log
+    guard_fuse_sync
+    run fuse_rules
+    refute_output --partial '192.168.1.9'
+    run grep -n 'ip rule del pref 0 from 192.168.1.9' /tmp/bats_ip_calls.log
+    assert_line --index 0 --partial 'from 192.168.1.9 iif br0 goto 1'
+    assert_line --index 1 --partial 'from 192.168.1.9 iif br0 prohibit'
+}
+
+@test "guard_fuse_sync: a rule at pref 0 that is not the fuse's stays" {
+    load_guard
+    ip rule add pref 0 from 192.168.1.50 lookup 300
+    hold_guards tunnel 192.168.1.3
+    guard_fuse_sync
+    run ip rule show
+    assert_line $'0:\tfrom 192.168.1.50 lookup 300'
+    guard_fuse_clear
+    run ip rule show
+    assert_line $'0:\tfrom 192.168.1.50 lookup 300'
+    refute_line --partial 'from 192.168.1.3'
+    [ ! -e /tmp/bats_test_ip_local_deleted ]
+}
+
+@test "guard_fuse_sync: the other owner's record supplies its clients" {
+    load_guard
+    _guard_fuse_record_write xray.guards '16897: from 192.168.1.8 iif br0 prohibit'
+    hold_guards tunnel 192.168.1.3
+    guard_fuse_sync
+    run fuse_rules
+    assert_line --partial 'from 192.168.1.3 iif br0 goto 1'
+    assert_line --partial 'from 192.168.1.8 iif br0 goto 1'
+    assert_equal "${#lines[@]}" 4
+}
+
+@test "guard_fuse_clear: stop xray keeps a pair Tunnel Director still guards; stop tunnel takes it and the anchor" {
+    load_guard
+    _guard_fuse_record_write tunnel.guards '16895: from 192.168.1.3 iif br0 prohibit'
+    _guard_fuse_record_write xray.guards '16897: from 192.168.1.3 iif br0 prohibit'
+    ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    ip rule add pref 1 nop
+    guard_clear xray
+    run ip rule show
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 goto 1'
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 prohibit'
+    assert_line $'1:\tfrom all nop'
+    guard_clear tunnel
+    run ip rule show
+    refute_line --partial 'from 192.168.1.3'
+    refute_line $'1:\tfrom all nop'
+    run ls -A "$GUARD_STATE_DIR/fuse"
+    refute_output
+}
+
+@test "guard_fuse_sync: nothing on KeeneticOS" {
+    export VPD_PLATFORM=keenetic
+    load_guard
+    hold_guards tunnel 192.168.1.3
+    : > /tmp/bats_ip_calls.log
+    guard_fuse_sync
+    run grep 'pref 0' /tmp/bats_ip_calls.log
+    refute_output
+}
+
+# A stop only takes pairs away: one it put in without the anchor would refuse its client.
+@test "guard_fuse_clear: a stop puts no pair in" {
+    load_guard
+    hold_guards tunnel 192.168.1.5
+    guard_fuse_clear xray
+    run fuse_rules
+    refute_output
+}

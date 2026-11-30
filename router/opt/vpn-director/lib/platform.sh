@@ -36,6 +36,10 @@
 #   platform_tunnel_offload_target         mangle target that takes a flow out of the
 #                                          platform's NAT/route acceleration; nothing
 #                                          and rc 1 when none is needed
+#   platform_rule_fuse                     rc 0 when the firmware flushes the ip rule list
+#                                          (a WAN coming up) and guard.sh's fuse at pref 0 is
+#                                          to refuse the protected clients after it; prints
+#                                          nothing
 #   platform_vpn_endpoints                 firmware VPN server hosts, one per line
 #   platform_load_module <name>            load a kernel module
 #   platform_cron_add <name> <schedule> <cmd> / platform_cron_del <name>

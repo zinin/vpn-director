@@ -270,6 +270,16 @@ platform_tunnel_offload_target() {
     printf 'PPE\n'
 }
 
+# NDM rebuilds filter, mangle and nat and leaves the ip rule list alone through
+# what was measured on the KN-4521 (keenetic.md: DHCP renewals, OpenVPN
+# reconnects, the LTE modem's ping-check). A WAN cable pulled and plugged back
+# and a switch to the LTE backup are not measured, nor whether NDM adds a rule
+# without a pref - one that would then land at pref 0, ahead of NDM's own
+# policies - or holds one at pref 1 (issue #77). Off until checked.
+platform_rule_fuse() {
+    return 1
+}
+
 # Hosts the firmware's own tunnels talk to, so TPROXY never captures them:
 # each OpenVPN server (remote-endpoint-address) and each Wireguard peer's
 # current endpoint (wireguard.peer[].remote, C3). RCI hands one peer back as

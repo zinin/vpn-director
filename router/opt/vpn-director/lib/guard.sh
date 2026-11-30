@@ -33,6 +33,15 @@
 #   moment on what is a guard preference now. Nothing at 32766 or above is touched: main's rule
 #   and default's are there, and stop runs with whatever pref_base the configuration holds.
 #
+#   The fuse: Asuswrt-Merlin flushes the ip rule list when a WAN comes up ("ip rule flush" in
+#   add_multi_routes), and every rule above goes with it - the protected clients would reach main
+#   and the WAN until an apply put them back. The flush leaves the rules at pref 0, so each
+#   protected client has a pair there, "from <client> iif <lan> goto 1" then "... prohibit", and the
+#   anchor "1: from all nop" is the one rule the gotos need: while it is there they lead on through
+#   the rule list as before; once the flush took it they are unresolved, and the prohibit refuses the
+#   client. Where the platform says its firmware does not flush the list (platform_rule_fuse), none
+#   of it is written.
+#
 #   The preferences move with pref_base, mark_mask and mark_shift, and the rules at the former ones
 #   would stay for good: after a raise past the lookup range, the direct rule would send a packet
 #   that carries a tunnel's mark beside the direct bit to main, and the guards would route every
@@ -75,6 +84,14 @@
 #   guard_list <owner>         - print an owner's guards as "ip rule show" lists them
 #   guard_status <owner>       - the guards section of a status: the direct rule and the owner's
 #                                guards, listed, or counted per preference (GUARD_STATUS_BRIEF=1)
+#   guard_held_reset <part>    - forget the rules held for a part, and mark it touched
+#   guard_held_add <part> <pref> <selectors...>
+#                              - hold a rule an apply put in or found in place
+#   guard_held [<part>...]     - the rules held, "<pref>: <selectors>" per line
+#   guard_held_touched <part>  - did this process reset the part?
+#   guard_fuse_on              - is the fuse on here (platform_rule_fuse)?
+#   guard_fuse_sync            - one goto-then-prohibit pair at pref 0 per protected client
+#   guard_fuse_clear [<owner>] - the pairs a stop leaves unprotected go, the anchor with the last
 #
 # Internal functions (for testing):
 #   _guard_direct_mark()       - the direct mark as a number, direct_mark or the bit picked without
@@ -89,6 +106,11 @@
 #   _guard_record_set()        - record them
 #   _guard_record_drop()       - remove a kind's record
 #   _guard_release_former()    - delete what a kind left at the preferences its record names
+#   _guard_fuse_record*()      - the fuse's records, a file per part under GUARD_STATE_DIR/fuse
+#   _guard_fuse_clients()      - the protected clients, from the guards held or recorded
+#   _guard_fuse_seq()          - a client's rules of the fuse at pref 0, in listing order
+#   _guard_fuse_fix()          - rebuild a client's pair, goto then prohibit
+#   _guard_fuse_del()          - delete one rule of the fuse by its full selectors
 ###################################################################################################
 
 # -------------------------------------------------------------------------------------------------
@@ -119,6 +141,10 @@ _guard_direct_warned=""
 # process reset (guard_held_reset), space-separated.
 _GUARD_HELD=""
 _GUARD_HELD_TOUCHED=" "
+
+# The anchor's preference: the gotos of the fuse at pref 0 jump to it (guard_fuse_sync). The
+# firmware's flush of the rule list takes it - its pref is no 0 - and leaves the fuse.
+GUARD_ANCHOR_PREF=1
 
 # _guard_direct_mark - the direct mark as a number. direct_mark when it is set: rc 1, printing
 # nothing, for a value that is none - 0x and 1-8 hex digits, or a decimal without a leading zero,
@@ -196,6 +222,10 @@ _guard_is() {
             ;;
         guard)
             [[ " $rule " == *" iif "* && " $rule " != *" fwmark "* ]]
+            ;;
+        fuse)
+            # A rule of the fuse at pref 0: a client's goto to the anchor, or its refusal.
+            [[ $rule =~ ^from\ [^\ ]+\ iif\ [^\ ]+\ (goto\ $GUARD_ANCHOR_PREF|prohibit)$ ]]
             ;;
         *)
             return 1
@@ -330,6 +360,198 @@ _guard_record_set() {
 _guard_record_drop() {
     local file="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/$1"
     [[ ! -e $file ]] || rm -f "$file" 2>/dev/null || true
+}
+
+# _guard_fuse_dir - the directory of the fuse's records: what the minute check compares the
+# listing with (guard_fuse_check), a file per part.
+_guard_fuse_dir() {
+    printf '%s/fuse\n' "${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
+}
+
+# _guard_fuse_record <part> - print the lines of the fuse's record of <part>: nothing without one,
+# and nothing for one that is no regular file, a symlink, or another user's - a record decides when
+# root pulls the anchor and refuses every protected client.
+_guard_fuse_record() {
+    local file
+    file="$(_guard_fuse_dir)/$1"
+    [[ -f $file && ! -L $file && -O $file ]] || return 0
+    cat "$file" 2>/dev/null || true
+}
+
+# _guard_fuse_record_write <part> <lines> - make the fuse's record of <part> hold <lines>, no lines
+# removing it: through a file beside it, written under umask 077, and a rename. The directory and
+# the two above it are held to watchd's OwnedDir policy (ensure_owned_dir), as the guards' records
+# are; a refusal or a write that fails is a WARN, and the record stays as it was.
+_guard_fuse_record_write() {
+    local dir file
+    dir="$(_guard_fuse_dir)"
+    file="$dir/$1"
+    if [[ -z ${2:-} ]]; then
+        _guard_fuse_record_drop "$1"
+        return 0
+    fi
+    if ! { ensure_owned_dir "${dir%/*/*}" && ensure_owned_dir "${dir%/*}" && ensure_owned_dir "$dir"; }; then
+        log -l WARN "Fuse: cannot record $1 in $file"
+        return 0
+    fi
+    if ! { ( umask 077; printf '%s\n' "${2%$'\n'}" > "$file.new" ) && mv -f "$file.new" "$file"; } 2>/dev/null; then
+        rm -f "$file.new" 2>/dev/null || true
+        log -l WARN "Fuse: cannot record $1 in $file"
+    fi
+    return 0
+}
+
+# _guard_fuse_record_drop <part> - remove the fuse's record of <part>.
+_guard_fuse_record_drop() {
+    local file
+    file="$(_guard_fuse_dir)/$1"
+    [[ ! -e $file && ! -L $file ]] || rm -f "$file" 2>/dev/null || true
+}
+
+# _guard_fuse_clients - "<from> <iif>" per protected client and LAN interface, sorted, each once:
+# the clients the guards of either owner are written for. An owner this process applied gives the
+# guards it holds (guard_held); one it did not, the record of its guards.
+_guard_fuse_clients() {
+    local owner lines line key out=""
+    for owner in tunnel xray; do
+        if guard_held_touched "$owner.guards"; then
+            lines=$(guard_held "$owner.guards")
+        else
+            lines=$(_guard_fuse_record "$owner.guards")
+        fi
+        while IFS= read -r line; do
+            [[ -n $line ]] || continue
+            _guard_client key "${line#*: }"
+            [[ $key != " "* && $key != *" " ]] || continue
+            out+="$key"$'\n'
+        done <<< "$lines"
+    done
+    [[ -z $out ]] || printf '%s' "$out" | LC_ALL=C sort -u
+}
+
+# _guard_fuse_rule <var> <line> - set <var> to a listed rule's selectors as they compare, the
+# "[unresolved]" iproute2 appends to a goto whose target is gone dropped: a state, no selector.
+_guard_fuse_rule() {
+    local _fr_rule
+    _guard_norm _fr_rule "${2#*:}"
+    printf -v "$1" '%s' "${_fr_rule% \[unresolved\]}"
+}
+
+# _guard_fuse_seq <var> <rules> <from> <iif> - set <var> to the client's rules of the fuse at pref 0
+# in the listing <rules>, in listing order: G for its goto, P for its refusal, space-separated.
+_guard_fuse_seq() {
+    local _fs_line _fs_rule _fs_out=""
+    while IFS= read -r _fs_line; do
+        [[ $_fs_line == "0:"* ]] || continue
+        _guard_fuse_rule _fs_rule "$_fs_line"
+        case "$_fs_rule" in
+            "from $3 iif $4 goto $GUARD_ANCHOR_PREF") _fs_out+="${_fs_out:+ }G" ;;
+            "from $3 iif $4 prohibit")               _fs_out+="${_fs_out:+ }P" ;;
+        esac
+    done <<< "$2"
+    printf -v "$1" '%s' "$_fs_out"
+}
+
+# _guard_fuse_listed_clients <rules> - "<from> <iif>" of every client with a rule of the fuse at
+# pref 0 in the listing <rules>, each once.
+_guard_fuse_listed_clients() {
+    local line rule key out=""
+    while IFS= read -r line; do
+        [[ $line == "0:"* ]] || continue
+        _guard_fuse_rule rule "$line"
+        _guard_is fuse "$rule" || continue
+        _guard_client key "$rule"
+        [[ $'\n'$out == *$'\n'"$key"$'\n'* ]] || out+="$key"$'\n'
+    done <<< "$1"
+    printf '%s' "$out"
+}
+
+# _guard_fuse_drop_unwanted <wanted> <rules> - every client with a rule of the fuse in the listing
+# <rules> that <wanted> ("<from> <iif>" per line) does not name loses its rules there: its gotos
+# first, then its refusals, each copy.
+_guard_fuse_drop_unwanted() {
+    local key from iif seq w k
+    local -a l=()
+    while IFS= read -r key; do
+        [[ -n $key && $'\n'$1$'\n' != *$'\n'"$key"$'\n'* ]] || continue
+        read -r from iif <<< "$key"
+        _guard_fuse_seq seq "$2" "$from" "$iif"
+        read -ra l <<< "$seq"
+        for w in G P; do
+            for k in "${!l[@]}"; do
+                [[ ${l[k]} != "$w" ]] || _guard_fuse_del "$from" "$iif" "$w"
+            done
+        done
+    done <<< "$(_guard_fuse_listed_clients "$2")"
+}
+
+# _guard_fuse_listed_lines <rules> - the rules of the fuse at pref 0 in the listing <rules>, as
+# guard_held writes them ("0: <selectors>"), in listing order: the pairs' record.
+_guard_fuse_listed_lines() {
+    local line rule
+    while IFS= read -r line; do
+        [[ $line == "0:"* ]] || continue
+        _guard_fuse_rule rule "$line"
+        _guard_is fuse "$rule" || continue
+        printf '0: %s\n' "$rule"
+    done <<< "$1"
+}
+
+# _guard_fuse_del <from> <iif> G|P - delete one of the client's rules of the fuse at pref 0 by its
+# full selectors and action, the oldest copy: never "ip rule del pref 0" alone, which takes the
+# local rule and cuts the router off from itself.
+_guard_fuse_del() {
+    if [[ $3 == G ]]; then
+        ip rule del pref 0 from "$1" iif "$2" goto "$GUARD_ANCHOR_PREF" 2>/dev/null || true
+    else
+        ip rule del pref 0 from "$1" iif "$2" prohibit 2>/dev/null || true
+    fi
+}
+
+# _guard_fuse_fix <from> <iif> - make the client's rules at pref 0 its goto, then its refusal. The
+# kernel tries the rules of one pref in the order they went in and puts a new one after them, so a
+# pair out of order or half - the firmware's "ip rule del iif br0" takes the first rule with that
+# iif - is rebuilt from its end: a goto and a refusal go in after what is there, then what comes
+# ahead of the last goto goes, oldest first. On a kernel that keeps identical copies (4.1) no moment
+# leaves a goto that no refusal follows - one the flush would let through; on one that refuses them
+# (EEXIST) the refusal comes back right after the older one went. rc 1 when the pair is not whole.
+_guard_fuse_fix() {
+    local from="$1" iif="$2" rules seq k last=-1
+    local -a l=()
+    rules=$(ip rule show 2>/dev/null) || return 1
+    _guard_fuse_seq seq "$rules" "$from" "$iif"
+    [[ $seq != "G P" ]] || return 0
+    ip rule add pref 0 from "$from" iif "$iif" goto "$GUARD_ANCHOR_PREF" 2>/dev/null || true
+    ip rule add pref 0 from "$from" iif "$iif" prohibit 2>/dev/null || true
+    rules=$(ip rule show 2>/dev/null) || return 1
+    _guard_fuse_seq seq "$rules" "$from" "$iif"
+    read -ra l <<< "$seq"
+    for k in "${!l[@]}"; do
+        [[ ${l[k]} != G ]] || last=$k
+    done
+    for (( k = 0; k < last; k++ )); do
+        _guard_fuse_del "$from" "$iif" "${l[k]}"
+    done
+    rules=$(ip rule show 2>/dev/null) || return 1
+    _guard_fuse_seq seq "$rules" "$from" "$iif"
+    if [[ $seq == G ]]; then
+        ip rule add pref 0 from "$from" iif "$iif" prohibit 2>/dev/null || true
+        rules=$(ip rule show 2>/dev/null) || return 1
+        _guard_fuse_seq seq "$rules" "$from" "$iif"
+    fi
+    [[ $seq == "G P" ]]
+}
+
+# _guard_fuse_anchor_del <rules> - delete the anchor, every copy the listing <rules> holds:
+# "<anchor pref>: from all nop", by its preference and action, so a rule of another owner there stays.
+_guard_fuse_anchor_del() {
+    local line rule
+    while IFS= read -r line; do
+        [[ $line == "$GUARD_ANCHOR_PREF:"* ]] || continue
+        _guard_norm rule "${line#*:}"
+        [[ $rule == "from all nop" ]] || continue
+        ip rule del pref "$GUARD_ANCHOR_PREF" nop 2>/dev/null || true
+    done <<< "$1"
 }
 
 # _guard_release_former <kind> <shape> <rules> - delete the rules of <shape> (_guard_pref_clear)
@@ -843,6 +1065,9 @@ guard_clear() {
     _guard_pref_clear "$p1" "$rules" guard
     _guard_release_former "$1" guard "$rules"
     _guard_record_drop "$1"
+    # The fuse follows the guards: the pairs of the clients only this owner guarded go, and the
+    # anchor with the last of them.
+    guard_fuse_clear "$1"
     return 0
 }
 
@@ -918,5 +1143,94 @@ guard_status() {
         printf 'Pref %s: %d %s\n' "$pref" "$n" "$word"
     done
     printf '%s\n' "\"vpn-director.sh status $owner\" lists them"
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_fuse_on - is the fuse on here? rc 0 where the platform says the firmware flushes the ip rule
+# list (platform_rule_fuse): Asuswrt-Merlin. Everywhere else every guard_fuse_* function is a no-op.
+# -------------------------------------------------------------------------------------------------
+guard_fuse_on() {
+    platform_rule_fuse 2>/dev/null
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_fuse_sync - one pair of the fuse at pref 0 per protected client and LAN interface
+# -------------------------------------------------------------------------------------------------
+# The firmware's "ip rule flush" (a WAN coming up on Asuswrt-Merlin) deletes every rule the kernel
+# dumps with a priority, and it dumps none for a rule at pref 0: the flush takes every rule of ours
+# but these. Per client the guards of either owner are written for (_guard_fuse_clients):
+#
+#   0: from <client> iif <lan> goto 1      while the anchor "1: from all nop" is there, on through
+#                                          the rule list as without the fuse
+#   0: from <client> iif <lan> prohibit    once the flush took the anchor: refused
+#
+# A client no owner guards any more loses its pair, its goto first. A pair out of order or half is
+# rebuilt (_guard_fuse_fix). Every other rule at pref 0 - the local rule, one somebody added without
+# a pref - is left alone: a rule is the fuse's only in the shape _guard_is fuse names. Holds the
+# pairs in place (guard_held pairs). rc 1, with an ERROR, when a pair did not go in or the rules
+# cannot be listed.
+# -------------------------------------------------------------------------------------------------
+guard_fuse_sync() {
+    local wanted rules from iif rc=0
+    guard_fuse_on || return 0
+    guard_held_reset pairs
+    wanted=$(_guard_fuse_clients)
+    if ! rules=$(ip rule show 2>/dev/null); then
+        log -l ERROR "Fuse: cannot list the ip rules; the pairs stay as they are"
+        return 1
+    fi
+    _guard_fuse_drop_unwanted "$wanted" "$rules"
+    while read -r from iif; do
+        [[ -n $from ]] || continue
+        if _guard_fuse_fix "$from" "$iif"; then
+            guard_held_add pairs 0 from "$from" iif "$iif" goto "$GUARD_ANCHOR_PREF"
+            guard_held_add pairs 0 from "$from" iif "$iif" prohibit
+        else
+            log -l ERROR "Fuse: the pair of $from on $iif did not go in; the firmware's flush of the ip rules would let it through"
+            rc=1
+        fi
+    done <<< "$wanted"
+    return "$rc"
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_fuse_clear [<owner>] - take the fuse away from what a stop leaves unprotected
+# -------------------------------------------------------------------------------------------------
+# With an owner (its stop, through guard_clear): that owner's records go - its guards and its rules,
+# Tunnel Director's slots or Xray's rule - and the pairs follow the clients the other owner still
+# guards. Without one (a full stop): every pair. Once no pair is left, the anchor goes and every
+# record of the fuse with it. A listing that fails leaves the anchor where it is: the pairs it could
+# not see would refuse their clients without it. Returns 0.
+# -------------------------------------------------------------------------------------------------
+guard_fuse_clear() {
+    local owner="${1:-}" part rules
+    guard_fuse_on || return 0
+    if [[ -n $owner ]]; then
+        guard_held_reset "$owner.guards"
+        _guard_fuse_record_drop "$owner.guards"
+        if [[ $owner == tunnel ]]; then
+            _guard_fuse_record_drop tunnel.slots
+        else
+            _guard_fuse_record_drop xray.rule
+        fi
+    else
+        for part in tunnel xray; do
+            guard_held_reset "$part.guards"
+            _guard_fuse_record_drop "$part.guards"
+        done
+    fi
+    # Removal only: a stop puts no pair in - without the anchor a new one would refuse its client.
+    rules=$(ip rule show 2>/dev/null) || return 0
+    _guard_fuse_drop_unwanted "$(_guard_fuse_clients)" "$rules"
+    rules=$(ip rule show 2>/dev/null) || return 0
+    if [[ -n $(_guard_fuse_listed_clients "$rules") ]]; then
+        _guard_fuse_record_write pairs "$(_guard_fuse_listed_lines "$rules")"
+        return 0
+    fi
+    _guard_fuse_anchor_del "$rules"
+    for part in direct tunnel.slots tunnel.guards xray.rule xray.guards pairs off; do
+        _guard_fuse_record_drop "$part"
+    done
     return 0
 }

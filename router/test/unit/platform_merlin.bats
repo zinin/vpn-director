@@ -444,6 +444,15 @@ with_tun_addr() {
 # refute_output is the load-bearing half: a target name leaking out of this
 # platform would add a rule naming a target the Merlin kernel does not have,
 # and every apply would die on it.
+# The firmware flushes the ip rule list when a WAN comes up (add_multi_routes in rc/wan.c), and the
+# flush leaves every rule at pref 0: the fuse is on.
+@test "platform_rule_fuse: on for Asuswrt-Merlin" {
+    load_platform
+    run platform_rule_fuse
+    assert_success
+    refute_output
+}
+
 @test "platform_tunnel_offload_target: merlin has no fast path to opt out of" {
     load_platform
     run platform_tunnel_offload_target

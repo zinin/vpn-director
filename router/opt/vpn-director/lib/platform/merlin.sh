@@ -319,6 +319,17 @@ platform_tunnel_offload_target() {
     return 1
 }
 
+# The firmware flushes the ip rule list when a WAN comes up (add_multi_routes
+# in rc/wan.c: "ip rule flush", then main's and default's rules back), and
+# wanduck's failover switch does too. Every rule of VPN Director goes, and the
+# protected clients would reach main and the WAN until an apply put them back.
+# The flush leaves every rule at pref 0 - iproute2 deletes only the rules the
+# kernel dumps with a priority - so the fuse there (guard.sh) refuses them
+# meanwhile: on.
+platform_rule_fuse() {
+    return 0
+}
+
 platform_vpn_endpoints() {
     local slot addr
     for slot in 1 2 3 4 5; do
