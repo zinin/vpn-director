@@ -219,6 +219,7 @@ run_stubbed_cli() {
             echo ipset_verdict_write >> "$calls"
             IPSET_REASONS=()
             [[ -z ${IPSET_REASONS_STUB:-} ]] || IPSET_REASONS=("$IPSET_REASONS_STUB")
+            IPSET_REASONS_TOTAL="${IPSET_REASONS_TOTAL_STUB:-${#IPSET_REASONS[@]}}"
         }
         tproxy_restart_process() { echo tproxy_restart_process >> "$calls"; }
         tproxy_stop() { echo tproxy_stop >> "$calls"; }
@@ -451,6 +452,12 @@ run_stubbed_cli() {
     assert_failure
     [[ ${lines[-1]} == *"Country lists out of date: ru: unchanged at Loyalsoldier since 2026-01-16" ]]
     grep -qx tproxy_prune "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "vpn-director: update counts every reason, not only those under the cap" {
+    IPSET_REASONS_STUB="ru: no list" IPSET_REASONS_TOTAL_STUB=21 run_stubbed_cli update
+    assert_failure
+    [[ ${lines[-1]} == *"Country lists out of date: ru: no list (and 20 more)" ]]
 }
 
 @test "vpn-director: update --force and apply --force accept a list that shrank" {
@@ -1100,7 +1107,7 @@ run_cli() {
         _ensure_ipsets() { :; }
         ipset_update_all() { IPSET_NOT_UPDATED=(); IPSET_MISSING=(); }
         ipset_facts_prune() { :; }
-        ipset_verdict_write() { IPSET_REASONS=(); }
+        ipset_verdict_write() { IPSET_REASONS=(); IPSET_REASONS_TOTAL=0; }
         "cmd_$COMMAND"
     ' -- "$SCRIPTS_DIR/vpn-director.sh" "$@"
 }

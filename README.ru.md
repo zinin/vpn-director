@@ -119,7 +119,7 @@ curl -fsSL \
 
 # Опции (можно использовать с любой командой)
 /opt/vpn-director/vpn-director.sh -v status           # Подробный вывод
-/opt/vpn-director/vpn-director.sh -f apply            # Принудительное применение
+/opt/vpn-director/vpn-director.sh -f apply            # Принудительное применение; скачивает все списки стран, принимая уменьшившийся
 /opt/vpn-director/vpn-director.sh --dry-run apply     # Показать, что будет сделано
 /opt/vpn-director/vpn-director.sh --wait apply        # Ждать занятый лок до 120 с вместо пропуска
 /opt/vpn-director/vpn-director.sh --unless-stopped apply  # Пропустить, если после этого был stop (так делает watch подписки в боте)
@@ -358,6 +358,7 @@ Tunnel Director также маршрутизирует через Linux-инт�
 Что делать с причиной:
 
 - **refused: N% of its previous list** — проверьте источник; если страна действительно уменьшилась, выполните `vpn-director.sh update --force`.
+- **refused: line N: …** — источник отдаёт не список (страницу с ошибкой, новый формат); откройте адрес из журнала в браузере.
 - **not downloaded** — роутер не достаёт до raw.githubusercontent.com или cdn.jsdelivr.net.
 - **unchanged … since** — источник перестал выпускать новые сборки; посмотрите его репозиторий.
 - **not checked since** — ежедневный `update` не запускается: `vpn-director.sh cron install`.

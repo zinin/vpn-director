@@ -166,7 +166,10 @@ func TestEvaluate(t *testing.T) {
 		{"not checked, stopped", fresh, checked.Add(8 * day), true, 48 * time.Hour, State{}},
 		{"not checked, up for an hour", fresh, checked.Add(8 * day), false, time.Hour, State{}},
 		{"checked 6 days ago", fresh, checked.Add(6 * day), false, 48 * time.Hour, State{Known: true}},
-		{"checked tomorrow", fresh, checked.Add(-day), false, 48 * time.Hour, State{Known: true}},
+		// A clock behind the verdict - a boot before NTP - cannot age it: no evidence, so a "not
+		// checked" state is not flipped to fresh and back a day later.
+		{"a clock behind the verdict", fresh, checked.Add(-day), false, 48 * time.Hour, State{}},
+		{"a stale verdict and a clock behind it", stale, checked.Add(-day), false, 48 * time.Hour, State{Known: true, Stale: true, Reasons: []string{"ru: no list"}}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -90,7 +90,8 @@ countries at once (a small list such as `by` can stay unchanged for weeks at a l
 country without a change history keeps it quiet. Ages are never negative.
 
 `ipset_verdict_write <cc>...` writes `<data_dir>/ipsets/freshness.json` for watchd (`watchd.md`,
-"Durable notifications"), mode 0644, through a temp file:
+"Durable notifications"), mode 0644, through a temp file (the shell reads a fact into arithmetic only as a whole number of seconds,
+`_IPSET_FACT_JQ`: a string such as `BASH_VERSINFO[$(cmd)]` would run `cmd`):
 
 ```json
 {"version": 1, "checked": "2026-11-30T03:00:41Z", "countries": ["by", "ru"], "stale": true,

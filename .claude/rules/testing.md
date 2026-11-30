@@ -75,7 +75,7 @@ router/test/
 │   └── xrayconf.bats        # lib/xrayconf.sh
 ├── integration/             # Integration tests
 │   ├── vpn_director.bats    # Tests for vpn-director.sh CLI
-│   └── ipset_sources.bats   # Tests for IPSet download sources
+│   └── ipset_sources.bats   # Network checks of the country-list sources; opt-in, VPD_NETWORK_TESTS=1 (the weekly ipset-sources.yml)
 ├── common.bats              # Tests for lib/common.sh
 ├── firewall.bats            # Tests for lib/firewall.sh
 ├── config.bats              # Tests for lib/config.sh

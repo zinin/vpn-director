@@ -425,7 +425,10 @@ function refuse(why) {
     }
     size = 1
     for (k = plen; k < 32; k++) size = size * 2
-    if (addr % size != 0) refuse("bits set past the prefix")
+    # A /32 is aligned whatever its address. BusyBox before 1.34 takes "%" through a C int
+    # quotient - L_d -= (int)(L_d / R_d) * R_d - and an address of 128.0.0.0 or more divided by 1
+    # overflows it; from size 2 on, the quotient stays below 2^31.
+    if (size > 1 && addr % size != 0) refuse("bits set past the prefix")
     print part[1] "/" plen
 }
 '
@@ -642,7 +645,11 @@ ipset_facts_prune() {
         cc="${file##*/}"
         cc="${cc%.facts.json}"
         [[ $keep == *" $cc "* ]] && continue
-        rm -f "$file"
+        # update runs this under errexit: a facts file it cannot remove costs a WARN, not the run.
+        if ! rm -f "$file"; then
+            log -l WARN "Cannot drop the facts of country list '$cc' ($file)"
+            continue
+        fi
         log "Dropped the facts of country list '$cc': no longer required"
     done
     return 0
@@ -658,6 +665,15 @@ ipset_facts_prune() {
 # and a country without a change history keeps it from firing. An age is never negative: a clock
 # that went back counts as no time passed.
 ###################################################################################################
+
+# _IPSET_FACT_JQ - jq definitions for reading facts into the shell. A time reaches bash arithmetic,
+# where a string such as "BASH_VERSINFO[$(cmd)]" would run cmd - bash evaluates an array's
+# subscript even under set -u - so only a whole number of seconds in range passes, as digits; any
+# other value is "", no time known. A text field passes only as a string.
+_IPSET_FACT_JQ='
+def epoch: if type == "number" and . >= 0 and . < 100000000000 then floor | tostring else "" end;
+def text: if type == "string" then . else "" end;
+'
 
 # _ipset_date <epoch> - the UTC date of an epoch time, YYYY-MM-DD
 _ipset_date() {
@@ -704,16 +720,21 @@ ipset_verdict() {
         fi
 
         facts=$(_facts_read "$cc")
-        fields=$(jq -r --arg p "$IPSET_PRIMARY_SOURCE" '[
-                (.since // ""), (.source // ""), (.accepted // ""),
-                (.sources[$p].accepted // ""), (.sources[$p].outcome // ""), (.sources[$p].why // ""),
-                ((.sources[.source // ""] // {}).changed // "")
-            ] | map(tostring) | join("\u001f")' <<< "$facts") || fields=""
+        fields=$(jq -r --arg p "$IPSET_PRIMARY_SOURCE" "$_IPSET_FACT_JQ"'
+            (.source | text) as $src
+            | [ (.since | epoch), $src, (.accepted | epoch),
+                (.sources[$p].accepted | epoch), (.sources[$p].outcome | text), (.sources[$p].why | text),
+                (if $src == "" then "" else (.sources[$src].changed | epoch) end) ]
+            | join("\u001f")' <<< "$facts" 2>/dev/null) || fields=""
         IFS=$'\x1f' read -r since source accepted p_accepted p_outcome p_why changed <<< "$fields" || true
 
         dump_time=""
         if [[ -f $dump ]]; then
             dump_time=$(date -r "$dump" +%s 2>/dev/null) || dump_time=""
+        fi
+        # A dump written before the clock was set (IPSET_CLOCK_FLOOR) dates nothing.
+        if [[ ! $dump_time =~ ^[0-9]+$ ]] || (( dump_time < IPSET_CLOCK_FLOOR )); then
+            dump_time=""
         fi
         accepted_at="${accepted:-$dump_time}"
         primary_at="${p_accepted:-${since:-$dump_time}}"
@@ -753,7 +774,8 @@ ipset_verdict() {
 #   {"version": 1, "checked": "<UTC RFC 3339>", "countries": [<sorted>], "stale": <bool>,
 #    "reasons": [...]}
 # At most 16 reasons - more become the first 15 and "and <N> more" - of at most 200 characters:
-# watchd refuses a file past those bounds. Sets IPSET_REASONS to the reasons written. Returns 0:
+# watchd refuses a file past those bounds. Sets IPSET_REASONS to the reasons written and
+# IPSET_REASONS_TOTAL to how many there were before the cap. Returns 0:
 # a file that cannot be written is a WARN, and watchd keeps the state it had; while the clock reads
 # before IPSET_CLOCK_FLOOR nothing is written either.
 # -------------------------------------------------------------------------------------------------
@@ -769,6 +791,8 @@ ipset_verdict_write() {
     if [[ -n $verdict ]]; then
         mapfile -t reasons <<< "$verdict"
     fi
+    # Every reason, before the cap: the summary of update counts them all.
+    IPSET_REASONS_TOTAL=${#reasons[@]}
     if (( ${#reasons[@]} > 16 )); then
         more=$(( ${#reasons[@]} - 15 ))
         reasons=("${reasons[@]:0:15}" "and $more more")
@@ -877,6 +901,10 @@ _ipset_baseline() {
 _ipset_fetch() {
     local cc="$1" dest="$2"
     local dump facts raw parsed id template url host started now counts nets addresses base share
+    # The sources that had a URL tried in this fetch, and those recorded as skipped: a source
+    # whose every URL is on a host that did not answer is "not downloaded" too, or the verdict
+    # would read an outcome from an earlier run.
+    local tried=" " skipped=" "
 
     dump="$(_ipset_dump_dir)/$cc.dump"
     facts=$(_facts_read "$cc")
@@ -891,9 +919,14 @@ _ipset_fetch() {
         host="${host%%/*}"
         if [[ " $_IPSET_DOWN_HOSTS " == *" $host "* ]]; then
             log -l DEBUG "Skipping $url: $host did not answer earlier in this run"
+            if [[ $tried != *" $id "* && $skipped != *" $id "* ]]; then
+                skipped="$skipped$id "
+                _facts_turned_down "$cc" "$id" "not downloaded" "" "$(_ipset_now)" || true
+            fi
             continue
         fi
 
+        tried="$tried$id "
         log "Trying $id for '$cc': $url"
         started=$(_ipset_now)
         if ! download_file "$url" "$raw" "$IPSET_DOWNLOAD_TIMEOUT"; then
@@ -1133,10 +1166,12 @@ _ipset_lists_status() {
     for cc in "$@"; do
         [[ -n $cc ]] || continue
         facts=$(_facts_read "$cc")
-        fields=$(jq -r --arg p "$IPSET_PRIMARY_SOURCE" '[
-                (.source // ""), (.accepted // ""), ((.sources[.source // ""] // {}).changed // ""),
-                (.sources[$p].outcome // ""), (.sources[$p].why // "")
-            ] | map(tostring) | join("\u001f")' <<< "$facts") || fields=""
+        fields=$(jq -r --arg p "$IPSET_PRIMARY_SOURCE" "$_IPSET_FACT_JQ"'
+            (.source | text) as $src
+            | [ $src, (.accepted | epoch),
+                (if $src == "" then "" else (.sources[$src].changed | epoch) end),
+                (.sources[$p].outcome | text), (.sources[$p].why | text) ]
+            | join("\u001f")' <<< "$facts" 2>/dev/null) || fields=""
         IFS=$'\x1f' read -r source accepted changed p_outcome p_why <<< "$fields" || true
         if [[ -z $source || -z $accepted ]]; then
             printf '  %s  no facts yet\n' "$cc"

@@ -175,16 +175,19 @@ serve() {
     printf '%s\n' "$2" > "$BATS_TEST_TMPDIR/served/$(printf '%s' "$1" | sha256sum | cut -c1-16)"
 }
 
-# fake_downloads - download_file answers from serve(), logs each URL, and for a URL on HANG_HOST
-# spends 31 s of VPD_NOW and fails
+# fake_downloads - download_file answers from serve(), logs each URL, and for a URL on a host of
+# HANG_HOST (space-separated) spends 31 s of VPD_NOW and fails
 fake_downloads() {
     export VPD_NOW=$NOW
     download_file() {
         printf '%s\n' "$1" >> "$BATS_TEST_TMPDIR/downloads"
-        if [[ -n ${HANG_HOST:-} && $1 == *"://$HANG_HOST/"* ]]; then
-            VPD_NOW=$((VPD_NOW + 31))
-            return 1
-        fi
+        local host
+        for host in ${HANG_HOST:-}; do
+            if [[ $1 == *"://$host/"* ]]; then
+                VPD_NOW=$((VPD_NOW + 31))
+                return 1
+            fi
+        done
         local f
         f="$BATS_TEST_TMPDIR/served/$(printf '%s' "$1" | sha256sum | cut -c1-16)"
         [[ -f $f ]] && cp "$f" "$2"
@@ -498,4 +501,129 @@ fake_downloads() {
     assert_success
     assert_output --partial "The clock reads before 2026; the verdict of the country lists is not written"
     [ ! -e "$IPS_BDR_DIR/ipsets/freshness.json" ]
+}
+
+# ============================================================================
+# Fixes after the review of the whole branch
+# ============================================================================
+
+# int_mod_awk - for the rest of the test, an awk whose "%" takes the quotient as a C int, as
+# BusyBox's did before 1.34 (L_d -= (int)(L_d / R_d) * R_d), the int saturating on ARM: what
+# Asuswrt-Merlin's BusyBox 1.25.1 does with an address of 128.0.0.0 or more taken modulo 1.
+int_mod_awk() {
+    local real_awk
+    real_awk=$(command -v awk)
+    mkdir -p "$BATS_TEST_TMPDIR/intmod"
+    cat > "$BATS_TEST_TMPDIR/intmod/awk" <<WRAP
+#!/bin/bash
+args=()
+program_seen=0
+while [ \$# -gt 0 ]; do
+    case \$1 in
+        -v) args+=("\$1" "\$2"); shift 2 ;;
+        -*) args+=("\$1"); shift ;;
+        *)
+            if [ \$program_seen -eq 0 ]; then
+                prog=\$(printf '%s' "\$1" | sed -E 's/([A-Za-z_][A-Za-z_0-9]*(\[[^]]*\])?) % ([A-Za-z_][A-Za-z_0-9]*(\[[^]]*\])?)/int_mod(\1, \3)/g')
+                args+=("function int_mod(a, b,  q) { q = a / b; if (q >= 2147483648) q = 2147483647; else if (q < -2147483648) q = -2147483648; else q = int(q); return a - q * b }
+\$prog")
+                program_seen=1
+            else
+                args+=("\$1")
+            fi
+            shift ;;
+    esac
+done
+exec $real_awk "\${args[@]}"
+WRAP
+    chmod +x "$BATS_TEST_TMPDIR/intmod/awk"
+    PATH="$BATS_TEST_TMPDIR/intmod:$PATH"
+    hash -r
+}
+
+@test "_zone_parse: a /32 at 128.0.0.0 or above passes an awk whose % casts to int" {
+    load_ipset_module
+    int_mod_awk
+    parse '203.0.113.7\n255.255.255.254/31\n192.0.2.0/24\n'
+    assert_success
+    assert_output "3 259"
+    parse '255.255.255.255/31\n'
+    assert_failure
+    assert_output "line 1: bits set past the prefix"
+}
+
+@test "ipset_verdict and status: a facts file with no numbers where times belong runs nothing" {
+    load_ipset_module; export VPD_NOW=$NOW
+    local mark="$BATS_TEST_TMPDIR/ran"
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    # An array that exists: bash evaluates its subscript, and the command in it, even under set -u.
+    jq -n --arg x "BASH_VERSINFO[\$(touch $mark)]" '{version: 1, since: $x, source: "Loyalsoldier", accepted: $x,
+        addresses: 1024, sources: {Loyalsoldier: {hash: "aaa", changed: $x, accepted: $x,
+        addresses: 1024, outcome: "accepted", at: $x, why: ""}}}' > "$IPS_BDR_DIR/ipsets/ru.facts.json"
+    run ipset_verdict ru
+    assert_success
+    assert_output ""
+    run _ipset_lists_status ru
+    assert_success
+    [ ! -e "$mark" ]
+}
+
+@test "_ipset_fetch: a source whose hosts are all skipped is recorded as not downloaded" {
+    load_ipset_module; fake_downloads
+    export HANG_HOST="raw.githubusercontent.com cdn.jsdelivr.net"
+    _facts_accept kz Loyalsoldier aaa 512 $((NOW - DAY))
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/l1" || true
+    _ipset_fetch kz "$BATS_TEST_TMPDIR/l2" || true
+    run grep -c "kz" "$BATS_TEST_TMPDIR/downloads"
+    assert_output 0
+    run facts kz '.sources.Loyalsoldier | [.outcome, .at]'
+    assert_output "[\"not downloaded\",$((NOW + 62))]"
+}
+
+# under_errexit - run a function the way vpn-director.sh runs it: bats' run clears errexit
+under_errexit() { ( set -euo pipefail; "$@" ); }
+
+@test "ipset_facts_prune: facts it cannot remove are a WARN, not the end of the run" {
+    load_ipset_module
+    _facts_accept by Loyalsoldier bbb 1000 1767300000
+    chmod 555 "$IPS_BDR_DIR/ipsets"
+    run under_errexit ipset_facts_prune ru
+    chmod 755 "$IPS_BDR_DIR/ipsets"
+    assert_success
+    assert_output --partial "Cannot drop the facts of country list 'by'"
+    [ -e "$IPS_BDR_DIR/ipsets/by.facts.json" ]
+}
+
+@test "ipset_verdict: a dump written before the clock was set dates nothing" {
+    load_ipset_module; export VPD_NOW=$NOW
+    mkdir -p "$IPS_BDR_DIR/ipsets"
+    printf 'create us hash:net family inet hashsize 1024 maxelem 1024\nadd us 192.0.2.0/24\n' > "$IPS_BDR_DIR/ipsets/us.dump"
+    touch -d "@100000" "$IPS_BDR_DIR/ipsets/us.dump"
+    run ipset_verdict us
+    assert_success
+    assert_output ""
+}
+
+@test "ipset_verdict_write: IPSET_REASONS_TOTAL counts the reasons before the cap" {
+    load_ipset_module; export VPD_NOW=$NOW
+    ipset_verdict_write ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf
+    [ "${#IPSET_REASONS[@]}" = 16 ]
+    [ "$IPSET_REASONS_TOTAL" = 21 ]
+    ipset_verdict_write
+    [ "$IPSET_REASONS_TOTAL" = 0 ]
+}
+
+@test "_ipset_fetch: the size check takes 80% exactly and refuses less" {
+    load_ipset_module; fake_downloads
+    _facts_accept ru Loyalsoldier aaa 1280 $((NOW - DAY))
+    serve "$(source_url 1 ru)" "$(nets 4)"
+    _ipset_fetch ru "$BATS_TEST_TMPDIR/l1"
+    [ "$IPSET_FETCHED_SOURCE $IPSET_FETCHED_ADDRESSES" = "Loyalsoldier 1024" ]
+    _facts_accept by Loyalsoldier bbb 1281 $((NOW - DAY))
+    serve "$(source_url 1 by)" "$(nets 4)"
+    serve "$(source_url 2 by)" "$(nets 4)"
+    run _ipset_fetch by "$BATS_TEST_TMPDIR/l2"
+    assert_failure 1
+    run facts by '.sources.Loyalsoldier.why'
+    assert_output '"79% of its previous list"'
 }

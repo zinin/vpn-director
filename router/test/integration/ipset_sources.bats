@@ -7,6 +7,11 @@
 load '../test_helper'
 
 setup() {
+    # Opt-in: test.yml runs every file of router/test/integration on each push and pull request,
+    # and a live source or a stale upstream release must not turn those red. The weekly
+    # ipset-sources.yml sets VPD_NETWORK_TESTS=1; so does a run by hand.
+    [[ ${VPD_NETWORK_TESTS:-0} == 1 ]] ||
+        skip "network checks of the country-list sources (VPD_NETWORK_TESTS=1, ipset-sources.yml)"
     # GitHub-hosted runners drop ICMP: the ping that gated these tests skipped every one of them,
     # and the weekly job checked nothing. An HTTPS request decides instead.
     curl -sS --max-time 15 -o /dev/null https://raw.githubusercontent.com/ ||

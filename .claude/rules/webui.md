@@ -47,7 +47,7 @@ Every route below `/api/` except `POST /api/login` requires a valid token.
 | POST | `/api/logout` | Clears the cookie |
 | GET | `/api/status` | `vpn-director.sh status` |
 | POST | `/api/apply` / `/api/restart` / `/api/stop` | VPN Director control |
-| POST | `/api/ipsets/update` | `vpn-director.sh update` (`IPSET_FORCE_UPDATE=1`) |
+| POST | `/api/ipsets/update` | `vpn-director.sh update`: every country list downloaded, the verdict written, all applied; a 500 with its last line when a list was not updated or the lists are out of date, the rules applied all the same (`ipset-builder.md`) |
 | GET | `/api/ip` | External IP |
 | GET | `/api/version` | Build version and commit |
 | GET | `/api/platform` | `vpn-director.sh platform`: firmware, password file, LAN/WAN interfaces, tunnels; 503 when the script cannot answer |

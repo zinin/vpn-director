@@ -28,6 +28,7 @@ jobs:
       - name: Test IPSet sources availability
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VPD_NETWORK_TESTS: "1"
         run: bats router/test/integration/ipset_sources.bats
 
       - name: Notify on failure

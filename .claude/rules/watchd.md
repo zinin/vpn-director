@@ -426,8 +426,8 @@ characters or holding a control character, `stale` disagreeing with `reasons`) a
 invalid one is a WARN once per file. A verdict whose `checked` is more than 7 days old is stale,
 `country lists not checked since <date>: the daily update is not running` - but that rule is no
 evidence either while `/tmp/vpn-director/stopped` exists or before the router has been up for 24
-hours: a router that was off or stopped for a week says nothing on its first day back, and its
-03:00 update writes a new verdict. No evidence changes nothing. Fresh to stale, and stale as the
+hours, or while the clock reads earlier than `checked` (a boot before NTP): a router that was off
+or stopped for a week says nothing on its first day back, and its 03:00 update writes a new verdict. No evidence changes nothing. Fresh to stale, and stale as the
 first state known, publish `Country lists are out of date: <reasons joined by "; ">`; stale to
 fresh publishes `Country lists are up to date again`; the same state again publishes nothing, new
 reasons included. The state is saved with its event in the store's `country_lists` field - not in

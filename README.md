@@ -119,7 +119,7 @@ After installation, configs are located at:
 
 # Options (can be used with any command)
 /opt/vpn-director/vpn-director.sh -v status           # Verbose output
-/opt/vpn-director/vpn-director.sh -f apply            # Force reapply
+/opt/vpn-director/vpn-director.sh -f apply            # Force reapply; downloads every country list, accepting one that shrank
 /opt/vpn-director/vpn-director.sh --dry-run apply     # Show what would be done
 /opt/vpn-director/vpn-director.sh --wait apply        # Wait up to 120 s for a running instance instead of skipping
 /opt/vpn-director/vpn-director.sh --unless-stopped apply  # Skip if "stop" has run since (the bot's subscription watch)
@@ -358,6 +358,7 @@ The lists count as **out of date** when a required country has no list at all, h
 What to do about a reason:
 
 - **refused: N% of its previous list** — check the source; if the country really shrank, run `vpn-director.sh update --force`.
+- **refused: line N: …** — the source serves something that is not a list (an error page, a new format); check the URL from the log in a browser.
 - **not downloaded** — the router cannot reach raw.githubusercontent.com or cdn.jsdelivr.net.
 - **unchanged … since** — the source has stopped publishing new builds; check its repository.
 - **not checked since** — the daily `update` does not run: `vpn-director.sh cron install`.

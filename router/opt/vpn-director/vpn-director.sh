@@ -582,7 +582,7 @@ cmd_update() {
 # and 0, saying nothing, when every list came in and the verdict is fresh.
 ###################################################################################################
 _update_report() {
-    local reason summary="" more
+    local reason summary="" more total
     # One reason goes into the last line itself; several are each logged first.
     if [[ ${#IPSET_REASONS[@]} -gt 1 ]]; then
         for reason in "${IPSET_REASONS[@]}"; do
@@ -594,9 +594,11 @@ _update_report() {
         summary="Country lists not updated: ${summary%, }"
     fi
     if [[ ${#IPSET_REASONS[@]} -gt 0 ]]; then
+        # All the reasons the verdict found, the 16 it wrote being capped.
+        total="${IPSET_REASONS_TOTAL:-${#IPSET_REASONS[@]}}"
         more=""
-        if [[ ${#IPSET_REASONS[@]} -gt 1 ]]; then
-            more=" (and $(( ${#IPSET_REASONS[@]} - 1 )) more)"
+        if [[ $total -gt 1 ]]; then
+            more=" (and $(( total - 1 )) more)"
         fi
         if [[ -n $summary ]]; then
             summary="$summary; out of date: ${IPSET_REASONS[0]}$more"

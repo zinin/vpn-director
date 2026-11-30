@@ -151,13 +151,19 @@ func Load(path string) (Verdict, error) {
 
 // Evaluate turns a verdict into the state watchd publishes at now. A verdict older than
 // NotCheckedAfter means the daily update is not running, but that rule gives no evidence while VPN
-// Director is stopped or before the router has been up for BootGrace.
+// Director is stopped, before the router has been up for BootGrace, or while the clock reads
+// earlier than the verdict.
 func Evaluate(v Verdict, now time.Time, stopped bool, uptime time.Duration) State {
 	if len(v.Countries) == 0 {
 		return State{Known: true}
 	}
 	if v.Stale {
 		return State{Known: true, Stale: true, Reasons: append([]string(nil), v.Reasons...)}
+	}
+	// A clock behind the verdict - a boot before NTP - cannot age it: no evidence, or a "not
+	// checked" state would turn fresh now and stale again once the clock is right.
+	if now.Before(v.Checked) {
+		return State{}
 	}
 	if now.Sub(v.Checked) > NotCheckedAfter {
 		if stopped || uptime < BootGrace {
