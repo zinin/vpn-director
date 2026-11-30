@@ -350,6 +350,7 @@ _tunnel_rule_ensure() {
     mark_hex=$(_tunnel_mark_hex "$idx")
     table="$(vpd_tunnel_table "$tunnel" "$idx")"
     if _tunnel_rule_listed "$pref" "$mark_hex" "$table"; then
+        _tunnel_held_add "$pref" "$mark_hex" lookup "$table"
         return 0
     fi
     _tunnel_pref_make_way "$pref" "$mark_hex"
@@ -358,7 +359,18 @@ _tunnel_rule_ensure() {
         return 1
     fi
     log "Tunnel '$tunnel': re-installed the ip rule at pref $pref"
+    _tunnel_held_add "$pref" "$mark_hex" lookup "$table"
     return 0
+}
+
+# _tunnel_held_add <pref> <mark_hex> <action...> - hold a slot's rule as ip prints it (guard_held_add,
+# part tunnel.slots): "from all fwmark <mark>/<mask> <action>", the mask left out when it is all ones.
+_tunnel_held_add() {
+    local pref="$1" mark_hex="$2" fwmark
+    shift 2
+    fwmark="$mark_hex/$_tunnel_mark_mask_hex"
+    [[ $_tunnel_mark_mask_hex != 0xffffffff ]] || fwmark="$mark_hex"
+    guard_held_add tunnel.slots "$pref" from all fwmark "$fwmark" "$@"
 }
 
 # _tunnel_mark_hex <idx> - the fwmark of the tunnel in slot idx, as ip prints it
@@ -973,12 +985,14 @@ _tunnel_block_ensure() {
     [[ $tunnel != main ]] || return 0
     pref=$(_tunnel_block_pref "$idx")
     mark_hex=$(_tunnel_mark_hex "$idx")
-    _tunnel_block_listed "$pref" "$mark_hex" && return 0
-    _tunnel_pref_make_way "$pref" "$mark_hex"
-    if ! ip rule add pref "$pref" fwmark "$mark_hex/$_tunnel_mark_mask_hex" prohibit 2>/dev/null; then
-        log -l ERROR "Tunnel '$tunnel': the block rule did not go in (pref=$pref fwmark=$mark_hex); while its table has no route its clients fall through to main"
-        return 1
+    if ! _tunnel_block_listed "$pref" "$mark_hex"; then
+        _tunnel_pref_make_way "$pref" "$mark_hex"
+        if ! ip rule add pref "$pref" fwmark "$mark_hex/$_tunnel_mark_mask_hex" prohibit 2>/dev/null; then
+            log -l ERROR "Tunnel '$tunnel': the block rule did not go in (pref=$pref fwmark=$mark_hex); while its table has no route its clients fall through to main"
+            return 1
+        fi
     fi
+    _tunnel_held_add "$pref" "$mark_hex" prohibit
     return 0
 }
 
@@ -1287,6 +1301,7 @@ tunnel_clients() {
 # -------------------------------------------------------------------------------------------------
 tunnel_stop() {
     _tunnel_init
+    guard_held_reset tunnel.slots
 
     log "Stopping Tunnel Director..."
 
@@ -1399,8 +1414,10 @@ tunnel_stop() {
 # chain is in place, its client is carried.
 # -------------------------------------------------------------------------------------------------
 tunnel_apply() {
-    # Before anything else: a run never hands on what an earlier one reported.
+    # Before anything else: a run never hands on what an earlier one reported, nor holds the rules
+    # an earlier one put in (guard_held).
     TUNNEL_UNCARRIED=()
+    guard_held_reset tunnel.slots
     _tunnel_init
 
     local changes=0
@@ -1693,6 +1710,8 @@ tunnel_apply() {
                 log -l ERROR "Failed to add ip rule: pref=$pref fwmark=$mark_hex lookup=$table"
                 warnings=1
                 rule_ok=0
+            else
+                _tunnel_held_add "$pref" "$mark_hex" lookup "$table"
             fi
         fi
         # What a former pref_base left of the slot goes once the slot's own

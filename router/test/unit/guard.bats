@@ -1191,3 +1191,63 @@ log_rule_changes() {
     run grep -E '^ip rule (add|del)' /tmp/bats_ip_calls.log
     refute_output
 }
+
+# ============================================================================
+# The rules an apply holds: what the fuse's commit checks the listing against
+# ============================================================================
+
+@test "guard_held: a part's lines come back normalized, once each" {
+    load_guard
+    guard_held_reset tunnel.guards
+    guard_held_add tunnel.guards 16895 from 192.168.1.5/32 iif br0 lookup 111
+    guard_held_add tunnel.guards 16895 from 192.168.1.5/32 iif br0 lookup 111
+    guard_held_add xray.rule 200 from all fwmark 0x100/0x100 lookup 100
+    run guard_held tunnel.guards
+    assert_output "16895: from 192.168.1.5 iif br0 lookup wgc1"
+    run guard_held
+    assert_output $'16895: from 192.168.1.5 iif br0 lookup wgc1\n200: from all fwmark 0x100/0x100 lookup wan0'
+    guard_held_touched tunnel.guards
+    run guard_held_touched xray.rule
+    assert_failure
+    guard_held_reset tunnel.guards
+    run guard_held tunnel.guards
+    refute_output
+}
+
+@test "guard_direct_ensure: holds the direct rule whether it went in or was there" {
+    load_guard
+    guard_direct_ensure
+    assert_equal "$(guard_held direct)" "16894: from all fwmark 0x200/0x200 lookup main"
+    guard_direct_ensure
+    assert_equal "$(guard_held direct)" "16894: from all fwmark 0x200/0x200 lookup main"
+}
+
+@test "guard_sync: holds the list at the preference it settled on" {
+    load_guard
+    guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc1\nfrom 192.168.1.5 iif br0 prohibit'
+    assert_equal "$(guard_held tunnel.guards)" $'16895: from 192.168.1.5 iif br0 lookup wgc1\n16895: from 192.168.1.5 iif br0 prohibit'
+    # A changed list goes in at the other preference, and the first goes.
+    guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc2\nfrom 192.168.1.5 iif br0 prohibit'
+    assert_equal "$(guard_held tunnel.guards)" $'16896: from 192.168.1.5 iif br0 lookup wgc2\n16896: from 192.168.1.5 iif br0 prohibit'
+}
+
+@test "guard_sync: a refused line is not held; the old guards it kept are" {
+    load_guard
+    guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc1\nfrom 192.168.1.5 iif br0 prohibit'
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == add && $* == *"pref 16896 from 192.168.1.5 iif br0 prohibit"* ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    # Not through `run`: the held rules have to outlive the call.
+    local rc=0
+    guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc2\nfrom 192.168.1.5 iif br0 prohibit' || rc=$?
+    assert_equal "$rc" 1
+    run guard_held tunnel.guards
+    assert_line '16896: from 192.168.1.5 iif br0 lookup wgc2'
+    assert_line '16895: from 192.168.1.5 iif br0 lookup wgc1'
+    assert_line '16895: from 192.168.1.5 iif br0 prohibit'
+    refute_line '16896: from 192.168.1.5 iif br0 prohibit'
+    assert_equal "${#lines[@]}" 3
+}

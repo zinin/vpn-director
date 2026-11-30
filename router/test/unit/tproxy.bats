@@ -1704,3 +1704,24 @@ load_tproxy_module_with_clients() {
     section=$(sed -n '/^--- Guards (ip rules by source) ---$/,/^$/p' <<< "$output")
     assert_equal "$section" $'--- Guards (ip rules by source) ---\n16894:\tfrom all fwmark 0x200/0x200 lookup main\n'"$direct"$'\n16897:\tfrom 192.168.1.100 iif br0 prohibit'
 }
+
+# ============================================================================
+# The rule tproxy_apply holds, which the fuse's commit checks the listing against
+# ============================================================================
+
+@test "tproxy_apply: holds its rule at rule_pref as ip prints it" {
+    load_tproxy_module
+    # Not through `run`: the held rules have to outlive the call.
+    tproxy_apply > /dev/null
+    run guard_held xray.rule
+    assert_output '200: from all fwmark 0x100/0x100 lookup wan0'
+}
+
+@test "tproxy_apply: a soft-fail holds no rule" {
+    load_tproxy_module
+    guard_held_add xray.rule 200 from all fwmark 0x100/0x100 lookup 100
+    _tproxy_check_module() { return 1; }
+    tproxy_apply > /dev/null
+    run guard_held xray.rule
+    refute_output
+}

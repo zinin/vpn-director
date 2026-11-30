@@ -112,6 +112,14 @@ fi
 # checks the layout twice, in tproxy_apply and in tunnel_apply, and the WARN comes once per value.
 _guard_direct_warned=""
 
+# The ip rules the applies of this process put in or found in place, by part (guard_held_add):
+# "<part><TAB><pref>: <selectors>" per line, the selectors as _guard_norm writes them. The fuse's
+# commit checks them against the listing - never a listing taken after the apply, which a firmware
+# flush in the middle of it would already have thinned. _GUARD_HELD_TOUCHED names the parts this
+# process reset (guard_held_reset), space-separated.
+_GUARD_HELD=""
+_GUARD_HELD_TOUCHED=" "
+
 # _guard_direct_mark - the direct mark as a number. direct_mark when it is set: rc 1, printing
 # nothing, for a value that is none - 0x and 1-8 hex digits, or a decimal without a leading zero,
 # which bash would read as octal. Bash arithmetic on anything else ends the caller with an error of
@@ -396,6 +404,57 @@ guard_direct_mark_hex() {
 }
 
 # -------------------------------------------------------------------------------------------------
+# guard_held_reset <part> - forget the rules held for <part>, and mark it touched
+# -------------------------------------------------------------------------------------------------
+# Parts: direct, tunnel.slots, tunnel.guards, xray.rule, xray.guards, pairs. Whatever puts a part's
+# rules in resets the part first, so that the part holds what its last run put in or found in
+# place, and guard_held_touched tells a part this process ran from one it did not.
+# -------------------------------------------------------------------------------------------------
+guard_held_reset() {
+    local part="${1:-}" line kept=""
+    while IFS= read -r line; do
+        [[ -n $line && ${line%%$'\t'*} != "$part" ]] || continue
+        kept+="$line"$'\n'
+    done <<< "$_GUARD_HELD"
+    _GUARD_HELD=$kept
+    [[ $_GUARD_HELD_TOUCHED == *" $part "* ]] || _GUARD_HELD_TOUCHED+="$part "
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_held_add <part> <pref> <selectors...> - hold a rule of <part>
+# -------------------------------------------------------------------------------------------------
+# "<pref>: <selectors>", the selectors as _guard_norm writes them, once.
+# -------------------------------------------------------------------------------------------------
+guard_held_add() {
+    local part="${1:-}" pref="${2:-}" norm line
+    shift 2
+    _guard_norm norm "$*"
+    line="$part"$'\t'"$pref: $norm"
+    [[ $'\n'$_GUARD_HELD == *$'\n'"$line"$'\n'* ]] || _GUARD_HELD+="$line"$'\n'
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_held [<part>...] - the rules held for the parts, every part without an argument
+# -------------------------------------------------------------------------------------------------
+# One per line, "<pref>: <selectors>", in the order they were held.
+# -------------------------------------------------------------------------------------------------
+guard_held() {
+    local line
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        [[ $# -eq 0 || " $* " == *" ${line%%$'\t'*} "* ]] || continue
+        printf '%s\n' "${line#*$'\t'}"
+    done <<< "$_GUARD_HELD"
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_held_touched <part> - did this process reset <part> (guard_held_reset)?
+# -------------------------------------------------------------------------------------------------
+guard_held_touched() {
+    [[ $_GUARD_HELD_TOUCHED == *" ${1:-} "* ]]
+}
+
+# -------------------------------------------------------------------------------------------------
 # guard_layout_check - can the direct mark, the guard preferences and Xray's rule_pref work?
 # -------------------------------------------------------------------------------------------------
 # The direct mark is one bit of the 32-bit fwmark, outside Tunnel Director's mark field and
@@ -557,6 +616,7 @@ guard_direct_mark_moved() {
 # -------------------------------------------------------------------------------------------------
 guard_direct_ensure() {
     local pref mark rules listed want why listed_ok=1
+    guard_held_reset direct
     pref=$(guard_direct_pref)
     if ! mark=$(guard_direct_mark_hex); then
         why="advanced.tunnel_director.direct_mark '${TUN_DIR_DIRECT_MARK:-}' is no mark"
@@ -577,6 +637,7 @@ guard_direct_ensure() {
             return 1
         fi
     fi
+    guard_held_add direct "$pref" "$want"
     [[ $listed_ok -eq 1 ]] || return 0
     _guard_pref_clear "$pref" "$rules" direct "$want"
     _guard_pref_clear "$pref" "$rules" guard
@@ -656,11 +717,13 @@ guard_direct_release() {
 # -------------------------------------------------------------------------------------------------
 guard_sync() {
     local owner="${1:-}" lines="${2:-}" prefs p0 p1 rules want="" clients="" norm key line
-    local l0 l1 lo n0 n1 t o keep=""
+    local l0 l1 lo n0 n1 t o keep="" j
     local i=0 rc=0 pre0=0 pre1=0 sub0=0 sub1=0 first=0
-    local -a add=() sel=()
+    local -a add=() sel=() held_t=()
     prefs=$(guard_owner_prefs "$owner") || return 1
     read -r p0 p1 <<< "$prefs"
+    # What this sync leaves in place is what the owner's guards hold (guard_held).
+    guard_held_reset "$owner.guards"
     if ! rules=$(ip rule show 2>/dev/null); then
         log -l ERROR "Guards of $owner: cannot list the ip rules; the guards stay as they are"
         return 1
@@ -720,6 +783,10 @@ guard_sync() {
         fi
     fi
 
+    # The start of the list that is in place at t already: all of it (1.), the part 2. appends to.
+    for (( j = 0; j < i; j++ )); do
+        held_t+=("${add[j]}")
+    done
     if (( i < ${#add[@]} && t >= 32766 )); then
         log -l WARN "Guards of $owner not installed: pref $t reaches main's rule (32766)"
         rc=1
@@ -729,9 +796,14 @@ guard_sync() {
             if ! ip rule add pref "$t" "${sel[@]}" 2>/dev/null; then
                 log -l ERROR "Guard of $owner not installed at pref $t: ${sel[*]}"
                 rc=1
+            else
+                held_t+=("${add[i]}")
             fi
         done
     fi
+    for line in ${held_t[@]+"${held_t[@]}"}; do
+        guard_held_add "$owner.guards" "$t" "$line"
+    done
     if [[ $rc -ne 0 ]]; then
         while IFS= read -r norm; do
             [[ -n $norm ]] || continue
@@ -739,6 +811,9 @@ guard_sync() {
             [[ $'\n'$clients != *$'\n'"$key"$'\n'* ]] || keep+="$norm"$'\n'
         done <<< "$lo"
         _guard_pref_clear "$o" "$rules" guard "$keep"
+        while IFS= read -r norm; do
+            [[ -z $norm ]] || guard_held_add "$owner.guards" "$o" "$norm"
+        done <<< "$keep"
         return 1
     fi
     _guard_pref_clear "$o" "$rules" guard
@@ -759,6 +834,7 @@ guard_clear() {
     local prefs p0 p1 rules
     prefs=$(guard_owner_prefs "${1:-}") || return 1
     read -r p0 p1 <<< "$prefs"
+    guard_held_reset "$1.guards"
     if ! rules=$(ip rule show 2>/dev/null); then
         log -l WARN "Guards of $1: cannot list the ip rules; none removed"
         return 0

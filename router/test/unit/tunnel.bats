@@ -3992,3 +3992,43 @@ refuse_lookup_wgc9() {
     section=$(sed -n '/^--- Guards (ip rules by source) ---$/,/^$/p' <<< "$output")
     assert_equal "$section" $'--- Guards (ip rules by source) ---\n16894:\tfrom all fwmark 0x200/0x200 lookup main\n16895:\tfrom 192.168.1.5 iif br0 lookup 2000\n16895:\tfrom 192.168.1.5 iif br0 prohibit'
 }
+
+# ============================================================================
+# The rules tunnel_apply holds, which the fuse's commit checks the listing against
+# ============================================================================
+
+@test "tunnel_apply: holds the lookup and block rule of every slot, on a rebuild and on the up-to-date path" {
+    load_tunnel_module_with '{"wgc1":{"clients":["192.168.1.5"]},"wgc2":{"clients":["192.168.1.6"]}}'
+    # Not through `run`: the held rules have to outlive the call.
+    tunnel_apply > /dev/null
+    run guard_held tunnel.slots
+    assert_line '16384: from all fwmark 0x10000/0xff0000 lookup 2000'
+    assert_line '16639: from all fwmark 0x10000/0xff0000 prohibit'
+    assert_line '16385: from all fwmark 0x20000/0xff0000 lookup 2001'
+    assert_line '16640: from all fwmark 0x20000/0xff0000 prohibit'
+    assert_equal "${#lines[@]}" 4
+
+    fw_chain_exists() { return 0; }
+    marks_in_place
+    tunnel_apply > /dev/null
+    grep -q "Rules are applied and up-to-date" "$LOG_FILE"
+    run guard_held tunnel.slots
+    assert_line '16384: from all fwmark 0x10000/0xff0000 lookup 2000'
+    assert_line '16639: from all fwmark 0x10000/0xff0000 prohibit'
+    assert_line '16385: from all fwmark 0x20000/0xff0000 lookup 2001'
+    assert_line '16640: from all fwmark 0x20000/0xff0000 prohibit'
+    assert_equal "${#lines[@]}" 4
+}
+
+@test "tunnel_apply: a lookup rule the kernel refuses is not held" {
+    load_tunnel_module_with '{"wgc1":{"clients":["192.168.1.5"]}}'
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == add && " $* " == *" lookup 2000 "* ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    tunnel_apply > /dev/null
+    run guard_held tunnel.slots
+    assert_output '16639: from all fwmark 0x10000/0xff0000 prohibit'
+}
