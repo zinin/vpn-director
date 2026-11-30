@@ -1835,3 +1835,111 @@ EOF
     assert_output --partial "Xray TPROXY Status"
     refute_output --partial "Firmware Hooks"
 }
+
+# ============================================================================
+# The fuse in the CLI: full applies commit its anchor, an apply of one component
+# runs in full after the firmware's flush, a stop clears it first
+# ============================================================================
+
+# run_cli_noting <args...> - run_cli, the modules' work noted in $BATS_TEST_TMPDIR/calls instead
+# of done: tproxy_apply, tunnel_apply, the prune, the fuse's commit (rc COMMIT_RC, 0 without it)
+# and check (one rc of CHECK_RCS per call, 0 once they run out), sleep, the stops and the fuse's
+# clear. The fuse's other functions are the real ones.
+run_cli_noting() {
+    export VPD_STOPPED_FILE="${VPD_STOPPED_FILE:-$BATS_TEST_TMPDIR/stopped}"
+    export CALLS="$BATS_TEST_TMPDIR/calls"
+    run bash -c '
+        script=$1
+        shift
+        source "$script" --source-only "$@"
+        _load_modules
+        acquire_lock() { :; }
+        _ipset_boot_wait() { :; }
+        _ensure_ipsets() { :; }
+        ipset_update_all() { IPSET_NOT_UPDATED=(); IPSET_MISSING=(); }
+        ipset_facts_prune() { :; }
+        ipset_verdict_write() { IPSET_REASONS=(); IPSET_REASONS_TOTAL=0; }
+        note() { echo "$*" >> "$CALLS"; }
+        tproxy_apply() { note tproxy_apply; }
+        tunnel_apply() { note tunnel_apply; }
+        _prune_keeping() { note prune; }
+        fwsnap_save() { :; }
+        fwsnap_remove() { note fwsnap_remove; }
+        _routes_cron_sync() { :; }
+        guard_fuse_commit() { note commit; return "${COMMIT_RC:-0}"; }
+        read -ra CHECKS <<< "${CHECK_RCS:-}"
+        guard_fuse_check() {
+            local rc=${CHECKS[0]:-0}
+            note check
+            CHECKS=("${CHECKS[@]:1}")
+            return "$rc"
+        }
+        sleep() { note "sleep $*"; }
+        tproxy_stop() { note tproxy_stop; }
+        tunnel_stop() { note tunnel_stop; }
+        guard_fuse_clear() { note "fuse_clear $*"; }
+        "cmd_$COMMAND"
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$@"
+}
+
+@test "vpn-director: apply tunnel runs in full when pairs are listed and the anchor is gone" {
+    ip rule add pref 0 from 192.168.50.0/24 iif br0 goto 1
+    ip rule add pref 0 from 192.168.50.0/24 iif br0 prohibit
+    run_cli_noting apply tunnel
+    assert_success
+    assert_output --partial "The firmware flushed the ip rules (the fuse's anchor at pref 1 is gone); this apply runs in full"
+    run cat "$CALLS"
+    assert_output $'tproxy_apply\ntunnel_apply\nprune\ncommit'
+}
+
+@test "vpn-director: apply tunnel with neither pairs nor anchor applies the tunnel alone and writes no pair" {
+    run_cli_noting apply tunnel
+    assert_success
+    refute_output --partial "this apply runs in full"
+    run cat "$CALLS"
+    assert_output 'tunnel_apply'
+    run ip rule show
+    refute_line --regexp '^0:.*(goto|prohibit)'
+    refute_line --partial 'nop'
+}
+
+@test "vpn-director: a full apply commits once" {
+    run_cli_noting apply
+    assert_success
+    run cat "$CALLS"
+    assert_output $'tproxy_apply\ntunnel_apply\nprune\ncommit'
+}
+
+@test "vpn-director: a full apply repeats the routing while the commit finds the layout incomplete, three times at most" {
+    mkdir -p /tmp/tunnel_director
+    : > /tmp/tunnel_director/failover_ready
+    : > "$XRAY_TPROXY_READY"
+    COMMIT_RC=2 run_cli_noting apply
+    assert_success
+    assert_output --partial "The ip rules changed under the apply; applying the routing again (attempt 2 of 3)"
+    assert_output --partial "The fuse's anchor did not go in after 3 attempts; protected clients are refused until an apply puts it in"
+    assert_equal "$(grep -c '^tunnel_apply$' "$CALLS")" 3
+    assert_equal "$(grep -c '^commit$' "$CALLS")" 3
+    [ ! -e /tmp/tunnel_director/failover_ready ]
+    [ ! -e "$XRAY_TPROXY_READY" ]
+}
+
+@test "vpn-director: VPD_FUSE_RECHECK re-checks after the commit and applies again when the anchor went" {
+    VPD_FUSE_RECHECK=3 CHECK_RCS=1 run_cli_noting apply
+    assert_success
+    run cat "$CALLS"
+    assert_output $'tproxy_apply\ntunnel_apply\nprune\ncommit\nsleep 3\ncheck\ntproxy_apply\ntunnel_apply\nprune\ncommit'
+}
+
+@test "vpn-director: update commits the fuse after its apply" {
+    run_cli_noting update
+    run cat "$CALLS"
+    assert_output $'tproxy_apply\ntunnel_apply\nprune\ncommit'
+}
+
+@test "vpn-director: stop clears the fuse before tearing the modules down" {
+    run_cli_noting stop
+    assert_success
+    run cat "$CALLS"
+    assert_output $'fwsnap_remove\nfuse_clear \ntproxy_stop\ntunnel_stop'
+}

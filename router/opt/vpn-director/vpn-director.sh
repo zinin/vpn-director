@@ -245,6 +245,36 @@ _prune_keeping() {
 }
 
 ###################################################################################################
+# _apply_all_routing - the routing of a full apply, then the fuse's commit
+# -------------------------------------------------------------------------------------------------
+# Make before break (cmd_apply): tproxy_apply, tunnel_apply, the prune. Then the anchor of the fuse
+# goes in over the layout they put in or found in place (guard_fuse_commit). A firmware flush that
+# lands in the middle - at a WAN coming up the hooks' apply runs while the firmware starts its
+# firewall and then flushes the rule list - leaves holes the commit finds, and it answers 2: the
+# routing runs again, three times at most. After the third the protected clients stay refused, by
+# their pairs without the anchor, and the ready markers go: no protected client is carried. Returns
+# 0, as Tunnel Director's soft failures do: the watch reads the markers, not the exit status. Plain
+# calls, no "||" around the applies, for the reason spelled out in cmd_apply.
+###################################################################################################
+_apply_all_routing() {
+    local attempt rc
+    for attempt in 1 2 3; do
+        tproxy_apply
+        tunnel_apply
+        _prune_keeping "$(tunnel_uncarried)"
+        rc=0
+        guard_fuse_commit || rc=$?
+        [[ $rc -eq 2 ]] || return 0
+        if [[ $attempt -lt 3 ]]; then
+            log -l WARN "The ip rules changed under the apply; applying the routing again (attempt $((attempt + 1)) of 3)"
+        fi
+    done
+    log -l ERROR "The fuse's anchor did not go in after 3 attempts; protected clients are refused until an apply puts it in"
+    rm -f "$XRAY_TPROXY_READY" "$TUN_DIR_FAILOVER_READY"
+    return 0
+}
+
+###################################################################################################
 # --unless-stopped is for automatic callers - watchd's subscription watch. Once stop has
 # left its marker, only an apply without it turns routing back on. The commands check right after
 # taking the lock, so an apply that queued behind that stop still sees the marker it left.
@@ -363,7 +393,17 @@ cmd_apply() {
         xray|tproxy) other="${TUN_DIR_CHAIN:-TUN_DIR}" others_rules="Tunnel Director's rules" ;;
         tunnel) other="${XRAY_CHAIN:-}" others_rules="Xray's rules" ;;
     esac
-    if [[ -n $other ]] && guard_layout_moved "$other"; then
+    # The firmware's flush of the ip rule list (a WAN coming up on Asuswrt-Merlin) took the fuse's
+    # anchor and every rule of both components with it: only a full apply puts them all back, and
+    # only a full apply commits the anchor over them (_apply_all_routing).
+    local component_only=0
+    case "$COMPONENT" in
+        tunnel|xray|tproxy) component_only=1 ;;
+    esac
+    if [[ $component_only -eq 1 ]] && guard_fuse_blown; then
+        log -l WARN "The firmware flushed the ip rules (the fuse's anchor at pref $GUARD_ANCHOR_PREF is gone); this apply runs in full"
+        COMPONENT=all
+    elif [[ -n $other ]] && guard_layout_moved "$other"; then
         log -l WARN "pref_base, mark_mask or mark_shift moved the direct rule from preference $(_guard_record direct) to $(guard_direct_pref) since the last apply; $others_rules have to move with it, so this apply runs in full"
         COMPONENT=all
     elif [[ -n $other ]] && mark_in_place=$(guard_direct_mark_moved "$other"); then
@@ -409,9 +449,16 @@ cmd_apply() {
             # tunnel_apply counts them - so the order is [XRAY_TPROXY, TUN_DIR] on both
             # platforms. No call is wrapped in `||` or `if !`: that would run its whole body
             # with errexit off and let an unguarded failure inside pass as success.
-            tproxy_apply
-            tunnel_apply
-            _prune_keeping "$(tunnel_uncarried)"
+            _apply_all_routing
+            # An apply a firmware hook queued (VPD_FUSE_RECHECK, seconds): the firmware's flush
+            # can still be deleting when the commit checks, so the fuse is checked once more.
+            if [[ ${VPD_FUSE_RECHECK:-} =~ ^[1-9][0-9]{0,2}$ ]]; then
+                sleep "$VPD_FUSE_RECHECK"
+                if ! guard_fuse_check; then
+                    log -l WARN "The fuse's anchor went after the commit (a flush still deleting?); applying the routing again"
+                    _apply_all_routing
+                fi
+            fi
             _routes_cron_sync
             fwsnap_save
             ;;
@@ -422,6 +469,9 @@ cmd_apply() {
                 _ensure_ipsets $required_ipsets
             fi
             tunnel_apply
+            # With the anchor in place, the pairs follow the clients and the records the rules;
+            # without it nothing goes in (guard_fuse_settle).
+            guard_fuse_settle tunnel
             _routes_cron_sync
             fwsnap_save
             ;;
@@ -441,6 +491,7 @@ cmd_apply() {
             # runs in full, with a WARN (above).
             tproxy_apply
             _prune_keeping "$(tunnel_clients)"
+            guard_fuse_settle xray
             fwsnap_save
             ;;
         *)
@@ -477,6 +528,9 @@ cmd_stop() {
     case "$COMPONENT" in
         ""|all)
             fwsnap_remove
+            # The fuse first: its pairs, then its anchor. Left to the modules' stops, a pair
+            # whose anchor went first would refuse its client for the rest of the teardown.
+            guard_fuse_clear
             tproxy_stop
             tunnel_stop
             ;;
@@ -610,11 +664,9 @@ cmd_update() {
         return 1
     fi
 
-    # Make before break, for the reason spelled out in cmd_apply, and the
+    # Make before break, for the reason spelled out in cmd_apply, the fuse's commit, and the
     # snapshot of the rules last, as there.
-    tproxy_apply
-    tunnel_apply
-    _prune_keeping "$(tunnel_uncarried)"
+    _apply_all_routing
     _routes_cron_sync
     fwsnap_save
 
