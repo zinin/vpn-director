@@ -275,15 +275,35 @@ _merlin_drop_default() {
     ip route del default dev "$iface" table "$id" 2>/dev/null || true
 }
 
+# _merlin_lan_routes <table> - the LAN's own networks in Tunnel Director's table of a tunnel, beside
+# the route into the tunnel: main's connected routes of each LAN interface (platform_lan_ifaces). A
+# connection the router redirects to a LAN host after TUN_DIR marked it - a port forward reached
+# through the WAN address (NAT loopback), DNS Director's redirect to a LAN resolver - is routed by
+# the mark into this table, as it was into the firmware's ovpncN, a copy of main. Nothing else of
+# main comes along: a network behind the WAN is reached through exclude alone. A route that does
+# not go in costs those redirects, never the tunnel's own route.
+_merlin_lan_routes() {
+    local table="$1" iface routes dst rest
+    while IFS= read -r iface; do
+        [[ -n $iface ]] || continue
+        routes="$(ip -4 route show table main dev "$iface" proto kernel scope link 2>/dev/null)" || continue
+        while read -r dst rest; do
+            [[ $dst =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || continue
+            ip route replace "$dst" dev "$iface" table "$table" 2>/dev/null || true
+        done <<< "$routes"
+    done <<< "$(platform_lan_ifaces)"
+}
+
 # "ip route replace" into the tunnel's own table is idempotent, which tunnel.sh
 # relies on: it calls this on every apply, including those that change nothing,
 # so the default follows the interface across OpenVPN flaps once an apply runs.
 # When the firmware stops or restarts the client, the kernel deletes the route
-# with the interface, and the slot's block rule refuses its marks until then. A
-# tunnel _merlin_tunnel_routable refuses gets none: the configuration can still
-# name it, and TUN_DIR_TABLES can still hold it after its mode was switched. In
-# "No" mode a default an earlier version left in ovpncN - the table the
-# firmware routes the whole router through in that mode - goes as well.
+# with the interface, and the slot's block rule refuses its marks until then;
+# the LAN's networks stay (_merlin_lan_routes). A tunnel _merlin_tunnel_routable
+# refuses gets neither: the configuration can still name it, and TUN_DIR_TABLES
+# can still hold it after its mode was switched. In "No" mode a default an
+# earlier version left in ovpncN - the table the firmware routes the whole
+# router through in that mode - goes as well.
 platform_tunnel_route_ensure() {
     local id="${1:-}" idx="${2:-}" gateway="${3:-}" table spec
     table="$(platform_tunnel_table "$id" "$idx")" || return 1
@@ -292,6 +312,7 @@ platform_tunnel_route_ensure() {
         _merlin_drop_default "$id"
         return 1
     fi
+    _merlin_lan_routes "$table"
     spec="$(platform_tunnel_route "$id" "$gateway")" || return 1
     # shellcheck disable=SC2086
     ip route replace $spec table "$table" 2>/dev/null

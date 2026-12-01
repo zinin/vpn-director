@@ -226,7 +226,17 @@ case "$1" in
                     esac
                     [[ -n $v ]] && printf '%s\n' "$v"
                 elif [[ ${3:-} == table && -n ${4:-} ]]; then
-                    awk -F'\t' -v t="$4" '$1 == t { print $2 }' "$ROUTES_FILE" 2>/dev/null || true
+                    # The selectors after the table - dev, proto, scope - keep the routes that
+                    # carry them, as ip does; ip then leaves them out of what it prints, and the
+                    # callers read the destination alone.
+                    lines=$(awk -F'\t' -v t="$4" '$1 == t { print $2 }' "$ROUTES_FILE" 2>/dev/null || true)
+                    set -- "${@:5}"
+                    while [[ $# -ge 2 ]]; do
+                        lines=$(printf '%s\n' "$lines" | awk -v k="$1" -v v="$2" \
+                            '{ for (i = 1; i < NF; i++) if ($i == k && $(i + 1) == v) { print; next } }')
+                        shift 2
+                    done
+                    [[ -z $lines ]] || printf '%s\n' "$lines"
                 else
                     echo ""
                 fi

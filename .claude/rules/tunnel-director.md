@@ -75,7 +75,9 @@ firmware's `ovpncN` and `wgcN` are the firmware's to fill: on every start of an 
 flushes `ovpncN` and copies main into it, the default through the current WAN among it, and
 replaces that default only when the server pushes a VPN gateway (`libovpn/openvpn_control.c`); a
 WireGuard client copies main into `wgcN` as well. A lookup there followed the WAN until an apply
-put the tunnel's default back. The own table holds the route into the tunnel alone
+put the tunnel's default back. The own table holds the LAN's own networks - main's connected
+routes of each LAN interface (`_merlin_lan_routes`), which a connection DNAT sends on to a LAN host
+needs ("The kill switch") - and the route into the tunnel, and nothing else of main
 (`platform_tunnel_route`: through `tun1N` via `gateway`, else via the peer of a point-to-point
 address - `inet 10.8.0.6 peer 10.8.0.5/32`, a server's `net30` or `p2p` topology - else via the
 first host of the subnet; `dev wgcN`), and the kernel deletes it with the interface when the
@@ -210,15 +212,18 @@ excluded destination still goes direct.
 A tunnel that carries nothing refuses everything its clients send that is not excluded, private
 networks beyond the LAN that only `main` knows included: a guest network, the modem on the WAN
 side, the clients of the router's own VPN server. Every Tunnel Director table holds the route into
-its tunnel alone - an interface tunnel's, a KeeneticOS tunnel's, and Asuswrt-Merlin's since its
-tunnels route through tables of their own ("Which tunnels the platform lists") - so while such a
-tunnel is up that traffic goes into it: the networks behind the WAN (the upstream router, the
-modem), the guest networks, the clients of the router's own VPN servers, the static routes. Put such
-CIDRs in the tunnel's `exclude`. A connection DNAT sends on to a LAN host goes into the tunnel too:
-a port forward reached through the router's WAN address (NAT loopback), DNS Director's redirect to
-a LAN resolver. `TUN_DIR` (mangle PREROUTING) marks it by the address the client asked for, before
-nat PREROUTING rewrites it, and the routing takes the mark to the tunnel's table, which knows no
-LAN; only an `exclude` of the address asked for - a static WAN address - sends it to main. Both wizards (`configure.sh`,
+its tunnel and nothing behind the WAN - an interface tunnel's and a KeeneticOS tunnel's the default
+alone, an Asuswrt-Merlin firmware tunnel's the LAN's own networks beside it, since its tunnels route
+through tables of their own ("Which tunnels the platform lists") - so while such a tunnel is up that
+traffic goes into it: the networks behind the WAN (the upstream router, the modem), the guest
+networks, the clients of the router's own VPN servers, the static routes. Put such CIDRs in the
+tunnel's `exclude`. A connection DNAT sends on to a LAN host - a port forward reached through the
+router's WAN address (NAT loopback), DNS Director's redirect to a LAN resolver - is marked by
+`TUN_DIR` (mangle PREROUTING) for the address the client asked for, before nat PREROUTING rewrites
+it, and the routing takes the mark to the tunnel's table: a Merlin firmware tunnel's knows the LAN
+and delivers it, as the firmware's `ovpncN` did; through a KeeneticOS tunnel or an interface tunnel
+it goes into the tunnel, and only an `exclude` of the address asked for - a static WAN address -
+sends it to main. Both wizards (`configure.sh`,
 the bot's `/configure`) keep the addresses and CIDRs of every tunnel they give clients - each entry
 with a `.`, `:` or `/` - and set only its countries.
 

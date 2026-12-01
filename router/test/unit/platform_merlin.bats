@@ -323,6 +323,30 @@ with_tun_addr() {
     grep -q 'ip route replace default dev wgc1 table 2000' /tmp/bats_ip_calls.log
 }
 
+# A connection the router redirects to a LAN host after TUN_DIR marked it - a port forward reached
+# through the WAN address (NAT loopback), DNS Director's redirect to a LAN resolver - is routed by
+# the mark into the tunnel's own table. The firmware's ovpncN, a copy of main, held the LAN's
+# network; ours holds it too, and nothing else of main: a network behind the WAN stays out.
+@test "platform_tunnel_route_ensure: the LAN's networks go into the tunnel's own table, nothing else of main" {
+    load_platform
+    with_tun_addr "tun12 10.74.150.53/24"
+    ip route add 192.168.50.0/24 dev br0 proto kernel scope link table main
+    ip route add 10.99.0.0/24 dev eth0 proto kernel scope link table main
+    ip route add default via 10.99.0.1 dev eth0 table main
+    run platform_tunnel_route_ensure ovpnc2 1
+    assert_success
+    run ip route show table 2001
+    assert_line '192.168.50.0/24 dev br0'
+    assert_line 'default via 10.74.150.1 dev tun12'
+    refute_line --partial 'eth0'
+    run platform_tunnel_route_ensure wgc1 0
+    assert_success
+    run ip route show table 2000
+    assert_line '192.168.50.0/24 dev br0'
+    assert_line 'default dev wgc1'
+    refute_line --partial 'eth0'
+}
+
 @test "platform_tunnel_route_ensure: the default goes into the tunnel's own table, never into ovpncN" {
     load_platform
     with_tun_addr "tun12 10.74.150.53/24"
