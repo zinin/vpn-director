@@ -168,6 +168,20 @@ load '../test_helper'
     assert_success
 }
 
+# "ip rule del pref N" deletes a rule at N, whoever owns it: at 0 the local rule - every packet to
+# the router - and at 1 the fuse's anchor. stop runs with whatever pref_base the config holds, and
+# guard_layout_check, which refuses such a base, comes only with an apply.
+@test "tunnel_stop: a pref_base of 0 deletes nothing at pref 0 or 1 by preference alone" {
+    load_tunnel_module_with '{}'
+    export TUN_DIR_PREF_BASE=0
+    : > /tmp/bats_ip_calls.log
+    run tunnel_stop
+    assert_success
+    [ ! -e /tmp/bats_test_ip_local_deleted ]
+    run grep -xE 'ip rule del pref (0|1)' /tmp/bats_ip_calls.log
+    refute_output
+}
+
 @test "tunnel_stop: removes single TUN_DIR chain" {
     load_tunnel_module
     run tunnel_stop

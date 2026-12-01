@@ -161,7 +161,8 @@ Left open:
   anchor over a rule list with holes, through which a protected client's packets reach main and the
   WAN until that recheck or the minute check pulls the anchor. The firmware's `ip rule del iif br0`
   takes the first rule with that iif, the goto of the first pair: its client is refused until the
-  minute check rebuilds the pair. Where the fuse is off - KeeneticOS until issue #77 is checked,
+  minute check's full apply rebuilds the pair, and a pair it took whole comes back the same way.
+  Where the fuse is off - KeeneticOS until issue #77 is checked,
   and while another owner's rule holds pref 1 - a flush of the list would leave the protected
   clients without their rules until the next apply, as before the fuse.
 - A firewall rebuild of the firmware (Merlin's `iptables -t mangle -F` on a firewall start, an NDM

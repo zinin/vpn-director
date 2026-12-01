@@ -1627,6 +1627,144 @@ fuse_layout() {
     assert_line --partial "Fuse: off - "
 }
 
+# The firmware's "ip rule del iif br0" deleting both rules of the only pair, and the minute check
+# that pulled the anchor over the first: no pair and no anchor listed, the pairs on record. Read as
+# nothing to do, the router stayed without a fuse until some full apply.
+@test "guard_fuse_check: the pairs on record gone with the anchor ask for a full apply" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    ip rule del pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule del pref 0 from 192.168.1.3 iif br0 prohibit
+    ip rule del pref 1 nop
+    run guard_fuse_check
+    assert_failure
+    run guard_fuse_blown
+    assert_success
+    run guard_fuse_status
+    assert_line "Fuse: blown - the anchor at pref 1 and the pairs on record are gone; the next full apply puts them back"
+}
+
+# The minute check looks without the lock first, and a look deletes nothing.
+@test "guard_fuse_check --look: a recorded rule gone is rc 1, and the anchor stays" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    ip rule del pref 0 from 192.168.1.3 iif br0 goto 1
+    run guard_fuse_check --look
+    assert_failure
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+}
+
+# A Tunnel Director rebuild whose swap did not finish syncs no guard, an apply of Xray alone puts
+# in no direct rule of its own: a part this process did not touch is not its to rewrite, and the
+# record of the last commit stays the only word on it.
+@test "guard_fuse_commit and guard_fuse_settle: a part this process did not touch keeps its record" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    # A new process: nothing held, nothing touched.
+    _GUARD_HELD=""
+    _GUARD_HELD_TOUCHED=" "
+    guard_direct_ensure
+    guard_sync xray "from 192.168.1.9 iif br0 prohibit"
+    guard_fuse_commit
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/tunnel.guards")" '16895: from 192.168.1.3 iif br0 prohibit'
+    run fuse_rules
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 goto 1'
+    assert_line $'0:\tfrom 192.168.1.9 iif br0 goto 1'
+
+    _GUARD_HELD=""
+    _GUARD_HELD_TOUCHED=" "
+    guard_sync xray "from 192.168.1.9 iif br0 prohibit"
+    guard_fuse_settle xray
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/direct")" '16894: from all fwmark 0x200/0x200 lookup main'
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/tunnel.guards")" '16895: from 192.168.1.3 iif br0 prohibit'
+}
+
+# A full apply whose commit did not go through: the pairs refuse the protected clients, as its
+# ERROR says, until an apply commits the anchor again.
+@test "guard_fuse_withdraw: the anchor goes, the pairs stay" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    guard_fuse_withdraw
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 goto 1 [unresolved]'
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 prohibit'
+    platform_rule_fuse() { return 1; }
+    ip rule add pref 1 nop
+    guard_fuse_withdraw
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+}
+
+# The commit's last listing, after the anchor went in, failing: nothing says the layout is whole,
+# and the anchor goes again - the side that leaks nothing; the apply tries anew.
+@test "guard_fuse_commit: a listing that fails after the anchor went in takes the anchor out, rc 2" {
+    load_guard
+    fuse_layout 192.168.1.3
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == show && -e "$BATS_TEST_TMPDIR/anchor_in" ]]; then
+            return 1
+        fi
+        command ip "$@" || return
+        [[ $* != "rule add pref 1 nop" ]] || : > "$BATS_TEST_TMPDIR/anchor_in"
+    }
+    local rc=0
+    guard_fuse_commit || rc=$?
+    assert_equal "$rc" 2
+    unset -f ip
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+}
+
+# Kernel 4.1, the owner's, keeps a second identical rule where newer kernels refuse it (EEXIST);
+# the ip mock refuses it unless BATS_IP_KEEP_DUPLICATES=1. Once the flush took the anchor every goto
+# is skipped, and only a prohibit among the client's rules refuses it: from a state that had one, no
+# step of the rebuild may leave a goto without one.
+@test "_guard_fuse_fix: on a kernel that keeps duplicates no step leaves a goto without a prohibit" {
+    load_guard
+    export BATS_IP_KEEP_DUPLICATES=1
+    local start rule seq valid
+    for start in "P" "G" "P G" "G G P P" "G P G" "P P G" "G P P" "P G G"; do
+        rm -f /tmp/bats_test_ip_rules "$BATS_TEST_TMPDIR/broken"
+        for rule in $start; do
+            if [[ $rule == G ]]; then
+                ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+            else
+                ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+            fi
+        done
+        _guard_fuse_seq seq "$(ip rule show)" 192.168.1.3 br0
+        assert_equal "$seq" "$start"
+        valid=1
+        [[ $seq != *G* || $seq == *P* ]] || valid=0
+        echo "$valid" > "$BATS_TEST_TMPDIR/valid"
+        ip() {
+            command ip "$@" || return
+            [[ ${1:-} == rule && ( ${2:-} == add || ${2:-} == del ) ]] || return 0
+            local s ok=1
+            _guard_fuse_seq s "$(command ip rule show)" 192.168.1.3 br0
+            [[ $s != *G* || $s == *P* ]] || ok=0
+            if (( ok == 0 )) && [[ $(cat "$BATS_TEST_TMPDIR/valid") == 1 ]]; then
+                echo "$start -> $s" >> "$BATS_TEST_TMPDIR/broken"
+            fi
+            echo "$ok" > "$BATS_TEST_TMPDIR/valid"
+        }
+        _guard_fuse_fix 192.168.1.3 br0
+        unset -f ip
+        _guard_fuse_seq seq "$(ip rule show)" 192.168.1.3 br0
+        assert_equal "$seq" "G P"
+        if [[ -e $BATS_TEST_TMPDIR/broken ]]; then
+            cat "$BATS_TEST_TMPDIR/broken"
+            false
+        fi
+    done
+}
+
 @test "guard_layout_check: refuses a pref_base or a rule_pref of 1 or less" {
     load_guard
     TUN_DIR_PREF_BASE=1

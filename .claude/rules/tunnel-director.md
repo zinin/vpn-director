@@ -187,9 +187,9 @@ Deleting an interface takes its route along. Each apply records the interface tu
 an apply schedules while one exists - or a firmware tunnel's route on record (`TUN_DIR_ROUTES`), or
 the fuse's pairs ("The fuse"; `_routes_cron_wanted`) - runs `vpn-director.sh ensure-routes` every
 minute: an interface of either record that is UP with no default in its table
-(`vpd_routes_missing`), or a fuse that needs a full apply (`guard_fuse_check`), makes it run
-`apply tunnel`, in full while the fuse is blown (no config, no jq on a minute with nothing missing;
-nothing once `stop` has run). The interface's own init script can
+(`vpd_routes_missing`) makes it run `apply tunnel`, and a fuse that needs a full apply
+(`guard_fuse_check`) a full apply - under the lock, or in a later minute while another command
+holds it (no config, no jq on a minute with nothing missing; nothing once `stop` has run). The interface's own init script can
 run `vpn-director.sh --unless-stopped --wait apply tunnel` after bringing it up - in the background,
 its own lock descriptors closed - to make it seconds instead of a minute.
 
@@ -214,7 +214,11 @@ its tunnel alone - an interface tunnel's, a KeeneticOS tunnel's, and Asuswrt-Mer
 tunnels route through tables of their own ("Which tunnels the platform lists") - so while such a
 tunnel is up that traffic goes into it: the networks behind the WAN (the upstream router, the
 modem), the guest networks, the clients of the router's own VPN servers, the static routes. Put such
-CIDRs in the tunnel's `exclude`. Both wizards (`configure.sh`,
+CIDRs in the tunnel's `exclude`. A connection DNAT sends on to a LAN host goes into the tunnel too:
+a port forward reached through the router's WAN address (NAT loopback), DNS Director's redirect to
+a LAN resolver. `TUN_DIR` (mangle PREROUTING) marks it by the address the client asked for, before
+nat PREROUTING rewrites it, and the routing takes the mark to the tunnel's table, which knows no
+LAN; only an `exclude` of the address asked for - a static WAN address - sends it to main. Both wizards (`configure.sh`,
 the bot's `/configure`) keep the addresses and CIDRs of every tunnel they give clients - each entry
 with a `.`, `:` or `/` - and set only its countries.
 
@@ -306,11 +310,13 @@ commits the anchor again. The local rule comes first at pref 0, so traffic to th
 answered, and an unprotected device meets no rule of the fuse. A client both owners guard gets one
 pair.
 
-- **Order.** A goto that no `prohibit` follows lets its client through once the anchor is gone. A
-  pair goes in goto first, and one found out of order or half - the firmware's `ip rule del iif
-  br0` takes the first rule with that iif, a goto among them - is rebuilt so that no moment leaves a
-  goto without its `prohibit` after it (`_guard_fuse_fix`); a `prohibit` without its goto refuses
-  the client for the moment of the rebuild.
+- **Order.** Once the anchor is gone every goto is skipped, and only a `prohibit` among the
+  client's rules refuses it: a goto alone lets its client through. A pair goes in goto first, and
+  one found out of order or half - the firmware's `ip rule del iif br0` takes the first rule with
+  that iif, a goto among them - is rebuilt from its end so that no moment leaves the gotos without
+  a `prohibit` (`_guard_fuse_fix`), on kernel 4.1, which keeps identical copies, as on one that
+  refuses them; a `prohibit` ahead of the goto refuses the client while the anchor stands, for the
+  moment of the rebuild.
 - **Never pref 0 by preference alone.** Every delete at pref 0 names the rule's selectors and its
   action (`_guard_fuse_del`); the local rule and every rule of another shape there stay.
 - **The commit** (`guard_fuse_commit`, the end of every full apply, `_apply_all_routing`). The
@@ -320,23 +326,29 @@ pair.
   block rules - `tunnel.guards`, `xray.rule`, `xray.guards`), and the commit lists the rules: every
   one held there, it syncs the pairs (`guard_fuse_sync`), adds the anchor and lists the rules once
   more. Anything missing either time takes the anchor out and returns 2, and the apply runs the
-  routing again, three times in all. After the third, the pairs refuse the protected clients,
-  `failover_ready` and Xray's ready marker are withdrawn, and an ERROR says so; the apply returns 0,
-  and the next one - the minute check's among them - tries again. An apply a firmware hook queued
+  routing again, three times in all. After the third the anchor goes, one an earlier commit left
+  included (`guard_fuse_withdraw`), and the pairs refuse the protected clients; `failover_ready` and
+  Xray's ready marker are withdrawn, and an ERROR says so. The apply returns 0, and the next one -
+  the minute check's among them - tries again. An apply a firmware hook queued
   (`VPD_FUSE_RECHECK=3`) checks the fuse once more 3 s after its commit (`guard_fuse_check`), for a
   flush that was still deleting, and runs the routing again when it finds it blown.
 - **Pairs only with the anchor.** An apply of one component never commits. With the anchor in
   place it syncs the pairs - a client `apply tunnel` adds is fused at once - and checks its own
   parts and the pairs: one missing pulls the anchor, with a WARN (`guard_fuse_settle`). One that
-  finds pairs listed and no anchor runs in full instead, with a WARN, as the flush took the other
-  component's rules too (`guard_fuse_blown`, `cmd_apply`). One that finds neither applies alone and
-  puts in no pair: a pair without the anchor would refuse its client.
-- **Records.** The commit and the settle write each part as `ip rule show` prints it
-  (`$GUARD_STATE_DIR/fuse/<part>`, held to the same `OwnedDir` policy as the guards' records). The
-  minute check reads them without the config or jq (`guard_fuse_check`): pairs listed and no
-  anchor, or the anchor listed while a rule on record is gone - which pulls the anchor first, so
-  that the clients are refused rather than routed through the hole - make `ensure-routes` apply, in
-  full.
+  finds no anchor while pairs are listed - the flush took the other component's rules too - or on
+  record - the firmware's deletes by selector took them - runs in full instead, with a WARN
+  (`guard_fuse_blown`, `cmd_apply`). One that finds neither applies alone and puts in no pair: a
+  pair without the anchor would refuse its client.
+- **Records.** The commit and the settle write each part this process touched as `ip rule show`
+  prints it (`$GUARD_STATE_DIR/fuse/<part>`, held to the same `OwnedDir` policy as the guards'
+  records); a part it did not touch - a rebuild whose swap did not finish syncs no guard - keeps
+  the record of the last commit, which is then the only word on its clients. The minute check
+  reads them without the config or jq (`guard_fuse_check`): no anchor while pairs are listed or on
+  record, or the anchor listed while a rule on record is gone - which pulls the anchor first, so
+  that the clients are refused rather than routed through the hole - make `ensure-routes` apply in
+  full. It looks without the lock (`--look`, which deletes nothing) and does the work under it,
+  after a second look: a stop or an apply that holds the lock may be moving the very rules the
+  records name, and the work waits for a minute in which the lock is free.
 - **Pref 1 is ours.** Another owner's rule at pref 1 would resolve the gotos after a flush and let
   the clients through. While one is there the fuse is off: a full apply removes every pair and our
   anchor, names the rule in an ERROR and keeps it in the record `off`, and the minute check leaves
@@ -345,7 +357,8 @@ pair.
   stop (`guard_clear`) removes the pairs of the clients only it guards, and the anchor goes with the
   last pair. A stop puts no pair in.
 - **Status.** `status` says `Fuse: on (<N> pairs)`, `Fuse: blown - ...` while pairs are listed
-  without the anchor, or `Fuse: off - <why>` (the platform, a rule at pref 1), and names every rule
+  without the anchor or the pairs on record are gone with it, or `Fuse: off - <why>` (the
+  platform, a rule at pref 1), and names every rule
   at pref 0 that is neither the local rule nor the fuse's: a rule added without a pref lands there
   once a rule of ours does (`fib_default_rule_pref`). `status tunnel` and `status xray` list their
   clients' pairs.

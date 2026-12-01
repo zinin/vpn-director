@@ -315,7 +315,8 @@ left", as `tunnel_stop` does for its ranges, would empty pref 0 entirely.
 **Solution**: every delete at pref 0 names the rule whole - `ip rule del pref 0 from <client> iif
 <lan> goto 1`, `... prohibit` (`_guard_fuse_del`) - and only a rule of the fuse's shape
 (`_guard_is fuse`) is ever deleted there. `guard_layout_check` refuses a `pref_base` or a
-`rule_pref` at or below 1, so no range of ours reaches pref 0 or the anchor. The firmware deletes
+`rule_pref` at or below 1, so no range of ours reaches pref 0 or the anchor, and `tunnel_stop`,
+which runs with whatever `pref_base` the config holds, skips both. The firmware deletes
 some rules by selector alone too: `ip rule del iif <bridge>` (`sdn.c`, `vpnc_fusion.c`) takes the
 first rule with that `iif`, the goto of the first pair of the fuse; the minute check rebuilds it
 (`guard_fuse_check`, `_guard_fuse_fix`).
@@ -323,8 +324,8 @@ first rule with that `iif`, the goto of the first pair of the fuse; the minute c
 ### A rule added without a pref lands at 0 once one of ours is there
 
 **Problem**: the kernel picks a pref only when none is given (`fib_default_rule_pref`): the pref
-of the second rule in the list less one, or 0 when that rule is at 0. Normally that is 32765,
-under main's rule; once the fuse has put a rule at pref 0, the second rule is ours, and any
+of the second rule in the list less one - 32765 with main's rule second, 199 with Xray's at 200 -
+or 0 when that rule is at 0. Once the fuse has put a rule at pref 0, the second rule is ours, and any
 `ip rule add` without a pref - by an add-on, a script of the owner's - lands at pref 0, ahead of
 every rule but the local one and the fuse (rules of one pref are tried in the order they went in,
 a new one after them).

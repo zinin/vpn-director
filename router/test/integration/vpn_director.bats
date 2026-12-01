@@ -152,6 +152,61 @@ setup() {
     refute_output --partial 'Pref 16897'
 }
 
+# The fuse end to end, on the real modules and the stateful mocks: the full apply's commit finds
+# every rule it held in the listing as the ip mock prints it, and puts the anchor in; the firmware's
+# flush blows it; the minute check's full apply mends it.
+@test "vpn-director: the fuse end to end - a full apply commits it, a flush blows it, ensure-routes mends it" {
+    use_stateful_iptables
+    use_stateful_ipset
+    run_cli apply
+    assert_success
+    refute_output --partial "The ip rules changed under the apply"
+    run ip rule show
+    assert_line $'0:\tfrom 192.168.50.0/24 iif br0 goto 1'
+    assert_line $'0:\tfrom 192.168.1.100 iif br0 goto 1'
+    assert_line $'1:\tfrom all nop'
+    [ -s "$GUARD_STATE_DIR/fuse/pairs" ]
+    [ -s "$GUARD_STATE_DIR/fuse/xray.rule" ]
+    [ -s "$GUARD_STATE_DIR/fuse/tunnel.slots" ]
+
+    ip rule flush
+    run_cli status
+    assert_output --partial "Fuse: blown - the anchor at pref 1 is gone"
+
+    run_cli ensure-routes
+    assert_success
+    assert_output --partial "The fuse's anchor is gone (a firmware flush?); applying"
+    refute_output --partial "The ip rules changed under the apply"
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+    assert_line $'16894:\tfrom all fwmark 0x200/0x200 lookup main'
+    run_cli status
+    assert_output --partial "Fuse: on (2 pairs)"
+}
+
+# The spec's case: "stop tunnel" leaves Xray's clients their fuse, and the minute check reads the
+# anchor that stays as no flush - no apply brings Tunnel Director back.
+@test "vpn-director: stop tunnel, then the minute check - Xray's fuse stays, Tunnel Director stays stopped" {
+    use_stateful_iptables
+    use_stateful_ipset
+    run_cli apply
+    assert_success
+    run_cli stop tunnel
+    assert_success
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+    assert_line $'0:\tfrom 192.168.1.100 iif br0 goto 1'
+    refute_line --partial 'from 192.168.50.0/24 iif br0'
+
+    run_cli ensure-routes
+    assert_success
+    refute_output --partial "applying"
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+}
+
 # ============================================================================
 # apply command tests
 # ============================================================================
@@ -1187,7 +1242,7 @@ run_cli() {
         ipset_update_all() { IPSET_NOT_UPDATED=(); IPSET_MISSING=(); }
         ipset_facts_prune() { :; }
         ipset_verdict_write() { IPSET_REASONS=(); IPSET_REASONS_TOTAL=0; }
-        "cmd_$COMMAND"
+        "cmd_${COMMAND//-/_}"
     ' -- "$SCRIPTS_DIR/vpn-director.sh" "$@"
 }
 
@@ -1903,6 +1958,30 @@ run_cli_noting() {
     refute_line --partial 'nop'
 }
 
+@test "vpn-director: apply tunnel runs in full when the pairs on record went with the anchor" {
+    mkdir -p "$GUARD_STATE_DIR/fuse"
+    printf '0: from 192.168.50.0/24 iif br0 goto 1\n0: from 192.168.50.0/24 iif br0 prohibit\n' > "$GUARD_STATE_DIR/fuse/pairs"
+    run_cli_noting apply tunnel
+    assert_success
+    assert_output --partial "this apply runs in full"
+    run cat "$CALLS"
+    assert_output $'tproxy_apply\ntunnel_apply\nprune\ncommit'
+}
+
+# The spec's choice for a commit that does not go through: the pairs refuse the protected clients,
+# as the ERROR says - an anchor an earlier commit left would let them through rules with holes.
+@test "vpn-director: a commit that never goes through takes the anchor out, the pairs left refusing" {
+    ip rule add pref 0 from 192.168.1.100 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.100 iif br0 prohibit
+    ip rule add pref 1 nop
+    COMMIT_RC=2 run_cli_noting apply
+    assert_success
+    assert_output --partial "The fuse's anchor did not go in after 3 attempts"
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+    assert_line $'0:\tfrom 192.168.1.100 iif br0 prohibit'
+}
+
 @test "vpn-director: a full apply commits once" {
     run_cli_noting apply
     assert_success
@@ -1955,7 +2034,7 @@ run_cli_noting() {
     assert_success
     assert_output --partial "The fuse's anchor is gone (a firmware flush?); applying"
     run cat "$BATS_TEST_TMPDIR/calls"
-    assert_output "cmd_apply COMPONENT=tunnel UNLESS_STOPPED=1"
+    assert_output "cmd_apply COMPONENT=all UNLESS_STOPPED=1"
 }
 
 @test "vpn-director: ensure-routes pulls the anchor over a recorded rule gone, then applies" {
@@ -1967,9 +2046,50 @@ run_cli_noting() {
     run_ensure_routes
     assert_success
     run cat "$BATS_TEST_TMPDIR/calls"
-    assert_output "cmd_apply COMPONENT=tunnel UNLESS_STOPPED=1"
+    assert_output "cmd_apply COMPONENT=all UNLESS_STOPPED=1"
     run ip rule show
     refute_line $'1:\tfrom all nop'
+}
+
+# The firmware's "ip rule del iif br0" twice took the goto and the prohibit of the only pair, and
+# the anchor went with the minute check: no pair is listed to escalate on, yet the fuse is gone.
+@test "vpn-director: ensure-routes applies in full when the pairs on record went with the anchor" {
+    mkdir -p "$GUARD_STATE_DIR/fuse"
+    printf '0: from 192.168.1.3 iif br0 goto 1\n0: from 192.168.1.3 iif br0 prohibit\n' > "$GUARD_STATE_DIR/fuse/pairs"
+    run_ensure_routes
+    assert_success
+    run cat "$BATS_TEST_TMPDIR/calls"
+    assert_output "cmd_apply COMPONENT=all UNLESS_STOPPED=1"
+}
+
+# A command that holds the lock may be moving the very rules the fuse's records name - a stop, an
+# apply between its guard sync and its commit: the minute check looks without the lock, but pulls
+# the anchor only under it, after a second look.
+@test "vpn-director: ensure-routes pulls no anchor while another command holds the lock" {
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    mkdir -p "$GUARD_STATE_DIR/fuse"
+    printf '0: from 192.168.1.3 iif br0 goto 1\n0: from 192.168.1.3 iif br0 prohibit\n' > "$GUARD_STATE_DIR/fuse/pairs"
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    ip rule add pref 1 nop
+    exec 201>"/var/lock/vpn-director.lock"
+    flock -n 201
+    run "$SCRIPTS_DIR/vpn-director.sh" ensure-routes
+    flock -u 201
+    assert_success
+    assert_output --partial "Another instance is already running"
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+}
+
+@test "vpn-director: ensure-routes on a tree without lib/guard.sh names it and fails" {
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    local tree="$BATS_TEST_TMPDIR/vpn-director"
+    cp -R "$SCRIPTS_DIR" "$tree"
+    rm "$tree/lib/guard.sh"
+    run "$tree/vpn-director.sh" ensure-routes
+    assert_failure
+    assert_output --partial "Guard library not found: $tree/lib/guard.sh - re-run install.sh to reinstall it"
+    refute_output --partial "No such file or directory"
 }
 
 @test "vpn-director: ensure-routes applies Tunnel Director when a firmware tunnel is UP without its default" {
@@ -2009,11 +2129,18 @@ run_cli_noting() {
 @test "vpn-director: the route check is scheduled for protected clients without interface tunnels" {
     export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
     export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+    # The fuse a full apply committed for an Xray client: the modules are stubbed, and the settle
+    # reads the client from the record of Xray's guards.
     mkdir -p "$GUARD_STATE_DIR/fuse"
+    printf '16897: from 192.168.1.3 iif br0 prohibit\n' > "$GUARD_STATE_DIR/fuse/xray.guards"
     printf '0: from 192.168.1.3 iif br0 goto 1\n0: from 192.168.1.3 iif br0 prohibit\n' > "$GUARD_STATE_DIR/fuse/pairs"
+    ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    ip rule add pref 1 nop
     : > /tmp/bats_cru_calls.log
     run_stubbed_cli apply xray
     assert_success
+    refute_output --partial "runs in full"
     grep -qF "cru a vpn_director_routes" /tmp/bats_cru_calls.log
     [ -e "$IFTUNNEL_CRON_MARKER" ]
 }

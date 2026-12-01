@@ -1372,9 +1372,12 @@ tunnel_stop() {
     # and from tunnel_apply's no-tunnels branch, ahead of that check - and
     # "ip rule del pref N" deletes a rule at N, whoever owns it. At 32766 and
     # 32767 those are main's and the default's: the router's routing would go
-    # with them.
+    # with them. Nor does it touch pref 0, where "ip rule del pref 0" takes the local rule - every
+    # packet to the router - or the fuse's anchor at 1: guard_layout_check refuses such a base, but
+    # only an apply runs it.
     for ((i = 0; i < 2 * max_rules; i++)); do
         (( pref_base + i < 32766 )) || break
+        (( pref_base + i > GUARD_ANCHOR_PREF )) || continue
         ip rule del pref $((pref_base + i)) 2>/dev/null || true
     done
 
@@ -1722,9 +1725,10 @@ tunnel_apply() {
             # ensuring a route but before recording its slot left the route
             # with no record, and a route_ensure that fails now (interface
             # down) would leave the previous owner's route behind the ip rule
-            # installed below. For Merlin's firmware tunnels the release is a
-            # no-op; for an interface tunnel it also takes the interface's NAT
-            # and MSS rules, which the route ensure right after puts back.
+            # installed below. The release flushes the slot's table - Tunnel
+            # Director's own on either platform; for an interface tunnel it also
+            # takes the interface's NAT and MSS rules, which the route ensure
+            # right after puts back.
             vpd_tunnel_table_release "$tunnel" "$tunnel_idx" || true
             if ! vpd_tunnel_route_ensure "$tunnel" "$tunnel_idx" "$(_tunnel_gateway "$tunnel")"; then
                 _tunnel_route_warn "$tunnel"

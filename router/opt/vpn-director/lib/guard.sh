@@ -92,6 +92,12 @@
 #   guard_fuse_on              - is the fuse on here (platform_rule_fuse)?
 #   guard_fuse_sync            - one goto-then-prohibit pair at pref 0 per protected client
 #   guard_fuse_clear [<owner>] - the pairs a stop leaves unprotected go, the anchor with the last
+#   guard_fuse_blown           - the anchor gone while pairs are listed or on record?
+#   guard_fuse_commit          - the anchor over a whole layout (a full apply's end); rc 2: again
+#   guard_fuse_withdraw        - the anchor out, the pairs left refusing (a commit that never went)
+#   guard_fuse_settle <owner>  - an apply of one component, with the anchor in place
+#   guard_fuse_check [--look]  - does the fuse need a full apply? (the minute check)
+#   guard_fuse_status [<owner>] - the fuse's lines of a status
 #
 # Internal functions (for testing):
 #   _guard_direct_mark()       - the direct mark as a number, direct_mark or the bit picked without
@@ -512,9 +518,11 @@ _guard_fuse_del() {
 # kernel tries the rules of one pref in the order they went in and puts a new one after them, so a
 # pair out of order or half - the firmware's "ip rule del iif br0" takes the first rule with that
 # iif - is rebuilt from its end: a goto and a refusal go in after what is there, then what comes
-# ahead of the last goto goes, oldest first. On a kernel that keeps identical copies (4.1) no moment
-# leaves a goto that no refusal follows - one the flush would let through; on one that refuses them
-# (EEXIST) the refusal comes back right after the older one went. rc 1 when the pair is not whole.
+# ahead of the last goto goes, oldest first. Once the flush took the anchor every goto is skipped,
+# and a refusal among the client's rules is what refuses it: on a kernel that keeps identical copies
+# (4.1) no moment leaves the gotos without one; on one that refuses them (EEXIST) the refusal comes
+# back right after the older one went. A refusal ahead of the goto refuses the client while the
+# anchor stands, for the moment of the rebuild. rc 1 when the pair is not whole.
 _guard_fuse_fix() {
     local from="$1" iif="$2" rules seq k last=-1
     local -a l=()
@@ -1297,17 +1305,25 @@ _guard_anchor_foreign() {
 _GUARD_FUSE_PARTS="direct tunnel.slots tunnel.guards xray.rule xray.guards pairs"
 
 # -------------------------------------------------------------------------------------------------
-# guard_fuse_blown - has the firmware's flush taken the anchor? rc 0 when the listing holds a pair of
-# the fuse at pref 0 and no anchor: the protected clients are refused, and the other component's
-# rules went with the flush - an apply of one component runs in full. rc 1 otherwise, a listing
-# that fails included, and where the fuse is off.
+# guard_fuse_blown - is the anchor gone from a fuse that has to be there? rc 0 when the listing holds
+# no anchor and a pair of the fuse is listed at pref 0 - the firmware's flush took the anchor, the
+# protected clients are refused, and the other component's rules went with the flush - or the pairs
+# are on record and none is listed: the firmware's deletes by selector ("ip rule del iif br0") took
+# them, and the minute check the anchor after them. Either way an apply of one component runs in
+# full. rc 1 otherwise, a listing that fails included, and where the fuse is off.
 # -------------------------------------------------------------------------------------------------
 guard_fuse_blown() {
     local rules
     guard_fuse_on || return 1
     rules=$(ip rule show 2>/dev/null) || return 1
-    [[ -n $(_guard_fuse_listed_clients "$rules") ]] || return 1
+    _guard_fuse_wanted "$rules" || return 1
     ! _guard_anchor_listed "$(_guard_listing_norm "$rules")"
+}
+
+# _guard_fuse_wanted <rules> - should the fuse be in place: a pair listed in <rules>, or the pairs
+# on record?
+_guard_fuse_wanted() {
+    [[ -n $(_guard_fuse_listed_clients "$1") || -n $(_guard_fuse_record pairs) ]]
 }
 
 # -------------------------------------------------------------------------------------------------
@@ -1374,9 +1390,28 @@ guard_fuse_commit() {
         ip rule del pref "$GUARD_ANCHOR_PREF" nop 2>/dev/null || true
         return 2
     fi
+    # A part this process did not touch - a rebuild whose swap did not finish syncs no guard - keeps
+    # the record of the last commit, the only word on its rules (_guard_fuse_clients reads it).
     for part in $_GUARD_FUSE_PARTS; do
+        guard_held_touched "$part" || continue
         _guard_fuse_record_write "$part" "$(guard_held "$part")"
     done
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_fuse_withdraw - take the anchor out (a full apply whose commit never went through)
+# -------------------------------------------------------------------------------------------------
+# The pairs stay and refuse the protected clients until an apply commits the anchor again - the
+# minute check's, at the latest: an anchor an earlier commit left would lead them on through a rule
+# list this apply could not check whole. Every copy the listing holds goes, and nothing goes over a
+# listing that fails. Returns 0.
+# -------------------------------------------------------------------------------------------------
+guard_fuse_withdraw() {
+    local rules
+    guard_fuse_on || return 0
+    rules=$(ip rule show 2>/dev/null) || return 0
+    _guard_fuse_anchor_del "$rules"
     return 0
 }
 
@@ -1411,29 +1446,33 @@ guard_fuse_settle() {
         return 0
     fi
     for part in $parts pairs; do
+        guard_held_touched "$part" || continue
         _guard_fuse_record_write "$part" "$(guard_held "$part")"
     done
     return 0
 }
 
 # -------------------------------------------------------------------------------------------------
-# guard_fuse_check - does the fuse need a full apply? (the minute check)
+# guard_fuse_check [--look] - does the fuse need a full apply? (the minute check)
 # -------------------------------------------------------------------------------------------------
-# rc 1 when it does: pairs listed and no anchor - the firmware flushed the rule list; or the anchor
-# listed while a rule its records name is not - a flush still deleting when the commit checked, or a
-# rule deleted since (the firmware's "ip rule del iif br0" takes the first rule with that iif, a
-# pair's goto among them): the anchor goes first, so that the clients are refused rather than
-# routed through the holes. rc 0 otherwise: nothing on record, the record "off", a listing that
-# fails - a listing that fails says nothing, and pulls no anchor - and where the fuse is off.
+# rc 1 when it does: no anchor while pairs are listed - the firmware flushed the rule list - or on
+# record (guard_fuse_blown); or the anchor listed while a rule its records name is not - a flush
+# still deleting when the commit checked, or a rule deleted since (the firmware's "ip rule del iif
+# br0" takes the first rule with that iif, a pair's goto among them): the anchor goes first, so that
+# the clients are refused rather than routed through the holes. With --look nothing goes: the
+# minute check looks without the lock, and pulls the anchor only under it, after a second look. rc 0
+# otherwise: nothing on record, the record "off", a listing that fails - a listing that fails says
+# nothing, and pulls no anchor - and where the fuse is off.
 # -------------------------------------------------------------------------------------------------
 guard_fuse_check() {
-    local rules norm lines part
+    local look=0 rules norm lines part
+    [[ ${1:-} != --look ]] || look=1
     guard_fuse_on || return 0
     [[ -z $(_guard_fuse_record off) ]] || return 0
     rules=$(ip rule show 2>/dev/null) || return 0
     norm=$(_guard_listing_norm "$rules")
     if ! _guard_anchor_listed "$norm"; then
-        [[ -z $(_guard_fuse_listed_clients "$rules") ]] || return 1
+        ! _guard_fuse_wanted "$rules" || return 1
         return 0
     fi
     lines=""
@@ -1441,6 +1480,7 @@ guard_fuse_check() {
         lines+="$(_guard_fuse_record "$part")"$'\n'
     done
     if ! _guard_lines_listed "$lines" "$norm"; then
+        [[ $look -eq 0 ]] || return 1
         log -l WARN "Fuse: a rule its records name is gone while the anchor stands; the anchor goes until a full apply puts it back"
         _guard_fuse_anchor_del "$rules"
         return 1
@@ -1451,8 +1491,9 @@ guard_fuse_check() {
 # -------------------------------------------------------------------------------------------------
 # guard_fuse_status [<owner>] - the fuse's lines of a status
 # -------------------------------------------------------------------------------------------------
-# "Fuse: on (<N> pairs)", "Fuse: blown - ..." while pairs are listed without the anchor, or
-# "Fuse: off - <why>": the platform, or the rule of another owner at the anchor's preference. Then a
+# "Fuse: on (<N> pairs)", "Fuse: blown - ..." while pairs are listed without the anchor, or the pairs
+# on record are gone with it, or "Fuse: off - <why>": the platform, or the rule of another owner at
+# the anchor's preference. Then a
 # line for each rule at pref 0 that is neither the local rule nor the fuse's - one somebody added
 # without a pref lands there once the fuse is in. With an owner, unless GUARD_STATUS_BRIEF=1, the
 # pairs of the clients that owner guards, as listed. Returns 0.
@@ -1473,6 +1514,9 @@ guard_fuse_status() {
         printf 'Fuse: off - pref %s holds a rule that is not its anchor: %s\n' "$GUARD_ANCHOR_PREF" "$off"
     elif [[ -n $pairs ]] && ! _guard_anchor_listed "$(_guard_listing_norm "$rules")"; then
         printf 'Fuse: blown - the anchor at pref %s is gone; protected clients are refused until the next full apply\n' \
+            "$GUARD_ANCHOR_PREF"
+    elif [[ -n $(_guard_fuse_record pairs) ]] && ! _guard_anchor_listed "$(_guard_listing_norm "$rules")"; then
+        printf 'Fuse: blown - the anchor at pref %s and the pairs on record are gone; the next full apply puts them back\n' \
             "$GUARD_ANCHOR_PREF"
     else
         word=pairs

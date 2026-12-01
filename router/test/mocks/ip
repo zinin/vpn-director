@@ -175,9 +175,10 @@ case "$1" in
                 _parse_rule_args "${@:3}"
                 # The kernel refuses an exact duplicate (EEXIST). Under errexit
                 # that aborts the caller, which is how a re-apply that fails to
-                # recognise its own rule dies.
+                # recognise its own rule dies. Kernel 4.1, the RT-AX86U's, keeps
+                # a second identical rule instead: BATS_IP_KEEP_DUPLICATES=1.
                 target=$(_rule_line)
-                if grep -qxF "$target" "$RULES_FILE" 2>/dev/null; then
+                if [[ ${BATS_IP_KEEP_DUPLICATES:-0} != 1 ]] && grep -qxF "$target" "$RULES_FILE" 2>/dev/null; then
                     echo "RTNETLINK answers: File exists" >&2
                     exit 2
                 fi

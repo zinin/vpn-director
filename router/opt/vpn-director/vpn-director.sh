@@ -270,6 +270,8 @@ _apply_all_routing() {
         fi
     done
     log -l ERROR "The fuse's anchor did not go in after 3 attempts; protected clients are refused until an apply puts it in"
+    # An anchor an earlier commit left would lead them on through rules this apply could not check.
+    guard_fuse_withdraw
     rm -f "$XRAY_TPROXY_READY" "$TUN_DIR_FAILOVER_READY"
     return 0
 }
@@ -814,9 +816,24 @@ cmd_ensure_routes() {
     _load_common
     [[ ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]] || return 0
     # The fuse's check needs guard.sh, which reads no config at all: firewall.sh and guard.sh alone.
+    if [[ ! -f "$SCRIPT_DIR/lib/guard.sh" ]]; then
+        log -l ERROR "Guard library not found: $SCRIPT_DIR/lib/guard.sh - re-run install.sh to reinstall it"
+        return 1
+    fi
     . "$SCRIPT_DIR/lib/firewall.sh"
     . "$SCRIPT_DIR/lib/guard.sh"
     local missing fuse=0
+    # A look without the lock and without a change first: a quiet minute takes no lock.
+    guard_fuse_check --look || fuse=1
+    missing="$(vpd_routes_missing)" || missing=""
+    [[ $fuse -eq 1 || -n $missing ]] || return 0
+    # Something to do. A command that holds the lock may be moving the very rules the fuse's records
+    # name - a stop, an apply between its guard sync and its commit - and the look may have caught it
+    # half-way: the work waits for a minute in which the lock is free (acquire_lock exits 0 while
+    # it is not), and everything is looked at again under it.
+    acquire_lock
+    [[ ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]] || return 0
+    fuse=0
     if ! guard_fuse_check; then
         fuse=1
         log "The fuse's anchor is gone (a firmware flush?); applying"
@@ -826,9 +843,13 @@ cmd_ensure_routes() {
         log "Tunnel interface back without its route: ${missing//$'\n'/ }; applying Tunnel Director"
     fi
     [[ $fuse -eq 1 || -n $missing ]] || return 0
-    # An apply of Tunnel Director, which runs in full while the fuse is blown (cmd_apply).
     UNLESS_STOPPED=1
-    COMPONENT=tunnel cmd_apply
+    if [[ $fuse -eq 1 ]]; then
+        # The fuse comes back with a full apply alone: only its commit puts the anchor in.
+        COMPONENT=all cmd_apply
+    else
+        COMPONENT=tunnel cmd_apply
+    fi
 }
 
 # -------------------------------------------------------------------------------------------------

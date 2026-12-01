@@ -59,6 +59,8 @@ load '../test_helper'
     refute_line $'0:\tfrom all lookup local'
     assert_line $'0:\tfrom 192.168.1.3 iif br0 prohibit'
     [ -e /tmp/bats_test_ip_local_deleted ]
+    # Deleted on purpose here: the teardown fails every other test that leaves the marker.
+    rm -f /tmp/bats_test_ip_local_deleted
 }
 
 @test "ip mock: del with selectors takes the first identical goto" {
