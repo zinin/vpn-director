@@ -344,6 +344,15 @@ with_mock() {
 # before mangle and never returns to it, so Tunnel Director's MARK is never
 # applied and the traffic leaves through the WAN. `-j PPE` sets ct->fast_ext,
 # which is what both the fastnat and the fastroute entry tests check.
+# NDM leaves the rule list alone through the rebuilds measured on the KN-4521; a WAN cable and the
+# LTE backup are not measured yet (issue #77), so the fuse stays off.
+@test "platform_rule_fuse: off for KeeneticOS" {
+    load_platform
+    run platform_rule_fuse
+    assert_failure
+    refute_output
+}
+
 @test "platform_tunnel_offload_target: PPE, the target that opts a flow out of the fast path" {
     load_platform
     run platform_tunnel_offload_target

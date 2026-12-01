@@ -1613,8 +1613,11 @@ MANIFEST
     mkdir -p "$INSTALL_ROOT/jffs/scripts"
     printf '#!/bin/sh\n' > "$INSTALL_ROOT/jffs/scripts/firewall-start"
     printf '#!/bin/sh\n' > "$INSTALL_ROOT/jffs/scripts/nat-start"
-    chmod 777 "$INSTALL_ROOT/jffs/scripts" "$INSTALL_ROOT/jffs/scripts/firewall-start"
-    chmod 666 "$INSTALL_ROOT/jffs/scripts/nat-start"
+    printf '#!/bin/sh\n' > "$INSTALL_ROOT/jffs/scripts/openvpn-event"
+    printf '#!/bin/sh\n' > "$INSTALL_ROOT/jffs/scripts/wgclient-start"
+    chmod 777 "$INSTALL_ROOT/jffs/scripts" "$INSTALL_ROOT/jffs/scripts/firewall-start" \
+        "$INSTALL_ROOT/jffs/scripts/openvpn-event"
+    chmod 666 "$INSTALL_ROOT/jffs/scripts/nat-start" "$INSTALL_ROOT/jffs/scripts/wgclient-start"
 
     run repair_modes
 
@@ -1622,6 +1625,9 @@ MANIFEST
     assert_equal "$(stat -c %a "$INSTALL_ROOT/jffs/scripts")" 755
     assert_equal "$(stat -c %a "$INSTALL_ROOT/jffs/scripts/firewall-start")" 755
     assert_equal "$(stat -c %a "$INSTALL_ROOT/jffs/scripts/nat-start")" 644
+    # The VPN clients' hooks carry our line too, and the firmware runs them as root.
+    assert_equal "$(stat -c %a "$INSTALL_ROOT/jffs/scripts/openvpn-event")" 755
+    assert_equal "$(stat -c %a "$INSTALL_ROOT/jffs/scripts/wgclient-start")" 644
 }
 
 # BusyBox's chmod -R, given a symlink to a directory, changes that directory alone and exits 0: an

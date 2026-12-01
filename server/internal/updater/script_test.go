@@ -2187,6 +2187,33 @@ func TestGenerateScript_SetsTheHooksOnceTheFilesAreInPlace(t *testing.T) {
 	}
 }
 
+// TestGenerateScript_AppliesAfterTheHooks: the update ends with an apply. The first apply after an
+// update could otherwise be one of a component, which puts in no pair of the fuse, and the router
+// would wait for a WAN event or the daily update to get the fuse and the tables a release brings.
+// --unless-stopped leaves a stopped VPN Director stopped, and a failure there ends no update: the
+// files are in place already.
+func TestGenerateScript_AppliesAfterTheHooks(t *testing.T) {
+	s := &Service{updateDir: t.TempDir()}
+	writeTestManifest(t, s)
+	script, err := s.generateScript(validOpts())
+	if err != nil {
+		t.Fatalf("generateScript() error = %v", err)
+	}
+
+	body := afterOnExit(t, script)
+	apply := strings.Index(body, "if ! /opt/vpn-director/vpn-director.sh --unless-stopped --wait apply")
+	hooks := strings.Index(body, "if ! /opt/vpn-director/vpn-director.sh hooks")
+	started := strings.Index(body, `if ! start_except "$NOTIFY_INIT"`)
+	switch {
+	case apply < 0:
+		t.Fatal("the update never applies, or a failed apply would end it")
+	case hooks < 0 || apply < hooks:
+		t.Error("the update applies before it sets the hooks")
+	case started < 0 || apply > started:
+		t.Error("the update applies after the daemons start")
+	}
+}
+
 // Asuswrt-Merlin runs everything under umask 0, the daemon that runs this script included:
 // whatever the script creates before a umask of its own - a directory a release adds - would be
 // writable by every process on the router.
@@ -2342,6 +2369,8 @@ func TestGenerateScript_RepairModesTakesWriteFromEverythingOurs(t *testing.T) {
 		place("jffs/scripts", 0o777, true):                        0o755,
 		place("jffs/scripts/firewall-start", 0o777, false):        0o755,
 		place("jffs/scripts/nat-start", 0o666, false):             0o644,
+		place("jffs/scripts/openvpn-event", 0o777, false):         0o755,
+		place("jffs/scripts/wgclient-start", 0o666, false):        0o644,
 	}
 	outside := filepath.Join(t.TempDir(), "outside")
 	if err := os.WriteFile(outside, []byte("x\n"), 0o644); err != nil {

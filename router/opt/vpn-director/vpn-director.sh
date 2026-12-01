@@ -245,6 +245,38 @@ _prune_keeping() {
 }
 
 ###################################################################################################
+# _apply_all_routing - the routing of a full apply, then the fuse's commit
+# -------------------------------------------------------------------------------------------------
+# Make before break (cmd_apply): tproxy_apply, tunnel_apply, the prune. Then the anchor of the fuse
+# goes in over the layout they put in or found in place (guard_fuse_commit). A firmware flush that
+# lands in the middle - at a WAN coming up the hooks' apply runs while the firmware starts its
+# firewall and then flushes the rule list - leaves holes the commit finds, and it answers 2: the
+# routing runs again, three times at most. After the third the protected clients stay refused, by
+# their pairs without the anchor, and the ready markers go: no protected client is carried. Returns
+# 0, as Tunnel Director's soft failures do: the watch reads the markers, not the exit status. Plain
+# calls, no "||" around the applies, for the reason spelled out in cmd_apply.
+###################################################################################################
+_apply_all_routing() {
+    local attempt rc
+    for attempt in 1 2 3; do
+        tproxy_apply
+        tunnel_apply
+        _prune_keeping "$(tunnel_uncarried)"
+        rc=0
+        guard_fuse_commit || rc=$?
+        [[ $rc -eq 2 ]] || return 0
+        if [[ $attempt -lt 3 ]]; then
+            log -l WARN "The ip rules changed under the apply; applying the routing again (attempt $((attempt + 1)) of 3)"
+        fi
+    done
+    log -l ERROR "The fuse's anchor did not go in after 3 attempts; protected clients are refused until an apply puts it in"
+    # An anchor an earlier commit left would lead them on through rules this apply could not check.
+    guard_fuse_withdraw
+    rm -f "$XRAY_TPROXY_READY" "$TUN_DIR_FAILOVER_READY"
+    return 0
+}
+
+###################################################################################################
 # --unless-stopped is for automatic callers - watchd's subscription watch. Once stop has
 # left its marker, only an apply without it turns routing back on. The commands check right after
 # taking the lock, so an apply that queued behind that stop still sees the marker it left.
@@ -363,7 +395,17 @@ cmd_apply() {
         xray|tproxy) other="${TUN_DIR_CHAIN:-TUN_DIR}" others_rules="Tunnel Director's rules" ;;
         tunnel) other="${XRAY_CHAIN:-}" others_rules="Xray's rules" ;;
     esac
-    if [[ -n $other ]] && guard_layout_moved "$other"; then
+    # The firmware's flush of the ip rule list (a WAN coming up on Asuswrt-Merlin) took the fuse's
+    # anchor and every rule of both components with it: only a full apply puts them all back, and
+    # only a full apply commits the anchor over them (_apply_all_routing).
+    local component_only=0
+    case "$COMPONENT" in
+        tunnel|xray|tproxy) component_only=1 ;;
+    esac
+    if [[ $component_only -eq 1 ]] && guard_fuse_blown; then
+        log -l WARN "The firmware flushed the ip rules (the fuse's anchor at pref $GUARD_ANCHOR_PREF is gone); this apply runs in full"
+        COMPONENT=all
+    elif [[ -n $other ]] && guard_layout_moved "$other"; then
         log -l WARN "pref_base, mark_mask or mark_shift moved the direct rule from preference $(_guard_record direct) to $(guard_direct_pref) since the last apply; $others_rules have to move with it, so this apply runs in full"
         COMPONENT=all
     elif [[ -n $other ]] && mark_in_place=$(guard_direct_mark_moved "$other"); then
@@ -409,9 +451,16 @@ cmd_apply() {
             # tunnel_apply counts them - so the order is [XRAY_TPROXY, TUN_DIR] on both
             # platforms. No call is wrapped in `||` or `if !`: that would run its whole body
             # with errexit off and let an unguarded failure inside pass as success.
-            tproxy_apply
-            tunnel_apply
-            _prune_keeping "$(tunnel_uncarried)"
+            _apply_all_routing
+            # An apply a firmware hook queued (VPD_FUSE_RECHECK, seconds): the firmware's flush
+            # can still be deleting when the commit checks, so the fuse is checked once more.
+            if [[ ${VPD_FUSE_RECHECK:-} =~ ^[1-9][0-9]{0,2}$ ]]; then
+                sleep "$VPD_FUSE_RECHECK"
+                if ! guard_fuse_check; then
+                    log -l WARN "The fuse's anchor went after the commit (a flush still deleting?); applying the routing again"
+                    _apply_all_routing
+                fi
+            fi
             _routes_cron_sync
             fwsnap_save
             ;;
@@ -422,6 +471,9 @@ cmd_apply() {
                 _ensure_ipsets $required_ipsets
             fi
             tunnel_apply
+            # With the anchor in place, the pairs follow the clients and the records the rules;
+            # without it nothing goes in (guard_fuse_settle).
+            guard_fuse_settle tunnel
             _routes_cron_sync
             fwsnap_save
             ;;
@@ -441,6 +493,8 @@ cmd_apply() {
             # runs in full, with a WARN (above).
             tproxy_apply
             _prune_keeping "$(tunnel_clients)"
+            guard_fuse_settle xray
+            _routes_cron_sync
             fwsnap_save
             ;;
         *)
@@ -477,6 +531,9 @@ cmd_stop() {
     case "$COMPONENT" in
         ""|all)
             fwsnap_remove
+            # The fuse first: its pairs, then its anchor. Left to the modules' stops, a pair
+            # whose anchor went first would refuse its client for the rest of the teardown.
+            guard_fuse_clear
             tproxy_stop
             tunnel_stop
             ;;
@@ -610,11 +667,9 @@ cmd_update() {
         return 1
     fi
 
-    # Make before break, for the reason spelled out in cmd_apply, and the
+    # Make before break, for the reason spelled out in cmd_apply, the fuse's commit, and the
     # snapshot of the rules last, as there.
-    tproxy_apply
-    tunnel_apply
-    _prune_keeping "$(tunnel_uncarried)"
+    _apply_all_routing
     _routes_cron_sync
     fwsnap_save
 
@@ -706,16 +761,16 @@ _update_report() {
 ###################################################################################################
 _routes_cron_sync() {
     local cron_req
-    if [[ -s $IFTUNNEL_STATE_FILE ]]; then
+    if _routes_cron_wanted; then
         [[ ! -e $IFTUNNEL_CRON_MARKER ]] || return 0
         if platform_cron_add vpn_director_routes "* * * * *" "$SCRIPT_DIR/vpn-director.sh ensure-routes"; then
             if mkdir -p "$(dirname "$IFTUNNEL_CRON_MARKER")" && : > "$IFTUNNEL_CRON_MARKER"; then
-                log "Scheduled the route check of the interface tunnels (every minute)"
+                log "Scheduled the route check (every minute)"
             else
-                log -l WARN "Scheduled the route check of the interface tunnels, but cannot write $IFTUNNEL_CRON_MARKER; the next apply schedules it again"
+                log -l WARN "Scheduled the route check, but cannot write $IFTUNNEL_CRON_MARKER; the next apply schedules it again"
             fi
         else
-            log -l WARN "Could not schedule the route check of the interface tunnels; an interface re-created by its own scripts keeps its clients refused until the next apply"
+            log -l WARN "Could not schedule the route check; a tunnel that comes back without its route keeps its clients refused until the next apply, and so does a firmware flush of the ip rules"
             if cron_req="$(platform_cron_requirements)"; then
                 log -l WARN "$cron_req"
             fi
@@ -723,31 +778,78 @@ _routes_cron_sync() {
     elif [[ -e $IFTUNNEL_CRON_MARKER ]]; then
         platform_cron_del vpn_director_routes || true
         rm -f "$IFTUNNEL_CRON_MARKER"
-        log "Dropped the route check of the interface tunnels"
+        log "Dropped the route check"
     fi
 }
 
+# _routes_cron_wanted - is there anything for the minute check of ensure-routes to look at? An
+# interface tunnel (IFTUNNEL_STATE_FILE), a firmware tunnel routed through a table of Tunnel
+# Director's own (TUN_DIR_ROUTES), or a pair of the fuse on record - the protected clients, whose
+# anchor a firmware flush of the ip rules takes. Or pairs listed without their anchor and none on
+# record: a first commit that did not go through leaves them refusing the protected clients, and
+# only an apply - the minute check's - lets them through again (guard_fuse_blown).
+_routes_cron_wanted() {
+    [[ -s $IFTUNNEL_STATE_FILE || -s $TUN_DIR_ROUTES || -s "${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/fuse/pairs" ]] ||
+        guard_fuse_blown
+}
+
 ###################################################################################################
-# cmd_ensure_routes - put back the route of an interface tunnel whose interface came back
+# cmd_ensure_routes - the minute check: the fuse, and the route of a tunnel whose interface came back
 # -------------------------------------------------------------------------------------------------
-# Deleting an interface takes its routes along: S51awg1's watchdog restarts awg1 with
-# "ip link del", and the tunnel's table stays empty - its clients refused - until an apply puts
-# the default back. The cron job vpn_director_routes runs this every minute. A minute with nothing
-# missing costs common.sh, one state file and two ip calls per interface tunnel: no config, no
-# jq. Once stop has run it does nothing. It does not wait for the lock (cmd_apply takes it
-# without --wait): a Tunnel Director apply that holds it does the same work, and when another
-# command holds it - restart xray-process, apply xray, restart xray, stop - or an apply passed its
-# route step before the interface came up, the route waits for the next minute in which the lock
-# is free, its clients refused meanwhile.
+# A WAN coming up on Asuswrt-Merlin flushes the ip rule list and the fuse's anchor with it: its
+# pairs refuse the protected clients until a full apply commits it again; a rule its records name
+# that went while the anchor stands pulls the anchor first (guard_fuse_check). Deleting an
+# interface takes its routes along: S51awg1's watchdog restarts awg1 with "ip link del", the
+# firmware re-creates an OpenVPN or WireGuard client's interface when it restarts the client, and
+# the tunnel's table stays empty - its clients refused - until an apply puts the default back
+# (vpd_routes_missing, over the interface tunnels' record and the firmware tunnels'). Either runs
+# an apply of Tunnel Director, in full while the fuse is blown (cmd_apply). The cron job
+# vpn_director_routes runs this every minute. A minute with nothing missing costs common.sh,
+# firewall.sh, guard.sh, the fuse's records, one ip rule listing and up to two ip calls per
+# recorded tunnel: no config, no jq. Once stop has run it does nothing. It does not wait for the
+# lock (cmd_apply takes it without --wait): a Tunnel Director apply that holds it does the same
+# work, and when another command holds it - restart xray-process, apply xray, restart xray, stop -
+# or an apply passed its route step before the interface came up, the route waits for the next
+# minute in which the lock is free, its clients refused meanwhile.
 ###################################################################################################
 cmd_ensure_routes() {
     _load_common
     [[ ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]] || return 0
-    local missing
-    missing="$(iftunnel_routes_missing)" || return 0
-    log "Interface tunnel back without its route: ${missing//$'\n'/ }; applying Tunnel Director"
+    # The fuse's check needs guard.sh, which reads no config at all: firewall.sh and guard.sh alone.
+    if [[ ! -f "$SCRIPT_DIR/lib/guard.sh" ]]; then
+        log -l ERROR "Guard library not found: $SCRIPT_DIR/lib/guard.sh - re-run install.sh to reinstall it"
+        return 1
+    fi
+    . "$SCRIPT_DIR/lib/firewall.sh"
+    . "$SCRIPT_DIR/lib/guard.sh"
+    local missing fuse=0
+    # A look without the lock and without a change first: a quiet minute takes no lock.
+    guard_fuse_check --look || fuse=1
+    missing="$(vpd_routes_missing)" || missing=""
+    [[ $fuse -eq 1 || -n $missing ]] || return 0
+    # Something to do. A command that holds the lock may be moving the very rules the fuse's records
+    # name - a stop, an apply between its guard sync and its commit - and the look may have caught it
+    # half-way: the work waits for a minute in which the lock is free (acquire_lock exits 0 while
+    # it is not), and everything is looked at again under it.
+    acquire_lock
+    [[ ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]] || return 0
+    fuse=0
+    if ! guard_fuse_check; then
+        fuse=1
+        log "The fuse's anchor is gone (a firmware flush?); applying"
+    fi
+    missing="$(vpd_routes_missing)" || missing=""
+    if [[ -n $missing ]]; then
+        log "Tunnel interface back without its route: ${missing//$'\n'/ }; applying Tunnel Director"
+    fi
+    [[ $fuse -eq 1 || -n $missing ]] || return 0
     UNLESS_STOPPED=1
-    COMPONENT=tunnel cmd_apply
+    if [[ $fuse -eq 1 ]]; then
+        # The fuse comes back with a full apply alone: only its commit puts the anchor in.
+        COMPONENT=all cmd_apply
+    else
+        COMPONENT=tunnel cmd_apply
+    fi
 }
 
 # -------------------------------------------------------------------------------------------------

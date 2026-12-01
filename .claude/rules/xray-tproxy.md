@@ -168,7 +168,7 @@ In `vpn-director.json`:
 | `xray.exclude_sets` | `[]` | Country codes/ipsets to skip |
 | `advanced.xray.tproxy_port` | `12345` | Xray dokodemo-door port |
 | `advanced.xray.route_table` | `100` | ip route table number |
-| `advanced.xray.rule_pref` | `200` | ip rule priority. Below the direct rule (`pref_base + 2 × field_max`, 16894 with the defaults; `lib/guard.sh`): a packet TPROXY takes carries the direct mark too, and meeting the direct rule first it would go to main and be dropped. A decimal number without a leading zero: ip reads `0x4200` as 16896 and `016000` as octal. `guard_layout_check` refuses, with an ERROR, a value set otherwise and one at or above that preference |
+| `advanced.xray.rule_pref` | `200` | ip rule priority. Below the direct rule (`pref_base + 2 × field_max`, 16894 with the defaults; `lib/guard.sh`): a packet TPROXY takes carries the direct mark too, and meeting the direct rule first it would go to main and be dropped. A decimal number without a leading zero: ip reads `0x4200` as 16896 and `016000` as octal. `guard_layout_check` refuses, with an ERROR, a value set otherwise, one at or above that preference and one at or below 1, the fuse's anchor |
 | `advanced.xray.fwmark` | `0x100` | Routing fwmark (bit 8) |
 | `advanced.xray.fwmark_mask` | `0x100` | Fwmark mask |
 | `advanced.xray.chain` | `XRAY_TPROXY` | mangle chain name |
@@ -284,19 +284,20 @@ A direct mark, guard preferences or a `rule_pref` that `guard_layout_check` refu
 a `direct_mark` that is not one bit, or lies in the firmware's mark byte (`0xff`), in `fwmark_mask`
 or in Tunnel Director's `mark_mask`; without the key, masks that leave no bit free; guards that
 would reach main's rule at 32766; a `rule_pref` that is no decimal number without a leading zero,
-or at or above the direct rule's preference) are no soft-fail: `tproxy_apply` logs the ERROR and
+at or above the direct rule's preference, or at or below 1, the fuse's anchor) are no soft-fail: `tproxy_apply` logs the ERROR and
 returns 1 before it touches anything - no module, route, rule, set, chain or marker - and the run
 ends there, as `tunnel_apply` would end it.
 
 The firmware's firewall rebuilds take `XRAY_TPROXY` away: KeeneticOS's NDM deletes it (every WAN
 lease renewal did on the KN-4521), Merlin's firewall start empties it (`iptables -t mangle -F`).
 Until the hook's apply puts it back, an Xray client's packets are neither proxied nor marked, and
-they would reach main and the WAN. ip rules survive both, so every client `XRAY_CLIENTS` holds has
-guards (`lib/guard.sh`): ip rules by source and LAN interface (`platform_lan_ifaces`; `iif` takes
-one name, so each interface has its own) at Xray's guard preferences, 16897-16898, after Tunnel
-Director's 16895-16896 and the direct rule at 16894. Xray cannot be reached without the chain, so
-they refuse a client's packets, but for the private ranges and its address exclusions, which go
-direct. The fixture's client, with `exclude_ips` `5.6.7.8` and `10.20.0.0/16`:
+they would reach main and the WAN. ip rules survive both - on Asuswrt-Merlin a WAN coming up flushes
+them too (below) - so every client `XRAY_CLIENTS` holds has guards (`lib/guard.sh`): ip rules by
+source and LAN interface (`platform_lan_ifaces`; `iif` takes one name, so each interface has its
+own) at Xray's guard preferences, 16897-16898, after Tunnel Director's 16895-16896 and the direct
+rule at 16894. Xray cannot be reached without the chain, so they refuse a client's packets, but for
+the private ranges and its address exclusions, which go direct. The fixture's client, with
+`exclude_ips` `5.6.7.8` and `10.20.0.0/16`:
 
 ```
 16897: from 192.168.1.100 to 10.0.0.0/8 iif br0 lookup main     # likewise 172.16.0.0/12,
@@ -320,6 +321,20 @@ at preference 0, answers traffic to the router before any guard. An `exclude_ips
 gets its guard only where ip and ipset read it as written (`is_ipv4_net`) and it is no `/0`, which
 no `hash:net` set takes: IPv6, a leading zero (ipset refuses it, ip reads `010` as 8) or a `/0`
 gets none, and costs the apply nothing.
+
+On Asuswrt-Merlin a WAN coming up flushes the ip rule list, and Xray's rule at `rule_pref`, the
+direct rule and the guards go with it. So every client `XRAY_CLIENTS` holds has a pair of the fuse
+at pref 0 too, per LAN interface, beside Tunnel Director's clients (`tunnel-director.md`, "The
+fuse"): while the anchor at pref 1 is there the pair leads on through the rule list, and once the
+flush took it the client is refused whole - its private ranges and `exclude_ips` as well, which the
+guards would send direct - until a full apply commits the anchor again. `tproxy_apply` holds its
+rule at `rule_pref` for that commit, as ip prints it (`guard_held_add`, part `xray.rule`: the mark
+in hex, the mask left out when it is all ones, the table through `rt_table_label`), and Xray's
+guards are held by `guard_sync` (`xray.guards`). An apply of Xray alone (`apply xray`,
+`restart xray`) never commits: with the anchor in place it fuses the clients it added and checks
+its rules (`guard_fuse_settle xray`), and it runs in full while the fuse is blown
+(`guard_fuse_blown`). `tproxy_stop` removes the pairs of the clients only Xray guarded
+(`guard_clear`), the anchor with the last pair. Off on KeeneticOS (`platform_rule_fuse`).
 
 `_tproxy_guard_lines` takes the members from `ipset list` (`_tproxy_members`), sorted - the kernel
 lists them in hash order, which a swap of the set changes - and `_tproxy_guards_sync` hands their
@@ -361,7 +376,7 @@ resolve_exclude_set "<country_code>"  # Returns: <country_code>_ext if exists, e
 | `tproxy_status()` | Show XRAY_TPROXY chain, routing, the direct rule and the guards - listed, or counted per preference under `GUARD_STATUS_BRIEF=1`, as the full `status` runs it - xray process |
 | `tproxy_apply()` | The make half of an apply: routing, sets, the direct rule, chain swapped in, then the guards; clients added, never removed; soft-fail if unavailable; rc 1, nothing touched, for a layout `guard_layout_check` refuses |
 | `tproxy_prune([addr...])` | The break half: `XRAY_CLIENTS` swapped to the effective clients (paused ones subtracted, non-IPv4 entries skipped) plus every named address the live set holds; one the new set already matches (a host inside an effective network, `x/32` of an effective `x`) is not kept as an element of its own; the guards follow the set after the swap, and while the chain does not answer for its direct mark only those of the clients it let go are dropped; always returns 0 and leaves the ready marker alone |
-| `tproxy_stop()` | Remove chain and routing (an interrupted swap's shadows included) and Xray's guards; the direct rule once neither module needs it |
+| `tproxy_stop()` | Remove chain and routing (an interrupted swap's shadows included), Xray's guards and the pairs of the fuse only its clients had; the direct rule once neither module needs it |
 | `tproxy_restart_process()` | Restart Xray process via Entware init script |
 | `tproxy_get_required_ipsets()` | Return list of valid exclude ipsets (unknown codes dropped with a WARN) |
 

@@ -278,6 +278,63 @@ marker, so the apply that follows rebuilds instead of reading the restored
 chain as applied. `nat-start` puts the interface tunnels' `MASQUERADE` back the
 same way, ahead of its apply.
 
+### Asuswrt-Merlin flushes the ip rule list when a WAN comes up
+
+**Problem**: `wan_up()` in the firmware's `rc/wan.c` (Merlin 388) starts `wan-event` without
+waiting, rebuilds the firewall (`firewall-start` at its end, again without waiting), and then runs
+`add_multi_routes()`: `ip rule flush`, and main's rule at 32766 and default's at 32767 put back
+alone. wanduck's switch between the WANs calls it too. A cable plugged back in, the backup WAN
+taking over or handing back, an Apply on the WAN page: every ip rule of ours goes - Xray's at 200,
+the lookup and block rules, the direct rule, the guards - and an apply the hooks queued that
+finished before the flush leaves nothing behind it. `/tmp/vpn-director.log` on the RT-AX86U showed
+it on 2026-11-29: every WAN transition followed by "re-installed the ip rule at pref 16384" and
+"Added ip rule: pref 200", and the devices on a tunnel or on Xray on the WAN until then.
+
+The flush deletes only the rules the kernel dumps with `FRA_PRIORITY`, in ascending pref, and the
+kernel dumps a rule at pref 0 without it: every rule there survives, as `0: from all lookup local`
+always has (`net/core/fib_rules.c` of the HND 4.1 kernel, `ip/iprule.c` of iproute2 3.x and 5.11).
+An explicit `pref 0` is honoured on add.
+
+**Solution**: the fuse (`lib/guard.sh`; `tunnel-director.md`, "The fuse"). Per protected client
+and LAN interface, `from <client> iif br0 goto 1` then `... prohibit` at pref 0, and the anchor
+`1: from all nop`. A goto whose target is gone is listed `[unresolved]` and skipped, so the flush,
+which takes the anchor first, leaves each client facing its `prohibit`; a rule added at pref 1
+resolves the gotos again, which is why the anchor goes in only by a full apply's commit, over a
+layout it checked whole, and why another owner's rule at pref 1 turns the fuse off. The hooks
+queue that apply (`VPD_FUSE_RECHECK=3`: once more 3 s after its commit), and `ensure-routes`
+checks every minute. Never assume an ip rule outlives the next WAN event on Merlin; KeeneticOS's
+NDM has left the list alone through every rebuild measured (`keenetic.md`).
+
+### Never delete at pref 0 by preference alone
+
+**Problem**: `ip rule del pref 0` deletes the first rule at pref 0, and that is
+`0: from all lookup local`: every packet to the router - DNS, the Web UI, ssh, the tunnels'
+own traffic - stops being delivered. A teardown loop that deletes "by preference until none is
+left", as `tunnel_stop` does for its ranges, would empty pref 0 entirely.
+
+**Solution**: every delete at pref 0 names the rule whole - `ip rule del pref 0 from <client> iif
+<lan> goto 1`, `... prohibit` (`_guard_fuse_del`) - and only a rule of the fuse's shape
+(`_guard_is fuse`) is ever deleted there. `guard_layout_check` refuses a `pref_base` or a
+`rule_pref` at or below 1, so no range of ours reaches pref 0 or the anchor, and `tunnel_stop`,
+which runs with whatever `pref_base` the config holds, skips both. The firmware deletes
+some rules by selector alone too: `ip rule del iif <bridge>` (`sdn.c`, `vpnc_fusion.c`) takes the
+first rule with that `iif`, the goto of the first pair of the fuse; the minute check rebuilds it
+(`guard_fuse_check`, `_guard_fuse_fix`).
+
+### A rule added without a pref lands at 0 once one of ours is there
+
+**Problem**: the kernel picks a pref only when none is given (`fib_default_rule_pref`): the pref
+of the second rule in the list less one - 32765 with main's rule second, 199 with Xray's at 200 -
+or 0 when that rule is at 0. Once the fuse has put a rule at pref 0, the second rule is ours, and any
+`ip rule add` without a pref - by an add-on, a script of the owner's - lands at pref 0, ahead of
+every rule but the local one and the fuse (rules of one pref are tried in the order they went in,
+a new one after them).
+
+**Solution**: every `ip rule add` of ours passes a pref, and so does the firmware's (checked:
+`rc/wan.c`, `firewall.c`, `services.c`, `vpn.c`, `sdn.c`, `wireguard.c`, `vpnc_fusion.c`,
+`libovpn/`). `status` names every rule at pref 0 that is neither the local rule nor the fuse's
+(`guard_fuse_status`), so one that landed there is seen; the fuse's own deletes never touch it.
+
 ### An apply never flushes a live chain or set
 
 **Problem**: `create_fw_chain -f` on a chain the PREROUTING jumps lead to,

@@ -69,10 +69,22 @@ teardown() {
         _cleanup_tmp
     fi
 
+    # No code of ours may ever delete "0: from all lookup local": without it the router answers
+    # nothing sent to itself. The ip mock leaves this marker when "ip rule del pref 0" without
+    # selectors took it, and every test fails on it here; one that deletes it on purpose removes
+    # the marker itself.
+    local local_rule_deleted=0
+    [[ ! -e /tmp/bats_test_ip_local_deleted ]] || local_rule_deleted=1
+
     # Cleanup temp files if any
     rm -rf /tmp/bats_test_*
     # Cleanup tunnel director state files
     rm -rf /tmp/tunnel_director/*
+
+    if (( local_rule_deleted )); then
+        echo "the local rule was deleted: ip rule del pref 0 without selectors" >&2
+        return 1
+    fi
 }
 
 # Helper to source common.sh with mocks

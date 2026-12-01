@@ -1,0 +1,34 @@
+#!/bin/sh
+# Asuswrt-Merlin runs /jffs/scripts/wgclient-start <unit> at the end of a
+# WireGuard client's start, once its interface and routes are up. That file is
+# shared with the owner and other add-ons: VPN Director puts one line into it
+# (vpn-director.sh hooks), which calls this script with the same argument.
+#
+# The client's interface was created anew, and the route of Tunnel Director's
+# own table went with the old one: its devices are refused until an apply puts
+# it back - this one, queued at once. The apply is detached, its descriptors
+# closed; it waits for the commands after our line in the shared file.
+# --unless-stopped: a stopped VPN Director has no route to put back.
+
+# Asuswrt-Merlin runs everything under umask 0; nothing this creates may be writable by others.
+umask 022
+PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+VPD_SCRIPT="${VPD_SCRIPT:-/opt/vpn-director/vpn-director.sh}"
+
+if [ -x "$VPD_SCRIPT" ]; then
+    # The apply waits for the shell running the shared hook - VPD_HOOK_SHELL,
+    # which our line there passes - a minute at most, as the other hooks do.
+    # VPD_FUSE_RECHECK: the apply checks the fuse's anchor once more after its
+    # commit (vpn-director.sh).
+    (
+        n=0
+        while [ -n "${VPD_HOOK_SHELL:-}" ] && [ "$n" -lt 60 ] && kill -0 "$VPD_HOOK_SHELL" 2>/dev/null; do
+            sleep 1
+            n=$((n + 1))
+        done
+        export VPD_FUSE_RECHECK=3
+        exec "$VPD_SCRIPT" --unless-stopped --wait apply
+    ) </dev/null >/dev/null 2>&1 &
+else
+    logger -t "wgclient-start" "vpn-director not found at $VPD_SCRIPT"
+fi

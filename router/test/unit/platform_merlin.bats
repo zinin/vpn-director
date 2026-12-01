@@ -233,12 +233,22 @@ esac"
     refute_output
 }
 
-@test "platform_tunnel_table: the id itself; main stays main" {
+@test "platform_tunnel_table: Merlin's firmware tunnels get 2000 + idx, main stays main" {
     load_platform
     run platform_tunnel_table wgc1 0
-    assert_output "wgc1"
-    run platform_tunnel_table main 3
+    assert_success
+    assert_output "2000"
+    run platform_tunnel_table ovpnc2 3
+    assert_success
+    assert_output "2003"
+    run platform_tunnel_table main 5
     assert_output "main"
+    run platform_tunnel_table ovpnc2 ""
+    assert_failure
+    refute_output
+    run platform_tunnel_table foo 1
+    assert_failure
+    refute_output
 }
 
 @test "platform_tunnel_table: an id that is not a tunnel fails" {
@@ -280,6 +290,14 @@ with_tun_addr() {
     assert_output "default via 10.74.150.254 dev tun12"
 }
 
+@test "platform_tunnel_route: a point-to-point address gives its peer as the gateway" {
+    load_platform
+    with_tun_addr "tun11 10.8.0.6 peer 10.8.0.5/32"
+    run platform_tunnel_route ovpnc1
+    assert_success
+    assert_output "default via 10.8.0.5 dev tun11"
+}
+
 @test "platform_tunnel_route: nothing while the OpenVPN tunnel has no address" {
     load_platform
     with_tun_addr "tun11 10.73.149.53/24"
@@ -299,10 +317,44 @@ with_tun_addr() {
     assert_success
     run platform_tunnel_route_ensure ovpnc2 1
     assert_success
-    assert_equal "$(grep -c 'ip route replace default via 10.74.150.1 dev tun12 table ovpnc2' /tmp/bats_ip_calls.log)" 2
+    assert_equal "$(grep -c 'ip route replace default via 10.74.150.1 dev tun12 table 2001' /tmp/bats_ip_calls.log)" 2
     run platform_tunnel_route_ensure wgc1 0 ""
     assert_success
-    grep -q 'ip route replace default dev wgc1 table wgc1' /tmp/bats_ip_calls.log
+    grep -q 'ip route replace default dev wgc1 table 2000' /tmp/bats_ip_calls.log
+}
+
+# A connection the router redirects to a LAN host after TUN_DIR marked it - a port forward reached
+# through the WAN address (NAT loopback), DNS Director's redirect to a LAN resolver - is routed by
+# the mark into the tunnel's own table. The firmware's ovpncN, a copy of main, held the LAN's
+# network; ours holds it too, and nothing else of main: a network behind the WAN stays out.
+@test "platform_tunnel_route_ensure: the LAN's networks go into the tunnel's own table, nothing else of main" {
+    load_platform
+    with_tun_addr "tun12 10.74.150.53/24"
+    ip route add 192.168.50.0/24 dev br0 proto kernel scope link table main
+    ip route add 10.99.0.0/24 dev eth0 proto kernel scope link table main
+    ip route add default via 10.99.0.1 dev eth0 table main
+    run platform_tunnel_route_ensure ovpnc2 1
+    assert_success
+    run ip route show table 2001
+    assert_line '192.168.50.0/24 dev br0'
+    assert_line 'default via 10.74.150.1 dev tun12'
+    refute_line --partial 'eth0'
+    run platform_tunnel_route_ensure wgc1 0
+    assert_success
+    run ip route show table 2000
+    assert_line '192.168.50.0/24 dev br0'
+    assert_line 'default dev wgc1'
+    refute_line --partial 'eth0'
+}
+
+@test "platform_tunnel_route_ensure: the default goes into the tunnel's own table, never into ovpncN" {
+    load_platform
+    with_tun_addr "tun12 10.74.150.53/24"
+    : > /tmp/bats_ip_calls.log
+    run platform_tunnel_route_ensure ovpnc2 1
+    assert_success
+    grep -qx 'ip route replace default via 10.74.150.1 dev tun12 table 2001' /tmp/bats_ip_calls.log
+    refute grep -q 'table ovpnc2' /tmp/bats_ip_calls.log
 }
 
 @test "platform_tunnel_route_ensure: passes the gateway on and fails for a down OpenVPN tunnel" {
@@ -311,11 +363,11 @@ with_tun_addr() {
     : > /tmp/bats_ip_calls.log
     run platform_tunnel_route_ensure ovpnc2 1 10.74.150.254
     assert_success
-    grep -q 'ip route replace default via 10.74.150.254 dev tun12 table ovpnc2' /tmp/bats_ip_calls.log
+    grep -q 'ip route replace default via 10.74.150.254 dev tun12 table 2001' /tmp/bats_ip_calls.log
     : > /tmp/bats_ip_calls.log
     run platform_tunnel_route_ensure ovpnc1 0
     assert_failure
-    refute grep -q 'table ovpnc1' /tmp/bats_ip_calls.log
+    refute grep -q 'ip route replace' /tmp/bats_ip_calls.log
 }
 
 @test "platform_tunnel_route_ensure and _table_release: main touches no table" {
@@ -328,17 +380,18 @@ with_tun_addr() {
     [ ! -s /tmp/bats_ip_calls.log ]
 }
 
-# Unlike Keenetic, Merlin must not flush ovpncN/wgcN: firmware keeps LAN
-# routes, the tunnel prefix and DNS there. Stopping Tunnel Director only
-# drops the ip rule; the table stays.
-@test "platform_tunnel_table_release: does not flush a firmware table" {
+# The table is Tunnel Director's own, as on KeeneticOS: a release flushes it. The firmware's
+# ovpncN and wgcN are never flushed; in "No" mode the default an earlier version left in ovpncN
+# still goes.
+@test "platform_tunnel_table_release: flushes the tunnel's own table and keeps the No-mode cleanup" {
     load_platform
+    with_ovpn_modes 0 2
     : > /tmp/bats_ip_calls.log
-    run platform_tunnel_table_release ovpnc2 1
+    run platform_tunnel_table_release ovpnc1 2
     assert_success
-    run platform_tunnel_table_release wgc1 0
-    assert_success
-    [ ! -s /tmp/bats_ip_calls.log ]
+    grep -qx 'ip route del default dev tun11 table ovpnc1' /tmp/bats_ip_calls.log
+    grep -qx 'ip route flush table 2002' /tmp/bats_ip_calls.log
+    refute grep -q 'flush table ovpnc' /tmp/bats_ip_calls.log
 }
 
 # Out of VPN Director mode the client's table is the one the firmware routes the
@@ -394,7 +447,7 @@ with_tun_addr() {
     assert_success
     run platform_tunnel_table_release wgc1 0
     assert_success
-    [[ ! -s /tmp/bats_ip_calls.log ]]
+    refute grep -q 'ip route del' /tmp/bats_ip_calls.log
 }
 
 @test "_merlin_drop_default: only complete ovpncN ids can have a default removed" {
@@ -415,6 +468,15 @@ with_tun_addr() {
 # refute_output is the load-bearing half: a target name leaking out of this
 # platform would add a rule naming a target the Merlin kernel does not have,
 # and every apply would die on it.
+# The firmware flushes the ip rule list when a WAN comes up (add_multi_routes in rc/wan.c), and the
+# flush leaves every rule at pref 0: the fuse is on.
+@test "platform_rule_fuse: on for Asuswrt-Merlin" {
+    load_platform
+    run platform_rule_fuse
+    assert_success
+    refute_output
+}
+
 @test "platform_tunnel_offload_target: merlin has no fast path to opt out of" {
     load_platform
     run platform_tunnel_offload_target
@@ -596,9 +658,9 @@ shared_hook() {
     : | shared_hook wan-event
     run platform_hooks_install
     assert_success
-    [ "${#lines[@]}" -eq 3 ]
+    [ "${#lines[@]}" -eq 5 ]
     local h
-    for h in firewall-start wan-event nat-start; do
+    for h in firewall-start wan-event nat-start openvpn-event wgclient-start; do
         assert_line "ok: $VPD_JFFS_SCRIPTS_DIR/$h: created"
         [ -x "$VPD_JFFS_SCRIPTS_DIR/$h" ]
         assert_hook "$h" "$(printf '#!/bin/sh\n%s' "$(_merlin_hook_line "$h")")"
@@ -819,5 +881,7 @@ shared_hook() {
     assert_success
     assert_output "$VPD_JFFS_SCRIPTS_DIR/firewall-start: vpn-director line in place
 $VPD_JFFS_SCRIPTS_DIR/wan-event: not executable; run vpn-director.sh hooks
-$VPD_JFFS_SCRIPTS_DIR/nat-start: no vpn-director line; run vpn-director.sh hooks"
+$VPD_JFFS_SCRIPTS_DIR/nat-start: no vpn-director line; run vpn-director.sh hooks
+$VPD_JFFS_SCRIPTS_DIR/openvpn-event: no vpn-director line; run vpn-director.sh hooks
+$VPD_JFFS_SCRIPTS_DIR/wgclient-start: no vpn-director line; run vpn-director.sh hooks"
 }

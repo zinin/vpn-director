@@ -113,8 +113,10 @@ TUNNEL_UNCARRIED=()
 # it whenever the same configuration is to give other rules: the first apply after the upgrade is
 # then a rebuild, where an unchanged hash would take the up-to-date path, which looks for the MARK
 # rules alone and leaves the old ones in place. 2: the offload opt-out opens each client's block,
-# and each exclusion sets the direct mark before it returns.
-_tunnel_format=2
+# and each exclusion sets the direct mark before it returns. 3: Asuswrt-Merlin's firmware tunnels
+# route through tables of their own (2000 + idx, platform_tunnel_table), no longer through the
+# firmware's ovpncN and wgcN.
+_tunnel_format=3
 
 ###################################################################################################
 # Internal helper functions (defined before --source-only for testability)
@@ -348,6 +350,7 @@ _tunnel_rule_ensure() {
     mark_hex=$(_tunnel_mark_hex "$idx")
     table="$(vpd_tunnel_table "$tunnel" "$idx")"
     if _tunnel_rule_listed "$pref" "$mark_hex" "$table"; then
+        _tunnel_held_add "$pref" "$mark_hex" lookup "$table"
         return 0
     fi
     _tunnel_pref_make_way "$pref" "$mark_hex"
@@ -356,7 +359,18 @@ _tunnel_rule_ensure() {
         return 1
     fi
     log "Tunnel '$tunnel': re-installed the ip rule at pref $pref"
+    _tunnel_held_add "$pref" "$mark_hex" lookup "$table"
     return 0
+}
+
+# _tunnel_held_add <pref> <mark_hex> <action...> - hold a slot's rule as ip prints it (guard_held_add,
+# part tunnel.slots): "from all fwmark <mark>/<mask> <action>", the mask left out when it is all ones.
+_tunnel_held_add() {
+    local pref="$1" mark_hex="$2" fwmark
+    shift 2
+    fwmark="$mark_hex/$_tunnel_mark_mask_hex"
+    [[ $_tunnel_mark_mask_hex != 0xffffffff ]] || fwmark="$mark_hex"
+    guard_held_add tunnel.slots "$pref" from all fwmark "$fwmark" "$@"
 }
 
 # _tunnel_mark_hex <idx> - the fwmark of the tunnel in slot idx, as ip prints it
@@ -894,7 +908,7 @@ _tunnel_guard_lines() {
 #
 # The lookup follows the slot's own lookup rule, found in the listing <rules>
 # (_tunnel_rule_listed), so an unmarked packet goes where the slot sends its marks. While that rule
-# is not listed - refused, as Asuswrt-Merlin's iproute2 refuses a wgcN its rt_tables does not name;
+# is not listed - refused by the kernel, or by an iproute2 that does not know a table's name;
 # taken off a slot with no table to route through (_tunnel_unroute); never there for a key the
 # layer names no table for - the marks meet the block rule, and the guard is the refusal alone. A
 # line the kernel refuses on every apply would keep each sync from completing, and the list that
@@ -971,12 +985,14 @@ _tunnel_block_ensure() {
     [[ $tunnel != main ]] || return 0
     pref=$(_tunnel_block_pref "$idx")
     mark_hex=$(_tunnel_mark_hex "$idx")
-    _tunnel_block_listed "$pref" "$mark_hex" && return 0
-    _tunnel_pref_make_way "$pref" "$mark_hex"
-    if ! ip rule add pref "$pref" fwmark "$mark_hex/$_tunnel_mark_mask_hex" prohibit 2>/dev/null; then
-        log -l ERROR "Tunnel '$tunnel': the block rule did not go in (pref=$pref fwmark=$mark_hex); while its table has no route its clients fall through to main"
-        return 1
+    if ! _tunnel_block_listed "$pref" "$mark_hex"; then
+        _tunnel_pref_make_way "$pref" "$mark_hex"
+        if ! ip rule add pref "$pref" fwmark "$mark_hex/$_tunnel_mark_mask_hex" prohibit 2>/dev/null; then
+            log -l ERROR "Tunnel '$tunnel': the block rule did not go in (pref=$pref fwmark=$mark_hex); while its table has no route its clients fall through to main"
+            return 1
+        fi
     fi
+    _tunnel_held_add "$pref" "$mark_hex" prohibit
     return 0
 }
 
@@ -1137,6 +1153,36 @@ _tunnel_slot_release() {
     log "Tunnel '$tunnel': released slot $idx"
 }
 
+# _tunnel_routes_write - record "<iface> <table>" of every firmware tunnel of TUN_DIR_TABLES the
+# platform lists - main left out, and the interface tunnels, which IFTUNNEL_STATE_FILE records - for
+# the minute check (vpd_routes_missing): an interface that is UP while its table holds no default is
+# a tunnel that came back without its route. A tunnel the platform does not list - an OpenVPN client
+# out of VPN Director mode - is left out: its route never goes in, and the check would apply every
+# minute for it. Through a file beside it and a rename; no row removes the record. A write that
+# fails is a WARN.
+_tunnel_routes_write() {
+    local idx tunnel iface table lines="" new="$TUN_DIR_ROUTES.new"
+    if [[ -f $TUN_DIR_TABLES ]]; then
+        while read -r idx tunnel; do
+            [[ -n $tunnel && $tunnel != main ]] || continue
+            ! iftunnel_is "$tunnel" || continue
+            _tunnel_table_allowed "$tunnel" || continue
+            iface=$(vpd_tunnel_iface "$tunnel" 2>/dev/null) || continue
+            table=$(vpd_tunnel_table "$tunnel" "$idx" 2>/dev/null) || continue
+            lines+="$iface $table"$'\n'
+        done < "$TUN_DIR_TABLES"
+    fi
+    if [[ -z $lines ]]; then
+        rm -f "$TUN_DIR_ROUTES"
+        return 0
+    fi
+    if ! { mkdir -p "${TUN_DIR_ROUTES%/*}" && printf '%s' "$lines" > "$new" && mv -f "$new" "$TUN_DIR_ROUTES"; } 2>/dev/null; then
+        rm -f "$new" 2>/dev/null || true
+        log -l WARN "Tunnel Director: cannot write $TUN_DIR_ROUTES; ensure-routes does not see the firmware tunnels"
+    fi
+    return 0
+}
+
 # _tunnel_tables_write <file>... - make TUN_DIR_TABLES the lines of <file>...,
 # each once, in one step: they go into a file beside it, which a rename then
 # puts in its place. Written in place, the record was emptied before the new
@@ -1285,6 +1331,7 @@ tunnel_clients() {
 # -------------------------------------------------------------------------------------------------
 tunnel_stop() {
     _tunnel_init
+    guard_held_reset tunnel.slots
 
     log "Stopping Tunnel Director..."
 
@@ -1325,9 +1372,12 @@ tunnel_stop() {
     # and from tunnel_apply's no-tunnels branch, ahead of that check - and
     # "ip rule del pref N" deletes a rule at N, whoever owns it. At 32766 and
     # 32767 those are main's and the default's: the router's routing would go
-    # with them.
+    # with them. Nor does it touch pref 0, where "ip rule del pref 0" takes the local rule - every
+    # packet to the router - or the fuse's anchor at 1: guard_layout_check refuses such a base, but
+    # only an apply runs it.
     for ((i = 0; i < 2 * max_rules; i++)); do
         (( pref_base + i < 32766 )) || break
+        (( pref_base + i > GUARD_ANCHOR_PREF )) || continue
         ip rule del pref $((pref_base + i)) 2>/dev/null || true
     done
 
@@ -1357,7 +1407,7 @@ tunnel_stop() {
     fi
 
     # Clear hash file
-    rm -f "$TUN_DIR_HASH" "$TUN_DIR_RESTORED" "$TUN_DIR_FAILOVER_READY" "$IFTUNNEL_STATE_FILE"
+    rm -f "$TUN_DIR_HASH" "$TUN_DIR_RESTORED" "$TUN_DIR_FAILOVER_READY" "$IFTUNNEL_STATE_FILE" "$TUN_DIR_ROUTES"
 
     log "Tunnel Director stopped"
     return 0
@@ -1397,8 +1447,10 @@ tunnel_stop() {
 # chain is in place, its client is carried.
 # -------------------------------------------------------------------------------------------------
 tunnel_apply() {
-    # Before anything else: a run never hands on what an earlier one reported.
+    # Before anything else: a run never hands on what an earlier one reported, nor holds the rules
+    # an earlier one put in (guard_held).
     TUNNEL_UNCARRIED=()
+    guard_held_reset tunnel.slots
     _tunnel_init
 
     local changes=0
@@ -1544,6 +1596,7 @@ tunnel_apply() {
         fi
         iftunnel_state_write "$TUN_DIR_TABLES" ||
             log -l WARN "Tunnel Director: cannot write $IFTUNNEL_STATE_FILE; ensure-routes does not see the interface tunnels"
+        _tunnel_routes_write
         log "Rules are applied and up-to-date"
         return 0
     fi
@@ -1672,9 +1725,10 @@ tunnel_apply() {
             # ensuring a route but before recording its slot left the route
             # with no record, and a route_ensure that fails now (interface
             # down) would leave the previous owner's route behind the ip rule
-            # installed below. For Merlin's firmware tunnels the release is a
-            # no-op; for an interface tunnel it also takes the interface's NAT
-            # and MSS rules, which the route ensure right after puts back.
+            # installed below. The release flushes the slot's table - Tunnel
+            # Director's own on either platform; for an interface tunnel it also
+            # takes the interface's NAT and MSS rules, which the route ensure
+            # right after puts back.
             vpd_tunnel_table_release "$tunnel" "$tunnel_idx" || true
             if ! vpd_tunnel_route_ensure "$tunnel" "$tunnel_idx" "$(_tunnel_gateway "$tunnel")"; then
                 _tunnel_route_warn "$tunnel"
@@ -1691,6 +1745,8 @@ tunnel_apply() {
                 log -l ERROR "Failed to add ip rule: pref=$pref fwmark=$mark_hex lookup=$table"
                 warnings=1
                 rule_ok=0
+            else
+                _tunnel_held_add "$pref" "$mark_hex" lookup "$table"
             fi
         fi
         # What a former pref_base left of the slot goes once the slot's own
@@ -1772,6 +1828,7 @@ tunnel_apply() {
         # a rebuild too, since this one records no hash.
         iftunnel_state_write "$TUN_DIR_TABLES" ||
             log -l WARN "Tunnel Director: cannot write $IFTUNNEL_STATE_FILE; ensure-routes does not see the interface tunnels"
+        _tunnel_routes_write
     fi
 
     # 4. The hash is what makes the next apply take the up-to-date branch, so it

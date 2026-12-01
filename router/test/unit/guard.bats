@@ -720,12 +720,12 @@ last_add_before_first_del() {
     load_tunnel_module
     run guard_status tunnel
     assert_success
-    assert_output "No guards found."
+    assert_output $'No guards found.\nFuse: on (0 pairs)'
 
     guard_direct_ensure
     run guard_status xray
     assert_success
-    assert_output $'16894:\tfrom all fwmark 0x200/0x200 lookup main'
+    assert_output $'16894:\tfrom all fwmark 0x200/0x200 lookup main\nFuse: on (0 pairs)'
 
     guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc1\nfrom 192.168.1.5 iif br0 prohibit\nfrom 192.168.1.6 iif br0 prohibit'
     ip rule add pref 16896 from 192.168.1.7 iif br0 prohibit
@@ -737,6 +737,7 @@ last_add_before_first_del() {
 16895:	from 192.168.1.5 iif br0 prohibit
 16895:	from 192.168.1.6 iif br0 prohibit
 16896:	from 192.168.1.7 iif br0 prohibit
+Fuse: on (0 pairs)
 LIST
 )"
 
@@ -748,6 +749,7 @@ LIST
 Pref 16895: 3 guards
 Pref 16896: 1 guard
 "vpn-director.sh status tunnel" lists them
+Fuse: on (0 pairs)
 LIST
 )"
 }
@@ -761,7 +763,7 @@ LIST
     TUN_DIR_PREF_BASE=32256
     run guard_status tunnel
     assert_success
-    assert_output "No guards found."
+    assert_output $'No guards found.\nFuse: on (0 pairs)'
 }
 
 # ============================================================================
@@ -1190,4 +1192,588 @@ log_rule_changes() {
     assert_output --partial "pref 32767 reaches main's rule (32766)"
     run grep -E '^ip rule (add|del)' /tmp/bats_ip_calls.log
     refute_output
+}
+
+# ============================================================================
+# The rules an apply holds: what the fuse's commit checks the listing against
+# ============================================================================
+
+@test "guard_held: a part's lines come back normalized, once each" {
+    load_guard
+    guard_held_reset tunnel.guards
+    guard_held_add tunnel.guards 16895 from 192.168.1.5/32 iif br0 lookup 111
+    guard_held_add tunnel.guards 16895 from 192.168.1.5/32 iif br0 lookup 111
+    guard_held_add xray.rule 200 from all fwmark 0x100/0x100 lookup 100
+    run guard_held tunnel.guards
+    assert_output "16895: from 192.168.1.5 iif br0 lookup wgc1"
+    run guard_held
+    assert_output $'16895: from 192.168.1.5 iif br0 lookup wgc1\n200: from all fwmark 0x100/0x100 lookup wan0'
+    guard_held_touched tunnel.guards
+    run guard_held_touched xray.rule
+    assert_failure
+    guard_held_reset tunnel.guards
+    run guard_held tunnel.guards
+    refute_output
+}
+
+@test "guard_direct_ensure: holds the direct rule whether it went in or was there" {
+    load_guard
+    guard_direct_ensure
+    assert_equal "$(guard_held direct)" "16894: from all fwmark 0x200/0x200 lookup main"
+    guard_direct_ensure
+    assert_equal "$(guard_held direct)" "16894: from all fwmark 0x200/0x200 lookup main"
+}
+
+@test "guard_sync: holds the list at the preference it settled on" {
+    load_guard
+    guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc1\nfrom 192.168.1.5 iif br0 prohibit'
+    assert_equal "$(guard_held tunnel.guards)" $'16895: from 192.168.1.5 iif br0 lookup wgc1\n16895: from 192.168.1.5 iif br0 prohibit'
+    # A changed list goes in at the other preference, and the first goes.
+    guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc2\nfrom 192.168.1.5 iif br0 prohibit'
+    assert_equal "$(guard_held tunnel.guards)" $'16896: from 192.168.1.5 iif br0 lookup wgc2\n16896: from 192.168.1.5 iif br0 prohibit'
+}
+
+@test "guard_sync: a refused line is not held; the old guards it kept are" {
+    load_guard
+    guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc1\nfrom 192.168.1.5 iif br0 prohibit'
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == add && $* == *"pref 16896 from 192.168.1.5 iif br0 prohibit"* ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    # Not through `run`: the held rules have to outlive the call.
+    local rc=0
+    guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc2\nfrom 192.168.1.5 iif br0 prohibit' || rc=$?
+    assert_equal "$rc" 1
+    run guard_held tunnel.guards
+    assert_line '16896: from 192.168.1.5 iif br0 lookup wgc2'
+    assert_line '16895: from 192.168.1.5 iif br0 lookup wgc1'
+    assert_line '16895: from 192.168.1.5 iif br0 prohibit'
+    refute_line '16896: from 192.168.1.5 iif br0 prohibit'
+    assert_equal "${#lines[@]}" 3
+}
+
+# ============================================================================
+# The fuse's pairs at pref 0: what refuses a protected client once the firmware's flush of the
+# ip rule list has taken the anchor at pref 1
+# ============================================================================
+
+# hold_guards <owner> <client>... - the owner's guards as an apply holds them: per client the
+# refusal at the owner's first preference.
+hold_guards() {
+    local owner="$1" pref client
+    shift
+    pref=$(guard_owner_prefs "$owner")
+    guard_held_reset "$owner.guards"
+    for client in "$@"; do
+        guard_held_add "$owner.guards" "${pref%% *}" from "$client" iif br0 prohibit
+    done
+}
+
+# fuse_rules - the rules at pref 0 but the local one, as listed.
+fuse_rules() {
+    ip rule show | awk 'NR > 1 && /^0:/'
+}
+
+@test "guard_fuse_sync: one goto then one prohibit per client and LAN interface, after the local rule" {
+    load_guard
+    hold_guards tunnel 192.168.1.3 192.168.1.8
+    guard_fuse_sync
+    run ip rule show
+    assert_line --index 0 $'0:\tfrom all lookup local'
+    assert_line --index 1 $'0:\tfrom 192.168.1.3 iif br0 goto 1 [unresolved]'
+    assert_line --index 2 $'0:\tfrom 192.168.1.3 iif br0 prohibit'
+    assert_line --index 3 $'0:\tfrom 192.168.1.8 iif br0 goto 1 [unresolved]'
+    assert_line --index 4 $'0:\tfrom 192.168.1.8 iif br0 prohibit'
+    assert_equal "$(guard_held pairs)" $'0: from 192.168.1.3 iif br0 goto 1\n0: from 192.168.1.3 iif br0 prohibit\n0: from 192.168.1.8 iif br0 goto 1\n0: from 192.168.1.8 iif br0 prohibit'
+}
+
+@test "guard_fuse_sync: a client both owners guard gets one pair" {
+    load_guard
+    hold_guards tunnel 192.168.1.3
+    hold_guards xray 192.168.1.3
+    guard_fuse_sync
+    run fuse_rules
+    assert_output $'0:\tfrom 192.168.1.3 iif br0 goto 1 [unresolved]\n0:\tfrom 192.168.1.3 iif br0 prohibit'
+}
+
+@test "guard_fuse_sync: a half pair is rebuilt goto first" {
+    load_guard
+    hold_guards tunnel 192.168.1.3
+    local start
+    for start in P PG G; do
+        ip rule flush
+        case "$start" in
+            P)  ip rule add pref 0 from 192.168.1.3 iif br0 prohibit ;;
+            PG) ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+                ip rule add pref 0 from 192.168.1.3 iif br0 goto 1 ;;
+            G)  ip rule add pref 0 from 192.168.1.3 iif br0 goto 1 ;;
+        esac
+        ip rule add pref 1 nop
+        guard_fuse_sync
+        run fuse_rules
+        assert_output $'0:\tfrom 192.168.1.3 iif br0 goto 1\n0:\tfrom 192.168.1.3 iif br0 prohibit'
+        ip rule del pref 0 from 192.168.1.3 iif br0 goto 1
+        ip rule del pref 0 from 192.168.1.3 iif br0 prohibit
+    done
+    [ ! -e /tmp/bats_test_ip_local_deleted ]
+}
+
+@test "guard_fuse_sync: a client no owner guards any more loses its pair, goto first" {
+    load_guard
+    ip rule add pref 0 from 192.168.1.9 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.9 iif br0 prohibit
+    hold_guards tunnel 192.168.1.3
+    : > /tmp/bats_ip_calls.log
+    guard_fuse_sync
+    run fuse_rules
+    refute_output --partial '192.168.1.9'
+    run grep -n 'ip rule del pref 0 from 192.168.1.9' /tmp/bats_ip_calls.log
+    assert_line --index 0 --partial 'from 192.168.1.9 iif br0 goto 1'
+    assert_line --index 1 --partial 'from 192.168.1.9 iif br0 prohibit'
+}
+
+@test "guard_fuse_sync: a rule at pref 0 that is not the fuse's stays" {
+    load_guard
+    ip rule add pref 0 from 192.168.1.50 lookup 300
+    hold_guards tunnel 192.168.1.3
+    guard_fuse_sync
+    run ip rule show
+    assert_line $'0:\tfrom 192.168.1.50 lookup 300'
+    guard_fuse_clear
+    run ip rule show
+    assert_line $'0:\tfrom 192.168.1.50 lookup 300'
+    refute_line --partial 'from 192.168.1.3'
+    [ ! -e /tmp/bats_test_ip_local_deleted ]
+}
+
+@test "guard_fuse_sync: the other owner's record supplies its clients" {
+    load_guard
+    _guard_fuse_record_write xray.guards '16897: from 192.168.1.8 iif br0 prohibit'
+    hold_guards tunnel 192.168.1.3
+    guard_fuse_sync
+    run fuse_rules
+    assert_line --partial 'from 192.168.1.3 iif br0 goto 1'
+    assert_line --partial 'from 192.168.1.8 iif br0 goto 1'
+    assert_equal "${#lines[@]}" 4
+}
+
+@test "guard_fuse_clear: stop xray keeps a pair Tunnel Director still guards; stop tunnel takes it and the anchor" {
+    load_guard
+    _guard_fuse_record_write tunnel.guards '16895: from 192.168.1.3 iif br0 prohibit'
+    _guard_fuse_record_write xray.guards '16897: from 192.168.1.3 iif br0 prohibit'
+    ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    ip rule add pref 1 nop
+    guard_clear xray
+    run ip rule show
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 goto 1'
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 prohibit'
+    assert_line $'1:\tfrom all nop'
+    guard_clear tunnel
+    run ip rule show
+    refute_line --partial 'from 192.168.1.3'
+    refute_line $'1:\tfrom all nop'
+    run ls -A "$GUARD_STATE_DIR/fuse"
+    refute_output
+}
+
+@test "guard_fuse_sync: nothing on KeeneticOS" {
+    export VPD_PLATFORM=keenetic
+    load_guard
+    hold_guards tunnel 192.168.1.3
+    : > /tmp/bats_ip_calls.log
+    guard_fuse_sync
+    run grep 'pref 0' /tmp/bats_ip_calls.log
+    refute_output
+}
+
+# A stop only takes pairs away: one it put in without the anchor would refuse its client.
+@test "guard_fuse_clear: a stop puts no pair in" {
+    load_guard
+    hold_guards tunnel 192.168.1.5
+    guard_fuse_clear xray
+    run fuse_rules
+    refute_output
+}
+
+# ============================================================================
+# The fuse's anchor: it goes in only over a whole layout, and comes out at the first sign that the
+# layout is not whole any more
+# ============================================================================
+
+# fuse_layout <client>... - what a full apply leaves before its commit: the direct rule and Tunnel
+# Director's guards of the clients, put in and held.
+fuse_layout() {
+    local client lines=""
+    guard_direct_ensure
+    for client in "$@"; do
+        lines+="from $client iif br0 prohibit"$'\n'
+    done
+    guard_sync tunnel "$lines"
+}
+
+@test "guard_fuse_commit: the pairs, then the anchor, and every part recorded" {
+    load_guard
+    fuse_layout 192.168.1.3
+    : > /tmp/bats_ip_calls.log
+    guard_fuse_commit
+    run grep -n -E '^ip rule add pref (0|1) ' /tmp/bats_ip_calls.log
+    assert_line --index 0 --partial 'ip rule add pref 0 from 192.168.1.3 iif br0 goto 1'
+    assert_line --index 1 --partial 'ip rule add pref 0 from 192.168.1.3 iif br0 prohibit'
+    assert_line --index 2 --partial 'ip rule add pref 1 nop'
+    run ip rule show
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 goto 1'
+    assert_line $'1:\tfrom all nop'
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/direct")" '16894: from all fwmark 0x200/0x200 lookup main'
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/tunnel.guards")" '16895: from 192.168.1.3 iif br0 prohibit'
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/pairs")" $'0: from 192.168.1.3 iif br0 goto 1\n0: from 192.168.1.3 iif br0 prohibit'
+}
+
+@test "guard_fuse_commit: a held rule that is not listed leaves the anchor out, rc 2" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_held_reset tunnel.slots
+    guard_held_add tunnel.slots 16384 from all fwmark 0x10000/0xff0000 lookup 2000
+    run guard_fuse_commit
+    assert_equal "$status" 2
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+}
+
+@test "guard_fuse_commit: a rule gone after the anchor went in takes the anchor out again" {
+    load_guard
+    fuse_layout 192.168.1.3
+    ip() {
+        command ip "$@"
+        if [[ $* == "rule add pref 1 nop" ]]; then
+            command ip rule del pref 16894 fwmark 0x200/0x200 lookup main
+        fi
+    }
+    local rc=0
+    guard_fuse_commit || rc=$?
+    assert_equal "$rc" 2
+    unset -f ip
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+}
+
+@test "guard_fuse_commit: a rule of another owner at pref 1 turns the fuse off" {
+    load_guard
+    fuse_layout 192.168.1.3
+    ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    ip rule add pref 1 from 192.168.1.77 lookup 300
+    run guard_fuse_commit
+    assert_success
+    assert_output --partial "The fuse is off: pref 1 holds a rule that is not its anchor: from 192.168.1.77 lookup 300"
+    run ip rule show
+    refute_line --partial 'iif br0 goto 1'
+    refute_line $'0:\tfrom 192.168.1.3 iif br0 prohibit'
+    refute_line $'1:\tfrom all nop'
+    assert_line $'1:\tfrom 192.168.1.77 lookup 300'
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/off")" 'from 192.168.1.77 lookup 300'
+}
+
+@test "guard_fuse_commit: no protected client - no pair, no anchor, no record" {
+    load_guard
+    fuse_layout
+    run guard_fuse_commit
+    assert_success
+    run ip rule show
+    refute_line --regexp '^(0|1):.*(goto|nop|prohibit)'
+    [ -z "$(ls -A "$GUARD_STATE_DIR/fuse" 2>/dev/null)" ]
+}
+
+@test "guard_fuse_commit: a listing that fails adds and deletes nothing, rc 2" {
+    load_guard
+    fuse_layout 192.168.1.3
+    : > /tmp/bats_ip_calls.log
+    ip() {
+        [[ ${1:-} == rule && ${2:-} == show ]] && return 1
+        command ip "$@"
+    }
+    run guard_fuse_commit
+    assert_equal "$status" 2
+    run grep -E '^ip rule (add|del)' /tmp/bats_ip_calls.log
+    refute_output
+}
+
+@test "guard_fuse_blown: pairs without the anchor" {
+    load_guard
+    run guard_fuse_blown
+    assert_failure
+    ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    run guard_fuse_blown
+    assert_success
+    ip rule add pref 1 nop
+    run guard_fuse_blown
+    assert_failure
+    ip rule del pref 1 nop
+    ip() {
+        [[ ${1:-} == rule && ${2:-} == show ]] && return 1
+        command ip "$@"
+    }
+    run guard_fuse_blown
+    assert_failure
+    unset -f ip
+    platform_rule_fuse() { return 1; }
+    run guard_fuse_blown
+    assert_failure
+}
+
+@test "guard_fuse_check: after ip rule flush it asks for an apply" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    run guard_fuse_check
+    assert_success
+    ip rule flush
+    run guard_fuse_check
+    assert_failure
+}
+
+@test "guard_fuse_check: the anchor there, a recorded rule gone - the anchor goes, rc 1" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    # What the firmware's "ip rule del iif br0" does: the first rule with that iif goes.
+    ip rule del pref 0 from 192.168.1.3 iif br0 goto 1
+    run guard_fuse_check
+    assert_failure
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+}
+
+@test "guard_fuse_check: a listing that fails pulls no anchor, rc 0" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    ip rule del pref 16894 fwmark 0x200/0x200 lookup main
+    ip() {
+        [[ ${1:-} == rule && ${2:-} == show ]] && return 1
+        command ip "$@"
+    }
+    run guard_fuse_check
+    assert_success
+    unset -f ip
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+}
+
+@test "guard_fuse_check: the off record asks for nothing" {
+    load_guard
+    _guard_fuse_record_write off 'from 192.168.1.77 lookup 300'
+    ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+    run guard_fuse_check
+    assert_success
+}
+
+@test "guard_fuse_settle: with the anchor it rewrites its owner's parts and the pairs; without it nothing" {
+    load_guard
+    # Without the anchor: no pair, no record. A listing that fails counts as no anchor.
+    fuse_layout 192.168.1.3
+    guard_fuse_settle tunnel
+    run fuse_rules
+    refute_output
+    [ ! -e "$GUARD_STATE_DIR/fuse/tunnel.guards" ]
+    ip() {
+        [[ ${1:-} == rule && ${2:-} == show ]] && return 1
+        command ip "$@"
+    }
+    guard_fuse_settle tunnel
+    unset -f ip
+    [ ! -e "$GUARD_STATE_DIR/fuse/tunnel.guards" ]
+
+    # With it: a client added by "apply tunnel" gets its pair, and the records follow.
+    guard_fuse_commit
+    guard_sync tunnel $'from 192.168.1.3 iif br0 prohibit\nfrom 192.168.1.8 iif br0 prohibit'
+    guard_fuse_settle tunnel
+    run fuse_rules
+    assert_line $'0:\tfrom 192.168.1.8 iif br0 goto 1'
+    assert_line $'0:\tfrom 192.168.1.8 iif br0 prohibit'
+    run cat "$GUARD_STATE_DIR/fuse/tunnel.guards"
+    assert_line --partial 'from 192.168.1.8 iif br0 prohibit'
+    run guard_fuse_check
+    assert_success
+
+    # "stop tunnel": Xray's anchor stays no flush to the minute check.
+    _guard_fuse_record_write xray.guards '16897: from 192.168.1.9 iif br0 prohibit'
+    guard_fuse_clear tunnel
+    run guard_fuse_check
+    assert_success
+}
+
+@test "guard_fuse_status: on, blown, off, and a foreign rule at pref 0 named" {
+    load_guard
+    fuse_layout 192.168.1.3 192.168.1.8
+    guard_fuse_commit
+    run guard_fuse_status
+    assert_line "Fuse: on (2 pairs)"
+    ip rule add pref 0 from 192.168.1.50 lookup 300
+    run guard_fuse_status
+    assert_line "Pref 0 holds a rule that is neither the local rule nor the fuse: from 192.168.1.50 lookup 300"
+    ip rule flush
+    run guard_fuse_status
+    assert_line "Fuse: blown - the anchor at pref 1 is gone; protected clients are refused until the next full apply"
+    _guard_fuse_record_write off 'from 192.168.1.77 lookup 300'
+    run guard_fuse_status
+    assert_line "Fuse: off - pref 1 holds a rule that is not its anchor: from 192.168.1.77 lookup 300"
+    platform_rule_fuse() { return 1; }
+    run guard_fuse_status
+    assert_line --partial "Fuse: off - "
+}
+
+# The firmware's "ip rule del iif br0" deleting both rules of the only pair, and the minute check
+# that pulled the anchor over the first: no pair and no anchor listed, the pairs on record. Read as
+# nothing to do, the router stayed without a fuse until some full apply.
+@test "guard_fuse_check: the pairs on record gone with the anchor ask for a full apply" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    ip rule del pref 0 from 192.168.1.3 iif br0 goto 1
+    ip rule del pref 0 from 192.168.1.3 iif br0 prohibit
+    ip rule del pref 1 nop
+    run guard_fuse_check
+    assert_failure
+    run guard_fuse_blown
+    assert_success
+    run guard_fuse_status
+    assert_line "Fuse: blown - the anchor at pref 1 and the pairs on record are gone; the next full apply puts them back"
+}
+
+# The minute check looks without the lock first, and a look deletes nothing.
+@test "guard_fuse_check --look: a recorded rule gone is rc 1, and the anchor stays" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    ip rule del pref 0 from 192.168.1.3 iif br0 goto 1
+    run guard_fuse_check --look
+    assert_failure
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+}
+
+# A Tunnel Director rebuild whose swap did not finish syncs no guard, an apply of Xray alone puts
+# in no direct rule of its own: a part this process did not touch is not its to rewrite, and the
+# record of the last commit stays the only word on it.
+@test "guard_fuse_commit and guard_fuse_settle: a part this process did not touch keeps its record" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    # A new process: nothing held, nothing touched.
+    _GUARD_HELD=""
+    _GUARD_HELD_TOUCHED=" "
+    guard_direct_ensure
+    guard_sync xray "from 192.168.1.9 iif br0 prohibit"
+    guard_fuse_commit
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/tunnel.guards")" '16895: from 192.168.1.3 iif br0 prohibit'
+    run fuse_rules
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 goto 1'
+    assert_line $'0:\tfrom 192.168.1.9 iif br0 goto 1'
+
+    _GUARD_HELD=""
+    _GUARD_HELD_TOUCHED=" "
+    guard_sync xray "from 192.168.1.9 iif br0 prohibit"
+    guard_fuse_settle xray
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/direct")" '16894: from all fwmark 0x200/0x200 lookup main'
+    assert_equal "$(cat "$GUARD_STATE_DIR/fuse/tunnel.guards")" '16895: from 192.168.1.3 iif br0 prohibit'
+}
+
+# A full apply whose commit did not go through: the pairs refuse the protected clients, as its
+# ERROR says, until an apply commits the anchor again.
+@test "guard_fuse_withdraw: the anchor goes, the pairs stay" {
+    load_guard
+    fuse_layout 192.168.1.3
+    guard_fuse_commit
+    guard_fuse_withdraw
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 goto 1 [unresolved]'
+    assert_line $'0:\tfrom 192.168.1.3 iif br0 prohibit'
+    platform_rule_fuse() { return 1; }
+    ip rule add pref 1 nop
+    guard_fuse_withdraw
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+}
+
+# The commit's last listing, after the anchor went in, failing: nothing says the layout is whole,
+# and the anchor goes again - the side that leaks nothing; the apply tries anew.
+@test "guard_fuse_commit: a listing that fails after the anchor went in takes the anchor out, rc 2" {
+    load_guard
+    fuse_layout 192.168.1.3
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == show && -e "$BATS_TEST_TMPDIR/anchor_in" ]]; then
+            return 1
+        fi
+        command ip "$@" || return
+        [[ $* != "rule add pref 1 nop" ]] || : > "$BATS_TEST_TMPDIR/anchor_in"
+    }
+    local rc=0
+    guard_fuse_commit || rc=$?
+    assert_equal "$rc" 2
+    unset -f ip
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+}
+
+# Kernel 4.1, the owner's, keeps a second identical rule where newer kernels refuse it (EEXIST);
+# the ip mock refuses it unless BATS_IP_KEEP_DUPLICATES=1. Once the flush took the anchor every goto
+# is skipped, and only a prohibit among the client's rules refuses it: from a state that had one, no
+# step of the rebuild may leave a goto without one.
+@test "_guard_fuse_fix: on a kernel that keeps duplicates no step leaves a goto without a prohibit" {
+    load_guard
+    export BATS_IP_KEEP_DUPLICATES=1
+    local start rule seq valid
+    for start in "P" "G" "P G" "G G P P" "G P G" "P P G" "G P P" "P G G"; do
+        rm -f /tmp/bats_test_ip_rules "$BATS_TEST_TMPDIR/broken"
+        for rule in $start; do
+            if [[ $rule == G ]]; then
+                ip rule add pref 0 from 192.168.1.3 iif br0 goto 1
+            else
+                ip rule add pref 0 from 192.168.1.3 iif br0 prohibit
+            fi
+        done
+        _guard_fuse_seq seq "$(ip rule show)" 192.168.1.3 br0
+        assert_equal "$seq" "$start"
+        valid=1
+        [[ $seq != *G* || $seq == *P* ]] || valid=0
+        echo "$valid" > "$BATS_TEST_TMPDIR/valid"
+        ip() {
+            command ip "$@" || return
+            [[ ${1:-} == rule && ( ${2:-} == add || ${2:-} == del ) ]] || return 0
+            local s ok=1
+            _guard_fuse_seq s "$(command ip rule show)" 192.168.1.3 br0
+            [[ $s != *G* || $s == *P* ]] || ok=0
+            if (( ok == 0 )) && [[ $(cat "$BATS_TEST_TMPDIR/valid") == 1 ]]; then
+                echo "$start -> $s" >> "$BATS_TEST_TMPDIR/broken"
+            fi
+            echo "$ok" > "$BATS_TEST_TMPDIR/valid"
+        }
+        _guard_fuse_fix 192.168.1.3 br0
+        unset -f ip
+        _guard_fuse_seq seq "$(ip rule show)" 192.168.1.3 br0
+        assert_equal "$seq" "G P"
+        if [[ -e $BATS_TEST_TMPDIR/broken ]]; then
+            cat "$BATS_TEST_TMPDIR/broken"
+            false
+        fi
+    done
+}
+
+@test "guard_layout_check: refuses a pref_base or a rule_pref of 1 or less" {
+    load_guard
+    TUN_DIR_PREF_BASE=1
+    run guard_layout_check
+    assert_failure
+    assert_output --partial "advanced.tunnel_director.pref_base 1 must be above 1, the fuse's anchor; rules not applied"
+    TUN_DIR_PREF_BASE=16384
+    XRAY_RULE_PREF=1
+    run guard_layout_check
+    assert_failure
+    assert_output --partial "advanced.xray.rule_pref 1 must be above 1, the fuse's anchor; rules not applied"
 }

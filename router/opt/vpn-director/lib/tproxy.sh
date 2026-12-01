@@ -278,6 +278,14 @@ _tproxy_setup_routing() {
         ip rule add pref "$XRAY_RULE_PREF" fwmark "$want_mark" table "$XRAY_ROUTE_TABLE"
         log "Added ip rule: pref $XRAY_RULE_PREF fwmark $want_mark table $XRAY_ROUTE_TABLE"
     fi
+
+    # The rule is in place: held as ip prints it (guard_held), its mark and mask in hex, the mask
+    # left out when it is all ones.
+    local held_mark
+    held_mark=$(printf '0x%x/0x%x' $((XRAY_FWMARK)) $((XRAY_FWMARK_MASK)))
+    (( XRAY_FWMARK_MASK != 0xffffffff )) || held_mark=$(printf '0x%x' $((XRAY_FWMARK)))
+    guard_held_reset xray.rule
+    guard_held_add xray.rule "$XRAY_RULE_PREF" from all fwmark "$held_mark" lookup "$XRAY_ROUTE_TABLE"
 }
 
 # -------------------------------------------------------------------------------------------------
@@ -990,6 +998,7 @@ tproxy_get_required_ipsets() {
 # -------------------------------------------------------------------------------------------------
 tproxy_stop() {
     _tproxy_init
+    guard_held_reset xray.rule
 
     log "Stopping Xray TPROXY routing..."
     _tproxy_teardown_iptables
@@ -1024,6 +1033,8 @@ tproxy_stop() {
 # and the run ends there, as it would in tunnel_apply.
 # -------------------------------------------------------------------------------------------------
 tproxy_apply() {
+    # A run holds the rule it puts in or finds in place, never one an earlier run held (guard_held).
+    guard_held_reset xray.rule
     _tproxy_init
 
     log "Starting Xray TPROXY routing..."

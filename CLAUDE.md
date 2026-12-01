@@ -20,8 +20,8 @@ curl -fsSL https://raw.githubusercontent.com/zinin/vpn-director/master/install.s
 /opt/vpn-director/vpn-director.sh update --accept CC=FP  # Take the refused file of CC the bot asked about (its button runs this; FP: pending[].fingerprint in freshness.json)
 /opt/vpn-director/vpn-director.sh platform            # Platform facts as JSON (tunnels, WAN, password file)
 /opt/vpn-director/vpn-director.sh cron install        # Schedule the daily update (S99 does this)
-/opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route an interface tunnel lost (its cron job runs it every minute)
-/opt/vpn-director/vpn-director.sh hooks               # Merlin: our line into each /jffs/scripts hook, the rest kept (install and update run it)
+/opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route a tunnel lost, or the fuse a WAN event blew (its cron job runs it every minute)
+/opt/vpn-director/vpn-director.sh hooks               # Merlin: our line into each of the five /jffs/scripts hooks, the rest kept (install and update run it)
 /opt/vpn-director/vpn-director.sh --wait apply        # Queue for a running instance (120 s) instead of skipping
 /opt/vpn-director/vpn-director.sh --unless-stopped apply  # Skip once "stop" has run (watchd's subscription watch)
 
@@ -59,7 +59,7 @@ cd server && go run ./cmd/watchd --dev
 | `router/opt/vpn-director/vpn-director.sh` | Unified CLI entry point |
 | `router/opt/vpn-director/lib/common.sh` | Core utilities: log, tmp_file, download_file, resolve_ip |
 | `router/opt/vpn-director/lib/platform.sh` | Platform detection (`VPD_PLATFORM`) and loader of the platform contract |
-| `router/opt/vpn-director/lib/platform/merlin.sh` | Asuswrt-Merlin implementation: nvram, rt_tables, cru |
+| `router/opt/vpn-director/lib/platform/merlin.sh` | Asuswrt-Merlin implementation: nvram, rt_tables, cru; the tunnels' own tables 2000+idx |
 | `router/opt/vpn-director/lib/platform/keenetic.sh` | KeeneticOS implementation: RCI, ip-full, insmod, cron.d |
 | `router/opt/vpn-director/lib/iftunnel.sh` | Interface tunnels (`tunnel_director.interfaces`): table 2000+idx, route, NAT/MSS; the `vpd_*` layer the core calls for any tunnel |
 | `router/opt/etc/ndm/*/50-vpn-director.sh` | KeeneticOS hooks: firewall rebuilds, WAN, tunnel interfaces |
@@ -70,7 +70,7 @@ cd server && go run ./cmd/watchd --dev
 | `router/opt/vpn-director/lib/ipset.sh` | IPSet module: ensure, update, status |
 | `router/opt/vpn-director/lib/tunnel.sh` | Tunnel Director module: apply, stop, status |
 | `router/opt/vpn-director/lib/tproxy.sh` | Xray TPROXY module: apply, stop, status |
-| `router/opt/vpn-director/lib/guard.sh` | ip rule guards by source and LAN interface (16895-16898) and the direct rule (`fwmark 0x200/0x200 lookup main`, 16894): what keeps protected clients off the WAN while a firmware rebuild has taken our chains away |
+| `router/opt/vpn-director/lib/guard.sh` | ip rule guards by source and LAN interface (16895-16898) and the direct rule (`fwmark 0x200/0x200 lookup main`, 16894): what keeps protected clients off the WAN while a firmware rebuild has taken our chains away; the fuse at pref 0 and its anchor at pref 1: what refuses them while a WAN event on Merlin has flushed the ip rules |
 | `router/opt/vpn-director/lib/fwsnap.sh` | Snapshot of our mangle and nat rules after every apply (`/tmp/vpn-director/fwsnap/`), removed by a full `stop`; a component's stop leaves one of what keeps running |
 | `router/opt/vpn-director/lib/fwsnap-restore.sh` | POSIX sh the firmware hooks run before their apply: puts the snapshot back (`iptables-restore --noflush`) unless the table still holds our rules |
 | `router/opt/vpn-director/lib/xrayconf.sh` | Xray config.json from a server's stored outbound (legacy VLESS records built), `xray run -test` before it replaces the live one |
@@ -82,6 +82,8 @@ cd server && go run ./cmd/watchd --dev
 | `router/opt/vpn-director/hooks/firewall-start` | Asuswrt-Merlin hook for firewall reload, called from the shared `/jffs/scripts/firewall-start` by one line |
 | `router/opt/vpn-director/hooks/wan-event` | Asuswrt-Merlin hook for WAN events, called from the shared `/jffs/scripts/wan-event` by one line |
 | `router/opt/vpn-director/hooks/nat-start` | Asuswrt-Merlin hook after a rebuild of nat, called from the shared `/jffs/scripts/nat-start` by one line |
+| `router/opt/vpn-director/hooks/openvpn-event` | Asuswrt-Merlin hook on an OpenVPN client's route-up (`tun11`-`tun15`), called from the shared `/jffs/scripts/openvpn-event` by one line |
+| `router/opt/vpn-director/hooks/wgclient-start` | Asuswrt-Merlin hook after a WireGuard client starts, called from the shared `/jffs/scripts/wgclient-start` by one line |
 | `router/test/` | Bats tests (unit/, integration/) |
 | `router/opt/vpn-director/vpn-director.json.template` | Unified config template |
 | `router/opt/etc/xray/config.json.template` | Xray server config template |
@@ -141,9 +143,16 @@ shutdown, durable notification and recovery contracts.
   silent). While a firmware rebuild of the firewall has taken `TUN_DIR` away, each client's guards
   (`lib/guard.sh`: ip rules by source and LAN interface) keep it in its tunnel or refused, its
   address and CIDR exclusions direct
+- A WAN coming up on Merlin flushes the ip rule list, guards and all. The fuse outlives it: per
+  protected client (Tunnel Director's and Xray's) `from <client> iif br0 goto 1`, then `...
+  prohibit`, at pref 0, which the flush leaves; and the anchor `1: from all nop`, which it takes.
+  With the anchor the gotos lead on as before; without it the prohibit refuses the client until a
+  full apply commits the anchor again, over a layout it checked whole (`guard_fuse_commit`). Off
+  on KeeneticOS (`platform_rule_fuse`; issue #77)
 - `exclude` takes IPv4 addresses and CIDRs beside country codes
 - Optional `gateway` is the OpenVPN next hop; ignored on WireGuard. On Merlin it
-  is also what fills ovpncN when the server does not push redirect-gateway.
+  fills the tunnel's own table (2000+idx, never the firmware's `ovpncN`/`wgcN`); without it the
+  peer of a point-to-point address, else the subnet's first host.
 
 **IPSet Types**: Country sets — 2-letter ISO codes from multi-source download
 

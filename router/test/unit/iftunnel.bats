@@ -617,8 +617,9 @@ platform_calls() {
     ip_links "$AWG1_UP"
     run vpd_tunnel_table awg1 3
     assert_output "2003"
+    # Merlin's own table of the slot: the platform answers, as iftunnel_* knows no wgc1.
     run vpd_tunnel_table wgc1 3
-    assert_output "wgc1"
+    assert_output "2003"
     run vpd_tunnel_iface awg1
     assert_output "awg1"
     run vpd_tunnel_iface ovpnc1
@@ -675,7 +676,7 @@ platform_calls() {
     run vpd_tunnel_slot_table awg1 3
     assert_output "2003"
     run vpd_tunnel_slot_table wgc1 3
-    assert_output "wgc1"
+    assert_output "2003"
     run vpd_tunnel_slot_table awg9 3
     assert_output "2005"
     run vpd_tunnel_slot_table awg7 3
@@ -738,4 +739,22 @@ platform_calls() {
     run vpd_tunnel_unlisted_reason br0
     assert_success
     assert_output "'br0' is a LAN interface"
+}
+
+# The minute check reads both records: the interface tunnels' and the firmware tunnels' tables of
+# Tunnel Director's own (TUN_DIR_ROUTES, tunnel.sh).
+@test "vpd_routes_missing: an interface of either record that is UP without its default" {
+    load_iftunnel "awg1"
+    export TUN_DIR_ROUTES="$BATS_TEST_TMPDIR/routes"
+    printf 'awg1 2003\n' > "$IFTUNNEL_STATE_FILE"
+    printf 'wgc1 2000\n' > "$TUN_DIR_ROUTES"
+    ip_links "awg1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1280" "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+    run vpd_routes_missing
+    assert_success
+    assert_output $'awg1\nwgc1'
+    ip route replace default dev awg1 table 2003
+    ip route replace default dev wgc1 table 2000
+    run vpd_routes_missing
+    assert_failure
+    refute_output
 }

@@ -158,15 +158,28 @@ platform_tunnel_info() {
     printf '%s\n%s\n%s\n' "$type" "$connected" "$desc"
 }
 
-# The firmware keeps a routing table per tunnel under the tunnel's own name, so
-# the mapping is the identity for every id platform_tunnels lists - "main"
-# included, which is why this cannot just defer to platform_tunnel_iface (that
-# one has no interface to name for "main"). Anything that is not a tunnel id at
-# all gets the contract's general answer: nothing on stdout, rc 1.
+# Tunnel Director's own table for a firmware tunnel: MERLIN_TABLE_BASE + idx,
+# the base iftunnel.sh and keenetic.sh use - a slot belongs to one tunnel. The
+# firmware's tables named after the tunnels are the firmware's to fill: on every
+# start of an OpenVPN client it flushes ovpncN and copies main into it, the
+# default through the current WAN among it, and replaces that default only when
+# the server pushes a VPN gateway (libovpn/openvpn_control.c); a WireGuard
+# client copies main into wgcN as well. A lookup there would follow the WAN
+# until an apply replaced the default. Our table holds the route into the
+# tunnel alone, which goes with the tunnel's interface. main stays main. An id
+# that is not a tunnel, or a tunnel's without a decimal slot, gets the
+# contract's general answer: nothing on stdout, rc 1.
+MERLIN_TABLE_BASE=2000
+
 platform_tunnel_table() {
-    case "${1:-}" in
-        wgc[0-9]*|ovpnc[0-9]*|main) printf '%s\n' "$1" ;;
-        *)                          return 1 ;;
+    local id="${1:-}" idx="${2:-}"
+    case "$id" in
+        main) printf 'main\n' ;;
+        wgc[0-9]*|ovpnc[0-9]*)
+            [[ $idx =~ ^[0-9]+$ ]] || return 1
+            printf '%d\n' $((MERLIN_TABLE_BASE + 10#$idx))
+            ;;
+        *) return 1 ;;
     esac
 }
 
@@ -204,14 +217,32 @@ _merlin_first_host() {
         $(( (first >> 8) & 255 )) $(( first & 255 ))
 }
 
-# OpenVPN in policy mode (rgw=2) copies WAN into ovpncN when the server does
-# not push redirect-gateway. Tunnel Director then marks into a table whose
-# default is still the WAN, so the spec is that default: via the configured
-# gateway, else the first host of tun1N. Wireguard is a p2p device, so a
-# configured gateway has nothing to apply to. Only the OpenVPN path without a
-# gateway needs the interface to carry an address.
+# _merlin_tunnel_gateway <iface> - the next hop of an OpenVPN client, read from
+# its address: the peer of a point-to-point address ("inet 10.8.0.6 peer
+# 10.8.0.5/32", a server's net30 or p2p topology), else the first host of its
+# network ("inet 10.74.150.53/24", topology subnet). rc 1, printing nothing,
+# while the interface has no address.
+_merlin_tunnel_gateway() {
+    local line peer cidr
+    line="$(ip -4 -o addr show "$1" 2>/dev/null)" || true
+    peer="$(awk '{ for (i = 1; i <= NF; i++) if ($i == "peer") { print $(i + 1); exit } }' <<< "$line")"
+    peer="${peer%%/*}"
+    if [[ $peer =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+        printf '%s\n' "$peer"
+        return 0
+    fi
+    cidr="$(awk '{ for (i = 1; i <= NF; i++) if ($i == "inet") { print $(i + 1); exit } }' <<< "$line")"
+    [[ -n $cidr ]] || return 1
+    _merlin_first_host "$cidr"
+}
+
+# The default of the tunnel's own table (platform_tunnel_table): through tun1N
+# via the configured gateway, else the one its address gives
+# (_merlin_tunnel_gateway). Wireguard is a p2p device, so a configured gateway
+# has nothing to apply to. Only the OpenVPN path without a gateway needs the
+# interface to carry an address.
 platform_tunnel_route() {
-    local id="${1:-}" gateway="${2:-}" iface cidr
+    local id="${1:-}" gateway="${2:-}" iface
     iface="$(platform_tunnel_iface "$id")" || return 1
     case "$id" in
         wgc[0-9]*)
@@ -219,10 +250,7 @@ platform_tunnel_route() {
             ;;
         ovpnc[0-9]*)
             if [[ -z $gateway ]]; then
-                cidr="$(ip -4 -o addr show "$iface" 2>/dev/null |
-                    awk '{ for (i = 1; i <= NF; i++) if ($i == "inet") { print $(i + 1); exit } }')" || true
-                [[ -n $cidr ]] || return 1
-                gateway="$(_merlin_first_host "$cidr")" || return 1
+                gateway="$(_merlin_tunnel_gateway "$iface")" || return 1
             fi
             printf 'default via %s dev %s\n' "$gateway" "$iface"
             ;;
@@ -247,13 +275,35 @@ _merlin_drop_default() {
     ip route del default dev "$iface" table "$id" 2>/dev/null || true
 }
 
-# "ip route replace" is idempotent, which tunnel.sh relies on: it calls this
-# on every apply, including those that change nothing, so the default follows
-# the interface across OpenVPN flaps once wan-event fires an apply. A tunnel
-# _merlin_tunnel_routable refuses gets none: the configuration can still name
-# it, and TUN_DIR_TABLES can still hold it after its mode was switched, but
-# its table is the one the firmware routes the whole router through. In "No"
-# mode a default an earlier apply left there goes as well.
+# _merlin_lan_routes <table> - the LAN's own networks in Tunnel Director's table of a tunnel, beside
+# the route into the tunnel: main's connected routes of each LAN interface (platform_lan_ifaces). A
+# connection the router redirects to a LAN host after TUN_DIR marked it - a port forward reached
+# through the WAN address (NAT loopback), DNS Director's redirect to a LAN resolver - is routed by
+# the mark into this table, as it was into the firmware's ovpncN, a copy of main. Nothing else of
+# main comes along: a network behind the WAN is reached through exclude alone. A route that does
+# not go in costs those redirects, never the tunnel's own route.
+_merlin_lan_routes() {
+    local table="$1" iface routes dst rest
+    while IFS= read -r iface; do
+        [[ -n $iface ]] || continue
+        routes="$(ip -4 route show table main dev "$iface" proto kernel scope link 2>/dev/null)" || continue
+        while read -r dst rest; do
+            [[ $dst =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || continue
+            ip route replace "$dst" dev "$iface" table "$table" 2>/dev/null || true
+        done <<< "$routes"
+    done <<< "$(platform_lan_ifaces)"
+}
+
+# "ip route replace" into the tunnel's own table is idempotent, which tunnel.sh
+# relies on: it calls this on every apply, including those that change nothing,
+# so the default follows the interface across OpenVPN flaps once an apply runs.
+# When the firmware stops or restarts the client, the kernel deletes the route
+# with the interface, and the slot's block rule refuses its marks until then;
+# the LAN's networks stay (_merlin_lan_routes). A tunnel _merlin_tunnel_routable
+# refuses gets neither: the configuration can still name it, and TUN_DIR_TABLES
+# can still hold it after its mode was switched. In "No" mode a default an
+# earlier version left in ovpncN - the table the firmware routes the whole
+# router through in that mode - goes as well.
 platform_tunnel_route_ensure() {
     local id="${1:-}" idx="${2:-}" gateway="${3:-}" table spec
     table="$(platform_tunnel_table "$id" "$idx")" || return 1
@@ -262,17 +312,22 @@ platform_tunnel_route_ensure() {
         _merlin_drop_default "$id"
         return 1
     fi
+    _merlin_lan_routes "$table"
     spec="$(platform_tunnel_route "$id" "$gateway")" || return 1
     # shellcheck disable=SC2086
     ip route replace $spec table "$table" 2>/dev/null
 }
 
-# The rest of ovpncN/wgcN is firmware's (LAN routes, the tunnel prefix, DNS).
-# Flushing it would drop those. tunnel_stop only needs the ip rule gone; in VPN
-# Director mode the default we installed is inert without it. In "No" mode the
-# firmware's own "from all" rule reads the table, so that default goes.
+# The tunnel's own table is Tunnel Director's alone, so a release flushes it, as
+# on KeeneticOS. The firmware's ovpncN and wgcN are never flushed; in "No" mode
+# the default an earlier version left in ovpncN goes, as the firmware's own
+# "from all" rule reads that table (_merlin_drop_default).
 platform_tunnel_table_release() {
+    local table
     _merlin_drop_default "${1:-}"
+    table="$(platform_tunnel_table "${1:-}" "${2:-}")" || return 0
+    [[ $table != main ]] || return 0
+    ip route flush table "$table" 2>/dev/null || true
     return 0
 }
 
@@ -283,6 +338,17 @@ platform_tunnel_table_release() {
 # die on it.
 platform_tunnel_offload_target() {
     return 1
+}
+
+# The firmware flushes the ip rule list when a WAN comes up (add_multi_routes
+# in rc/wan.c: "ip rule flush", then main's and default's rules back), and
+# wanduck's failover switch does too. Every rule of VPN Director goes, and the
+# protected clients would reach main and the WAN until an apply put them back.
+# The flush leaves every rule at pref 0 - iproute2 deletes only the rules the
+# kernel dumps with a priority - so the fuse there (guard.sh) refuses them
+# meanwhile: on.
+platform_rule_fuse() {
+    return 0
 }
 
 platform_vpn_endpoints() {
@@ -331,7 +397,7 @@ platform_cron_requirements() {
 # hooks/legacy/<hook>.<version>, are cut out where one is found whole.
 # VPD_JFFS_SCRIPTS_DIR and VPD_HOOKS_DIR move both directories for the tests.
 
-_MERLIN_HOOKS="firewall-start wan-event nat-start"
+_MERLIN_HOOKS="firewall-start wan-event nat-start openvpn-event wgclient-start"
 _MERLIN_HOOK_MARK=" # vpn-director"
 
 # _merlin_hook_line <hook> - our line for the shared <hook>: our hook with the

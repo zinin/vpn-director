@@ -36,6 +36,10 @@
 #   platform_tunnel_offload_target         mangle target that takes a flow out of the
 #                                          platform's NAT/route acceleration; nothing
 #                                          and rc 1 when none is needed
+#   platform_rule_fuse                     rc 0 when the firmware flushes the ip rule list
+#                                          (a WAN coming up) and guard.sh's fuse at pref 0 is
+#                                          to refuse the protected clients after it; prints
+#                                          nothing
 #   platform_vpn_endpoints                 firmware VPN server hosts, one per line
 #   platform_load_module <name>            load a kernel module
 #   platform_cron_add <name> <schedule> <cmd> / platform_cron_del <name>
@@ -66,8 +70,9 @@
 #     up to date, not only when something changed.
 #   * platform_tunnel_route_ensure may refuse a tunnel platform_tunnels does
 #     not list. TUN_DIR_TABLES can still hold one whose mode changed after it
-#     was applied, and on Merlin its table is then the one the firmware routes
-#     the whole router through: a default there would take every packet along.
+#     was applied: on Merlin an OpenVPN client out of VPN Director mode, whose
+#     ovpncN the firmware routes the whole router through - a default an
+#     earlier version left there takes every packet along, and goes.
 #   * platform_tunnel_unlisted_reason is read for messages only; nothing in
 #     the core decides on it.
 #   * platform_tunnel_table_release may be called for an index that was never

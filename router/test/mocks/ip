@@ -6,6 +6,10 @@ echo "ip $*" >> /tmp/bats_ip_calls.log
 RULES_FILE="${BATS_IP_RULES_FILE:-/tmp/bats_test_ip_rules}"
 RT_TABLES="${RT_TABLES_FILE:-/etc/iproute2/rt_tables}"
 
+# Exists once "ip rule del pref 0" without other selectors has deleted the local rule, which no
+# code of ours may ever do. Cleared by the teardown with the rest of /tmp/bats_test_*.
+LOCAL_DELETED="${BATS_IP_LOCAL_DELETED_FILE:-/tmp/bats_test_ip_local_deleted}"
+
 # Routes the kernel would hold per table, "<table><TAB><route>" per line: what
 # add and replace put in, del and flush took out. Cleared by the test_helper
 # teardown, which removes /tmp/bats_test_*.
@@ -74,7 +78,8 @@ _parse_rule_args() {
             fwmark)        _fwmark="$2"; shift 2 ;;
             iif)           _iif="$2"; shift 2 ;;
             table|lookup)  _table="$2"; shift 2 ;;
-            prohibit|blackhole|unreachable) _action="$1"; shift ;;
+            prohibit|blackhole|unreachable|nop) _action="$1"; shift ;;
+            goto)          _action="goto $2"; shift 2 ;;
             *)             shift ;;
         esac
     done
@@ -113,7 +118,9 @@ _rule_line() {
 _addr_line() {
     local iface="$1" cidr=""
     if [[ -n ${BATS_IP_ADDRS_FILE:-} ]]; then
-        cidr=$(awk -v i="$iface" '$1 == i { print $2; exit }' "$BATS_IP_ADDRS_FILE" 2>/dev/null)
+        # Everything after the name: "10.74.150.53/24", or "10.8.0.6 peer 10.8.0.5/32" for the
+        # point-to-point address a server's net30 or p2p topology gives.
+        cidr=$(awk -v i="$iface" '$1 == i { $1 = ""; sub(/^ +/, ""); print; exit }' "$BATS_IP_ADDRS_FILE" 2>/dev/null)
     else
         case "$iface" in
             br0)      cidr=192.168.1.1/24 ;;
@@ -137,16 +144,41 @@ case "$1" in
                     echo '"ip rule show" does not take any arguments.' >&2
                     exit 1
                 fi
-                printf '0:\tfrom all lookup local\n'
-                cat "$RULES_FILE" 2>/dev/null || true
+                # The local rule first - unless "ip rule del pref 0" without selectors took it -
+                # then the rules at pref 0 in the order they went in, as the kernel tries them,
+                # then every other rule in the order it went in. A goto whose target pref holds
+                # no rule is skipped by the kernel and listed "[unresolved]" by iproute2.
+                [[ -e $LOCAL_DELETED ]] || printf '0:\tfrom all lookup local\n'
+                [[ -f $RULES_FILE ]] || exit 0
+                awk '
+                    { line[NR] = $0; held[substr($0, 1, index($0, ":") - 1)] = 1 }
+                    END {
+                        for (pass = 0; pass < 2; pass++)
+                            for (i = 1; i <= NR; i++) {
+                                l = line[i]
+                                if ((pass == 0) != (substr(l, 1, index(l, ":") - 1) == "0")) continue
+                                if (match(l, / goto [0-9]+$/) && !(substr(l, RSTART + 6) in held))
+                                    l = l " [unresolved]"
+                                print l
+                            }
+                    }' "$RULES_FILE"
+                ;;
+            flush)
+                # The firmware flushes the rule list when a WAN comes up: iproute2 deletes every
+                # rule the kernel dumps with a priority, and it dumps none for a rule at pref 0.
+                if [[ -f $RULES_FILE ]]; then
+                    grep '^0:' "$RULES_FILE" > "$RULES_FILE.tmp" || true
+                    mv "$RULES_FILE.tmp" "$RULES_FILE"
+                fi
                 ;;
             add)
                 _parse_rule_args "${@:3}"
                 # The kernel refuses an exact duplicate (EEXIST). Under errexit
                 # that aborts the caller, which is how a re-apply that fails to
-                # recognise its own rule dies.
+                # recognise its own rule dies. Kernel 4.1, the RT-AX86U's, keeps
+                # a second identical rule instead: BATS_IP_KEEP_DUPLICATES=1.
                 target=$(_rule_line)
-                if grep -qxF "$target" "$RULES_FILE" 2>/dev/null; then
+                if [[ ${BATS_IP_KEEP_DUPLICATES:-0} != 1 ]] && grep -qxF "$target" "$RULES_FILE" 2>/dev/null; then
                     echo "RTNETLINK answers: File exists" >&2
                     exit 2
                 fi
@@ -165,6 +197,11 @@ case "$1" in
                     }
                     awk -v t="$target" '!done && $0 == t { done = 1; next } { print }' \
                         "$RULES_FILE" > "$RULES_FILE.tmp" && mv "$RULES_FILE.tmp" "$RULES_FILE"
+                elif [[ $_pref == 0 && ! -e $LOCAL_DELETED ]]; then
+                    # A preference alone takes the first rule there, and at pref 0 that is the
+                    # local rule: the router stops answering traffic to itself. The marker lets a
+                    # test see that it happened.
+                    : > "$LOCAL_DELETED"
                 else
                     grep -q "^$_pref:" "$RULES_FILE" 2>/dev/null || {
                         echo "RTNETLINK answers: No such file or directory" >&2
@@ -189,7 +226,17 @@ case "$1" in
                     esac
                     [[ -n $v ]] && printf '%s\n' "$v"
                 elif [[ ${3:-} == table && -n ${4:-} ]]; then
-                    awk -F'\t' -v t="$4" '$1 == t { print $2 }' "$ROUTES_FILE" 2>/dev/null || true
+                    # The selectors after the table - dev, proto, scope - keep the routes that
+                    # carry them, as ip does; ip then leaves them out of what it prints, and the
+                    # callers read the destination alone.
+                    lines=$(awk -F'\t' -v t="$4" '$1 == t { print $2 }' "$ROUTES_FILE" 2>/dev/null || true)
+                    set -- "${@:5}"
+                    while [[ $# -ge 2 ]]; do
+                        lines=$(printf '%s\n' "$lines" | awk -v k="$1" -v v="$2" \
+                            '{ for (i = 1; i < NF; i++) if ($i == k && $(i + 1) == v) { print; next } }')
+                        shift 2
+                    done
+                    [[ -z $lines ]] || printf '%s\n' "$lines"
                 else
                     echo ""
                 fi

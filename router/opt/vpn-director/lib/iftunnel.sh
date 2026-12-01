@@ -25,6 +25,11 @@ IFTUNNEL_TABLE_BASE=2000
 # without loading ipset.sh or the config.
 IFTUNNEL_STATE_FILE="${IFTUNNEL_STATE_FILE:-/tmp/tunnel_director/iftunnels}"
 IFTUNNEL_CRON_MARKER="${IFTUNNEL_CRON_MARKER:-/tmp/tunnel_director/routes_cron}"
+# The firmware tunnels Tunnel Director routes through tables of its own, "<iface> <table>" per line
+# (tunnel.sh, _tunnel_routes_write): what the minute check reads beside IFTUNNEL_STATE_FILE
+# (vpd_routes_missing). Here, not in ipset.sh with the other files of /tmp/tunnel_director:
+# ensure-routes loads common.sh alone.
+TUN_DIR_ROUTES="${TUN_DIR_ROUTES:-/tmp/tunnel_director/routes}"
 
 # Set by iftunnel_init: the raw list it checked, the names it kept (space-separated) and one
 # "<name><TAB><reason>" line for each name it rejected as no interface name, a LAN interface or
@@ -396,6 +401,27 @@ iftunnel_routes_missing() {
         printf '%s\n' "$iface"
         found=0
     done < "$IFTUNNEL_STATE_FILE"
+    return "$found"
+}
+
+# vpd_routes_missing - each interface of the interface tunnels' record (IFTUNNEL_STATE_FILE) and of
+# the firmware tunnels' (TUN_DIR_ROUTES) that is UP with no default in its table, one per line: a
+# tunnel that came back without its route - an interface re-created by its own scripts, an OpenVPN
+# or WireGuard client the firmware restarted. rc 1 when there is none. No config and no jq: the cron
+# job of ensure-routes runs it every minute.
+vpd_routes_missing() {
+    local file iface table link found=1
+    for file in "$IFTUNNEL_STATE_FILE" "$TUN_DIR_ROUTES"; do
+        [[ -s $file ]] || continue
+        while read -r iface table _; do
+            [[ -n $iface && -n $table ]] || continue
+            link="$(_iftunnel_link "$iface")" || continue
+            _iftunnel_up "$link" || continue
+            ! _iftunnel_default_route "$table" >/dev/null || continue
+            printf '%s\n' "$iface"
+            found=0
+        done < "$file"
+    done
     return "$found"
 }
 
