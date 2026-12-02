@@ -6,3 +6,4 @@ pub mod state;
 pub mod tofu;
 #[cfg(windows)]
 pub mod win;
+pub mod worker;
