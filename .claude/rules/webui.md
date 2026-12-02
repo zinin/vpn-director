@@ -13,7 +13,7 @@ reads monitor/watch status over unix IPC. Bot availability is not an automation 
 same lock (`.vpn-director.json.lock`, through `substore_lock` of
 `lib/substore.sh`) around their read-modify-writes. `configure.sh` rebuilds the
 config from the existing one merged under the template, so the fields the
-daemons own — `jwt_secret`, `exclude_ips`, `paused_clients` — survive a wizard
+daemons own — `jwt_secret`, `exclude_ips`, `paused_clients`, `self_control_clients` — survive a wizard
 run, and takes `xray.servers` from the subscription files it reads under that
 lock.
 
@@ -29,8 +29,9 @@ server/internal/
 │   ├── deadline.go          # Per-handler write-deadline extensions
 │   ├── apply.go             # Config write + apply, shared by the mutating handlers
 │   ├── response.go          # jsonOK / jsonError / decodeJSON
+│   ├── platform_cache.go    # 20s TTL + singleflight cache for platform tunnel status
 │   ├── errline.go           # Last error line of a shell failure, for the client
-│   └── handler_*.go         # status, servers, subscriptions, clients, excludes, logs, auth, update
+│   └── handler_*.go         # status, servers, subscriptions, clients, self, excludes, logs, auth, update
 └── auth/
     ├── shadow.go            # /etc/shadow verification, Fingerprint
     └── jwt.go               # HS256 issue and validation
@@ -39,7 +40,7 @@ web/                         # Vue 3 SPA (Vite), embedded via go:embed
 
 ## API
 
-Every route below `/api/` except `POST /api/login` requires a valid token.
+Every route below `/api/` except `POST /api/login` and `/api/self*` requires a valid token.
 
 | Method | Path | Purpose |
 |--------|------|---------|
@@ -61,6 +62,9 @@ Every route below `/api/` except `POST /api/login` requires a valid token.
 | GET/POST/DELETE | `/api/clients` | LAN clients; a POST route must be xray, a tunnel already in the config, or a tunnel `/api/platform` lists; 503 when the platform cannot answer for a route outside the config; 400 for a Tunnel Director route (any but xray) and an address Tunnel Director cannot carry - anything but a private IPv4 address or network (`vpnconfig.TDCarries`) - which can go on xray |
 | POST | `/api/clients/pause`, `/api/clients/resume` | Pause and resume a client |
 | POST | `/api/clients/route` | Move a client: `{ip, route}`, the route checked as for an add (the 400 for an address Tunnel Director cannot carry included); one config update (`vpnconfig.MoveClient`) and one apply; 404 when no route holds the address, 200 with no write and no apply when the route already holds it alone |
+| POST | `/api/clients/self-control` | Enable or disable per-device self-control (`{ip, enabled}`); requires an explicitly listed single-host RFC1918 IPv4 client on a non-`main` route; writes `self_control_clients` without running `Apply()` |
+| GET | `/api/self` | Unauthenticated per-device status for the caller's own `r.RemoteAddr` IPv4 when opted into `self_control_clients`; `?refresh=1` bypasses the 20 s `platformCache` |
+| POST | `/api/self/pause`, `/api/self/resume`, `/api/self/route` | Unauthenticated self-control mutations for the caller's own IPv4 (`X-VPN-Director-Self: 1` required, browser `Origin`/`Sec-Fetch-Site` rejected, 10/min per-IP rate limit, 409 while stopped) |
 | GET/POST | `/api/excludes/sets` | Country exclusion sets |
 | GET/POST/DELETE | `/api/excludes/ips` | Excluded IPs and CIDRs |
 | GET | `/api/monitor` | The server monitor (`watchd.md`): `state` (`not_running` when `vpn-director-watchd` does not answer), `message`, `interval_seconds`, `lag_seconds`, and per subscription `id`, `alive`, `total` and its servers in list order: `index`, `fingerprint`, `status`, `latency_ms`, `checked_at`, `since`, `next_at`, `error` |
@@ -71,6 +75,16 @@ Every route below `/api/` except `POST /api/login` requires a valid token.
 | GET | `/api/update/check` | Latest release; `?force=1` pierces the 30-minute cache |
 | POST | `/api/update` | Starts the unified update, answers 202 |
 | GET | `/api/update/status` | Whether an update is running |
+
+## Self-control API
+
+The `/api/self` endpoints let opted-in LAN devices (such as the Windows tray client) view and control only their own VPN state without a router password:
+
+- **Caller identity**: derived strictly from `r.RemoteAddr` (never `X-Forwarded-For`), unmapping IPv4-mapped IPv6 (`::ffff:192.168.x.y`). Non-IPv4 callers get `403` with `error: "ipv4_required"`.
+- **Explicit opt-in**: allowed only for single-host RFC1918 IPv4 clients explicitly listed on a non-`main` route and present in `self_control_clients` (managed via `POST /api/clients/self-control` from the Web UI `Clients` tab). Moving a client to `main` or deleting it removes it from `self_control_clients`. Subnet entries are never split or auto-added. Every `/api/self` response (both `200` and `403 not_allowed`) includes `"service": "vpn-director"` so clients can gate TOFU certificate pinning.
+- **CSRF & rate limits**: `POST /api/self/{pause,resume,route}` require `X-VPN-Director-Self: 1`, reject requests with browser `Origin` or `Sec-Fetch-Site` headers (`403`), require `Content-Type: application/json` on `/api/self/route` (`415`), and enforce a 10 requests/minute per-IP sliding-window rate limit (`429`).
+- **Stopped fence & failover**: mutations check `StoppedMarker` and return `409` (`router_stopped`) while VPN Director is stopped, preventing a LAN client from restarting a stopped router. During committed Xray failover (`failover.json`), `GET /api/self` reports `route: "xray"`, `effective_route: "<fallback>"`, `failover: true`; selecting `xray` is a no-op, while selecting the fallback tunnel detaches the client from failover without running `Apply()`.
+- **Platform cache**: `platformCache` caches `vpn-director.sh platform` tunnel connectivity for 20 s using `singleflight` so frequent polling from multiple LAN clients does not repeatedly spawn shell scripts (`?refresh=1` bypasses the cache).
 
 ## Independent monitoring and automation status
 

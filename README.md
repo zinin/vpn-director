@@ -10,6 +10,7 @@ Selective traffic routing through Xray TPROXY and OpenVPN/WireGuard tunnels.
 - **Tunnel Director**: Route traffic through OpenVPN/WireGuard by destination
 - **Country-based routing**: Route traffic directly or through VPN based on destination geography
 - **Web UI**: HTTPS web interface for managing VPN Director from the browser
+- **Windows Tray Client**: Optional per-PC system tray app to toggle VPN and switch routes without router credentials
 - **Telegram Bot**: Remote management via Telegram (status, config, restart)
 - **Easy installation**: One-command setup with interactive configuration
 
@@ -148,7 +149,7 @@ A self-signed TLS certificate is generated automatically during installation. Yo
 |-----|-------------|
 | **Status** | VPN Director operational overview |
 | **Servers** | Subscriptions (add, refresh, rename, delete) and their Xray servers, switch active server |
-| **Clients** | LAN client routing: add, change the route in place, pause/resume, delete |
+| **Clients** | LAN client routing: add, change the route in place, pause/resume, self-control opt-in, delete |
 | **Exclusions** | Country and IP/CIDR exclusion lists |
 | **Logs** | Log viewer (bot, vpn, xray, webui, watchd) |
 | **Settings** | Version, self-update, configuration |
@@ -213,6 +214,16 @@ Updates are authenticated by TLS to github.com and nothing else — there is no 
 > - A configuration whose Xray `fwmark_mask` or Tunnel Director `mark_mask` holds bit `0x200` takes another bit for its direct mark, the bit the chains set on what they let go direct; a WARN in the log names it, and `advanced.tunnel_director.direct_mark` pins it. Masks that leave no such bit free, such as an Xray `fwmark_mask` of `0xffffffff`, are refused: every apply ends with an error until you narrow them. `advanced.xray.rule_pref` must be a decimal number without a leading zero and stay below the direct rule's preference, 16894 with the default `pref_base` and `mark_mask`: an apply refuses a value at or above it, or written otherwise (such as `0x4200`).
 > - On KeeneticOS the first apply after the upgrade resets, once, the connections the firmware had already accelerated: those of a client on Xray or Tunnel Director to the destinations it reaches directly. New connections are not affected.
 > - On Asuswrt-Merlin the update no longer overwrites `/jffs/scripts/firewall-start`, `wan-event` and `nat-start`: it cuts out the hook an earlier release wrote, puts in one line of ours and keeps the rest, your own lines included ([Startup Scripts](#startup-scripts)).
+
+## Windows Tray Client
+
+A lightweight native Windows system tray app (`vpn-director-tray-setup.exe`, attached to GitHub Releases) lets users on a home PC see whether VPN is active on their computer, toggle VPN on/off, and switch between configured routes (`xray` and router tunnels) without needing the router password or administrator rights.
+
+### Setup
+
+1. Download `vpn-director-tray-setup.exe` from the latest GitHub Release and run it as Administrator (installs per-machine into `Program Files` and registers autostart for all Windows users; optionally set a default router address during setup or leave blank to auto-detect the IPv4 gateway on port `8444`).
+2. Open the router Web UI (`https://<router-ip>:8444`), go to the **Clients** tab, ensure the PC is listed by its individual static IPv4 address on a VPN route, and enable the **Self-Control** toggle for that client.
+3. Click the tray icon to pause/resume VPN or switch tunnels for this PC. The interface language follows Windows automatically (Russian/English) and can be changed from the tray menu.
 
 ## Telegram Bot
 
