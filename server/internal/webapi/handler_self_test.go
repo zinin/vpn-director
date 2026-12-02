@@ -137,7 +137,7 @@ func TestSelf_EligibilityAndLegacySlash32(t *testing.T) {
 			},
 		},
 	}
-	deps, mc, _ := newSelfTestDeps(t, cfg)
+	deps, _, mv := newSelfTestDeps(t, cfg)
 	router := NewRouter(deps, nil)
 
 	// Subnet-only match (192.168.50.20 is in 192.168.50.0/24, not listed individually) -> 403 not_allowed.
@@ -159,19 +159,51 @@ func TestSelf_EligibilityAndLegacySlash32(t *testing.T) {
 		t.Fatalf("main-only: expected 403, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Legacy /32 client gets 200 and pause writes exact stored spelling into PausedClients (Review Focus #1).
+	// 192.168.50.10 listed individually AND covered by 192.168.50.0/24 on xray -> 403 not_allowed with covering message.
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("GET", "/api/self", "192.168.50.10:54321", ""))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("covered GET: expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	errResp = map[string]string{}
+	_ = json.NewDecoder(rec.Body).Decode(&errResp)
+	wantMsg := "self-control is not available: 192.168.50.0/24 on xray covers this IP"
+	if errResp["service"] != "vpn-director" || errResp["error"] != "not_allowed" || errResp["ip"] != "192.168.50.10" || errResp["message"] != wantMsg {
+		t.Errorf("covered GET body = %v, want message %q", errResp, wantMsg)
+	}
+
+	// Pausing a covered PC answers 403 not_allowed without calling Apply or ApplyUnlessStopped.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, selfReq("POST", "/api/self/pause", "192.168.50.10:54321", ""))
+	if rec.Code != http.StatusForbidden || mv.applyCalls != 0 || mv.applyUnlessStoppedCalls != 0 {
+		t.Fatalf("covered pause: code=%d apply=%d applyUnlessStopped=%d body=%s", rec.Code, mv.applyCalls, mv.applyUnlessStoppedCalls, rec.Body.String())
+	}
+	errResp = map[string]string{}
+	_ = json.NewDecoder(rec.Body).Decode(&errResp)
+	if errResp["service"] != "vpn-director" || errResp["error"] != "not_allowed" || errResp["ip"] != "192.168.50.10" || errResp["message"] != wantMsg {
+		t.Errorf("covered pause body = %v, want message %q", errResp, wantMsg)
+	}
+
+	// Legacy /32 client without any covering network gets 200 and pause writes exact stored spelling into PausedClients (Review Focus #1).
+	uncoveredCfg := &vpnconfig.VPNDirectorConfig{
+		SelfControlClients: []string{"192.168.50.10"},
+		Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.10/32"}},
+	}
+	uncoveredDeps, uncoveredMC, _ := newSelfTestDeps(t, uncoveredCfg)
+	uncoveredRouter := NewRouter(uncoveredDeps, nil)
+
+	rec = httptest.NewRecorder()
+	uncoveredRouter.ServeHTTP(rec, selfReq("GET", "/api/self", "192.168.50.10:54321", ""))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("legacy /32 GET: expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, selfReq("POST", "/api/self/pause", "192.168.50.10:54321", ""))
+	uncoveredRouter.ServeHTTP(rec, selfReq("POST", "/api/self/pause", "192.168.50.10:54321", ""))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("legacy /32 pause: expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if len(mc.savedCfg.PausedClients) != 1 || mc.savedCfg.PausedClients[0] != "192.168.50.10/32" {
-		t.Errorf("PausedClients = %v, want [192.168.50.10/32]", mc.savedCfg.PausedClients)
+	if len(uncoveredMC.savedCfg.PausedClients) != 1 || uncoveredMC.savedCfg.PausedClients[0] != "192.168.50.10/32" {
+		t.Errorf("PausedClients = %v, want [192.168.50.10/32]", uncoveredMC.savedCfg.PausedClients)
 	}
 }
 

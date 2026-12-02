@@ -332,8 +332,16 @@ func handleSetClientSelfControl(deps *Deps) http.HandlerFunc {
 			if _, found := findClient(cfg, norm); !found {
 				return &httpError{status: http.StatusNotFound, msg: "client not found"}
 			}
-			if req.Enabled && !vpnconfig.ClientHasNonMainRoute(cfg, norm) {
-				return &httpError{status: http.StatusBadRequest, msg: "self-control is not supported for clients on main"}
+			if req.Enabled {
+				if !vpnconfig.ClientHasNonMainRoute(cfg, norm) {
+					return &httpError{status: http.StatusBadRequest, msg: "self-control is not supported for clients on main"}
+				}
+				if route, entry, covered := vpnconfig.CoveringEntry(cfg, norm); covered {
+					return &httpError{
+						status: http.StatusBadRequest,
+						msg:    fmt.Sprintf("self-control is not supported for %s: %s on %s covers it", norm, entry, route),
+					}
+				}
 			}
 			vpnconfig.SetSelfControl(cfg, norm, req.Enabled)
 			return nil

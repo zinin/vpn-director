@@ -1483,6 +1483,52 @@ func TestHandleSetClientSelfControl_RejectsMainOnlyClientOnEnable(t *testing.T) 
 	}
 }
 
+func TestHandleSetClientSelfControl_RejectsCoveredClientOnEnable(t *testing.T) {
+	mc := &mockConfig{
+		cfg: &vpnconfig.VPNDirectorConfig{
+			SelfControlClients: []string{"192.168.50.10"},
+			Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.0/24"}},
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{
+					"wgc1": {Clients: []string{"192.168.50.10"}},
+				},
+			},
+		},
+	}
+	deps := newTestDeps(t)
+	deps.Config = mc
+
+	// Enabling fails with 400 naming the covering entry and route.
+	rec := httptest.NewRecorder()
+	handleSetClientSelfControl(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.10","enabled":true}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("enable covered: expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	wantErr := "self-control is not supported for 192.168.50.10: 192.168.50.0/24 on xray covers it"
+	var resp map[string]string
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp["error"] != wantErr {
+		t.Errorf("error = %q, want %q", resp["error"], wantErr)
+	}
+	if mc.savedCfg != nil {
+		t.Errorf("expected no save on 400, got %+v", mc.savedCfg)
+	}
+
+	// Disabling stays allowed so an admin can remove an existing entry.
+	rec = httptest.NewRecorder()
+	handleSetClientSelfControl(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.10","enabled":false}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable covered: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(mc.savedCfg.SelfControlClients) != 0 {
+		t.Errorf("expected self_control_clients cleared, got %v", mc.savedCfg.SelfControlClients)
+	}
+}
+
 func TestHandleSetClientSelfControl_NotFound(t *testing.T) {
 	mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
 	deps := newTestDeps(t)

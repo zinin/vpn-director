@@ -413,15 +413,25 @@ func CollectClients(cfg *VPNDirectorConfig) []ClientInfo {
 		paused[ip] = true
 	}
 
+	selfControlActive := func(ip string) bool {
+		if _, singleHost := IsSingleHostIPv4(ip); !singleHost {
+			return false
+		}
+		if !HasSelfControl(cfg, ip) {
+			return false
+		}
+		_, _, covered := CoveringEntry(cfg, ip)
+		return !covered
+	}
+
 	var clients []ClientInfo
 
 	for _, ip := range cfg.Xray.Clients {
-		_, singleHost := IsSingleHostIPv4(ip)
 		clients = append(clients, ClientInfo{
 			IP:          ip,
 			Route:       "xray",
 			Paused:      paused[ip],
-			SelfControl: singleHost && HasSelfControl(cfg, ip),
+			SelfControl: selfControlActive(ip),
 		})
 	}
 
@@ -435,12 +445,11 @@ func CollectClients(cfg *VPNDirectorConfig) []ClientInfo {
 	for _, name := range tunnelNames {
 		tunnel := cfg.TunnelDirector.Tunnels[name]
 		for _, ip := range tunnel.Clients {
-			_, singleHost := IsSingleHostIPv4(ip)
 			clients = append(clients, ClientInfo{
 				IP:          ip,
 				Route:       name,
 				Paused:      paused[ip],
-				SelfControl: name != "main" && singleHost && HasSelfControl(cfg, ip),
+				SelfControl: name != "main" && selfControlActive(ip),
 			})
 		}
 	}

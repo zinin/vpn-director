@@ -69,11 +69,12 @@ func TestCollectClients_SelfControl(t *testing.T) {
 		SelfControlClients: []string{
 			"192.168.50.10",
 			"192.168.50.20",
-			"192.168.50.0/24",
+			"192.168.60.0/24",
+			"192.168.60.10",
 			"192.168.50.30",
 		},
 		Xray: XrayConfig{
-			Clients: []string{"192.168.50.10/32", "192.168.50.0/24"},
+			Clients: []string{"192.168.50.10/32", "192.168.60.0/24", "192.168.60.10"},
 		},
 		TunnelDirector: TunnelDirectorConfig{
 			Tunnels: map[string]TunnelConfig{
@@ -95,8 +96,14 @@ func TestCollectClients_SelfControl(t *testing.T) {
 	if !byKey["wgc1|192.168.50.20"].SelfControl {
 		t.Error("expected 192.168.50.20 on wgc1 to have SelfControl=true")
 	}
-	if byKey["xray|192.168.50.0/24"].SelfControl {
-		t.Error("expected subnet 192.168.50.0/24 to have SelfControl=false")
+	if byKey["xray|192.168.60.0/24"].SelfControl {
+		t.Error("expected subnet 192.168.60.0/24 to have SelfControl=false")
+	}
+	if byKey["xray|192.168.60.10"].SelfControl {
+		t.Error("expected covered client 192.168.60.10 to have SelfControl=false")
+	}
+	if !HasSelfControl(cfg, "192.168.60.10") {
+		t.Error("expected stored self_control_clients entry for covered client to stay intact")
 	}
 	if byKey["main|192.168.50.30"].SelfControl {
 		t.Error("expected client on main to have SelfControl=false")
@@ -107,6 +114,92 @@ func TestCollectClients_SelfControl(t *testing.T) {
 	if ClientHasNonMainRoute(cfg, "192.168.50.30") {
 		t.Error("expected ClientHasNonMainRoute(main-only) = false")
 	}
+}
+
+func TestCoveringEntry(t *testing.T) {
+	t.Run("xray_slash24_and_paused_entry", func(t *testing.T) {
+		cfg := &VPNDirectorConfig{
+			PausedClients: []string{"192.168.50.0/24"},
+			Xray:          XrayConfig{Clients: []string{"192.168.50.10/32", "192.168.50.0/24"}},
+		}
+		route, entry, ok := CoveringEntry(cfg, "192.168.50.10")
+		if !ok || route != "xray" || entry != "192.168.50.0/24" {
+			t.Fatalf("got (%q, %q, %v), want (xray, 192.168.50.0/24, true)", route, entry, ok)
+		}
+	})
+
+	t.Run("main_slash24_covers", func(t *testing.T) {
+		cfg := &VPNDirectorConfig{
+			TunnelDirector: TunnelDirectorConfig{
+				Tunnels: map[string]TunnelConfig{
+					"wgc1": {Clients: []string{"192.168.50.10"}},
+					"main": {Clients: []string{"192.168.50.0/24"}},
+				},
+			},
+		}
+		route, entry, ok := CoveringEntry(cfg, "192.168.50.10")
+		if !ok || route != "main" || entry != "192.168.50.0/24" {
+			t.Fatalf("got (%q, %q, %v), want (main, 192.168.50.0/24, true)", route, entry, ok)
+		}
+	})
+
+	t.Run("tunnel_slash16_covers_in_sorted_order", func(t *testing.T) {
+		cfg := &VPNDirectorConfig{
+			TunnelDirector: TunnelDirectorConfig{
+				Tunnels: map[string]TunnelConfig{
+					"wgc2": {Clients: []string{"10.20.0.0/16"}},
+					"awg1": {Clients: []string{"10.20.0.0/16"}},
+				},
+			},
+		}
+		route, entry, ok := CoveringEntry(cfg, "10.20.30.40")
+		if !ok || route != "awg1" || entry != "10.20.0.0/16" {
+			t.Fatalf("got (%q, %q, %v), want (awg1, 10.20.0.0/16, true)", route, entry, ok)
+		}
+	})
+
+	t.Run("own_slash32_and_other_slash32_do_not_cover", func(t *testing.T) {
+		cfg := &VPNDirectorConfig{
+			Xray: XrayConfig{Clients: []string{"192.168.50.10/32", "192.168.50.11/32"}},
+			TunnelDirector: TunnelDirectorConfig{
+				Tunnels: map[string]TunnelConfig{
+					"wgc1": {Clients: []string{"192.168.50.10", "192.168.50.12/32"}},
+				},
+			},
+		}
+		if route, entry, ok := CoveringEntry(cfg, "192.168.50.10"); ok {
+			t.Fatalf("expected no covering entry for /32 hosts, got (%q, %q)", route, entry)
+		}
+	})
+
+	t.Run("unparsable_entries_skipped", func(t *testing.T) {
+		cfg := &VPNDirectorConfig{
+			Xray: XrayConfig{Clients: []string{"not-an-ip", "::1", "192.168.50.0/99"}},
+			TunnelDirector: TunnelDirectorConfig{
+				Tunnels: map[string]TunnelConfig{
+					"wgc1": {Clients: []string{"bad-entry", "192.168.50.0/24"}},
+				},
+			},
+		}
+		route, entry, ok := CoveringEntry(cfg, "192.168.50.10")
+		if !ok || route != "wgc1" || entry != "192.168.50.0/24" {
+			t.Fatalf("got (%q, %q, %v), want (wgc1, 192.168.50.0/24, true)", route, entry, ok)
+		}
+	})
+
+	t.Run("invalid_or_non_host_addr_and_nil_cfg", func(t *testing.T) {
+		cfg := &VPNDirectorConfig{
+			Xray: XrayConfig{Clients: []string{"192.168.50.0/24"}},
+		}
+		for _, bad := range []string{"", "invalid", "::1", "192.168.50.0/24"} {
+			if route, entry, ok := CoveringEntry(cfg, bad); ok {
+				t.Errorf("CoveringEntry(%q) = (%q, %q, true), want false", bad, route, entry)
+			}
+		}
+		if _, _, ok := CoveringEntry(nil, "192.168.50.10"); ok {
+			t.Error("CoveringEntry(nil, ...) = true, want false")
+		}
+	})
 }
 
 func TestMoveClient_SelfControlPreservedOnTunnelRevokedOnMain(t *testing.T) {

@@ -3,6 +3,7 @@ package webapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime"
 	"net"
 	"net/http"
@@ -215,12 +216,13 @@ type resolvedSelfClient struct {
 	stored               []string
 }
 
-// resolveSelfClient checks whether callerIP is opted in via self_control_clients
-// and explicitly configured as a single-host client on at least one non-"main"
-// route, returning its resolved route, pause, and failover state.
-func resolveSelfClient(cfg *vpnconfig.VPNDirectorConfig, callerIP string) (resolvedSelfClient, bool) {
+// resolveSelfClient checks whether callerIP is opted in via self_control_clients,
+// explicitly configured as a single-host client on at least one non-"main"
+// route, and not covered by a network entry, returning its resolved route,
+// pause, and failover state.
+func resolveSelfClient(cfg *vpnconfig.VPNDirectorConfig, callerIP string) (resolvedSelfClient, *selfError) {
 	if cfg == nil || !vpnconfig.HasSelfControl(cfg, callerIP) {
-		return resolvedSelfClient{}, false
+		return resolvedSelfClient{}, notAllowedErr(callerIP)
 	}
 
 	var nonMainRoutes []string
@@ -250,7 +252,11 @@ func resolveSelfClient(cfg *vpnconfig.VPNDirectorConfig, callerIP string) (resol
 	}
 
 	if len(nonMainRoutes) == 0 {
-		return resolvedSelfClient{}, false
+		return resolvedSelfClient{}, notAllowedErr(callerIP)
+	}
+
+	if route, entry, covered := vpnconfig.CoveringEntry(cfg, callerIP); covered {
+		return resolvedSelfClient{}, coveredNotAllowedErr(callerIP, route, entry)
 	}
 
 	res := resolvedSelfClient{
@@ -269,7 +275,7 @@ func resolveSelfClient(cfg *vpnconfig.VPNDirectorConfig, callerIP string) (resol
 		res.onlyOnFailoverTunnel = len(allRoutes) == 1 && allRoutes[0] == fo.Tunnel
 	}
 
-	return res, true
+	return res, nil
 }
 
 func buildSelfRoutes(cfg *vpnconfig.VPNDirectorConfig, client resolvedSelfClient, info vpnconfig.PlatformInfo, degraded bool) []selfRouteInfo {
@@ -356,6 +362,16 @@ func notAllowedErr(callerIP string) *selfError {
 	}
 }
 
+func coveredNotAllowedErr(callerIP, route, entry string) *selfError {
+	return &selfError{
+		status:  http.StatusForbidden,
+		code:    "not_allowed",
+		message: fmt.Sprintf("self-control is not available: %s on %s covers this IP", entry, route),
+		ip:      callerIP,
+		service: true,
+	}
+}
+
 func stoppedErr() *selfError {
 	return &selfError{
 		status:  http.StatusConflict,
@@ -379,9 +395,8 @@ func handleSelfStatus(deps *Deps) http.HandlerFunc {
 			return
 		}
 
-		client, ok := resolveSelfClient(cfg, callerIP)
-		if !ok {
-			se := notAllowedErr(callerIP)
+		client, se := resolveSelfClient(cfg, callerIP)
+		if se != nil {
 			writeSelfError(w, se.status, se.code, se.message, se.ip, se.service)
 			return
 		}
@@ -424,8 +439,7 @@ func precheckSelfMutation(w http.ResponseWriter, r *http.Request, deps *Deps, re
 		jsonError(w, http.StatusInternalServerError, "failed to load configuration")
 		return "", false
 	}
-	if _, ok := resolveSelfClient(cfg, callerIP); !ok {
-		se := notAllowedErr(callerIP)
+	if _, se := resolveSelfClient(cfg, callerIP); se != nil {
 		writeSelfError(w, se.status, se.code, se.message, se.ip, se.service)
 		return "", false
 	}
@@ -475,9 +489,9 @@ func handleSelfPause(deps *Deps) http.HandlerFunc {
 			if isGloballyStopped(deps) {
 				return stoppedErr()
 			}
-			client, allowed := resolveSelfClient(cfg, callerIP)
-			if !allowed {
-				return notAllowedErr(callerIP)
+			client, se := resolveSelfClient(cfg, callerIP)
+			if se != nil {
+				return se
 			}
 			// Idempotent when every stored spelling is already paused.
 			pausedSet := make(map[string]bool, len(cfg.PausedClients))
@@ -518,8 +532,8 @@ func handleSelfResume(deps *Deps) http.HandlerFunc {
 			if isGloballyStopped(deps) {
 				return stoppedErr()
 			}
-			if _, allowed := resolveSelfClient(cfg, callerIP); !allowed {
-				return notAllowedErr(callerIP)
+			if _, se := resolveSelfClient(cfg, callerIP); se != nil {
+				return se
 			}
 			if !containsAddr(cfg.PausedClients, callerIP) {
 				return errSelfNoChange
@@ -570,9 +584,9 @@ func handleSelfRoute(deps *Deps) http.HandlerFunc {
 			if isGloballyStopped(deps) {
 				return stoppedErr()
 			}
-			client, allowed := resolveSelfClient(cfg, callerIP)
-			if !allowed {
-				return notAllowedErr(callerIP)
+			client, se := resolveSelfClient(cfg, callerIP)
+			if se != nil {
+				return se
 			}
 			if client.committedFailover {
 				if req.Route == "xray" {

@@ -1,6 +1,10 @@
 package vpnconfig
 
-import "strings"
+import (
+	"net/netip"
+	"sort"
+	"strings"
+)
 
 // IsSingleHostIPv4 reports whether addr is a single RFC1918 LAN IPv4 host
 // (bare IPv4 or /32) eligible for per-client self-control, returning the
@@ -62,4 +66,58 @@ func SetSelfControl(cfg *VPNDirectorConfig, addr string, enabled bool) {
 // RemoveSelfControl revokes self-control permission for addr in any spelling.
 func RemoveSelfControl(cfg *VPNDirectorConfig, addr string) {
 	SetSelfControl(cfg, addr, false)
+}
+
+// CoveringEntry returns the first network entry (a CIDR with prefix below 32)
+// in xray.clients or tunnel_director.tunnels (including "main" and paused
+// entries, walked in sorted tunnel-name order) that covers addr. Such an entry
+// keeps matching the address when the address's own entries are paused or
+// moved, so self-control could not change its routing alone.
+func CoveringEntry(cfg *VPNDirectorConfig, addr string) (route, entry string, ok bool) {
+	if cfg == nil {
+		return "", "", false
+	}
+	normAddr, err := NormalizeClientAddr(addr)
+	if err != nil || strings.Contains(normAddr, "/") {
+		return "", "", false
+	}
+	ip, err := netip.ParseAddr(normAddr)
+	if err != nil || !ip.Is4() {
+		return "", "", false
+	}
+
+	match := func(clients []string) (string, bool) {
+		for _, raw := range clients {
+			norm, err := NormalizeClientAddr(raw)
+			if err != nil || !strings.Contains(norm, "/") {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(norm)
+			if err != nil {
+				continue
+			}
+			if prefix.Contains(ip) {
+				return raw, true
+			}
+		}
+		return "", false
+	}
+
+	if e, found := match(cfg.Xray.Clients); found {
+		return "xray", e, true
+	}
+
+	tunnelNames := make([]string, 0, len(cfg.TunnelDirector.Tunnels))
+	for name := range cfg.TunnelDirector.Tunnels {
+		tunnelNames = append(tunnelNames, name)
+	}
+	sort.Strings(tunnelNames)
+
+	for _, name := range tunnelNames {
+		if e, found := match(cfg.TunnelDirector.Tunnels[name].Clients); found {
+			return name, e, true
+		}
+	}
+
+	return "", "", false
 }

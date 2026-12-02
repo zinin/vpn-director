@@ -222,7 +222,7 @@ A lightweight native Windows system tray app (`vpn-director-tray-setup.exe`, att
 ### Setup
 
 1. Download `vpn-director-tray-setup.exe` from the latest GitHub Release and run it as Administrator (installs per-machine into `Program Files` and registers autostart for all Windows users; optionally set a default router address during setup or leave blank to auto-detect the IPv4 gateway on port `8444`).
-2. Open the router Web UI (`https://<router-ip>:8444`), go to the **Clients** tab, ensure the PC is listed by its individual static IPv4 address on a VPN route, and enable the **Self-Control** toggle for that client.
+2. Open the router Web UI (`https://<router-ip>:8444`), go to the **Clients** tab, ensure the PC is listed by its individual static IPv4 address on a VPN route (and is not also covered by a subnet entry, such as the whole LAN on `xray`), and enable the **Self-Control** toggle for that client.
 3. Click the tray icon to pause/resume VPN or switch tunnels for this PC. The interface language follows Windows automatically (Russian/English) and can be changed from the tray menu.
 
 > **Note:** Self-Control identifies the PC solely by its IPv4 address (any user or program on that PC, or another device later assigned the same address, can control its VPN without a password) — give the PC a DHCP reservation before enabling Self-Control and turn it off when that address goes to another device. During an upgrade, the installer closes running tray instances in every signed-in session and starts it again only for the user who ran the installer (for no one with a silent install); other signed-in users stay without the tray until their next sign-in.
