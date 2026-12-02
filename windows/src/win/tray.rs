@@ -28,7 +28,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::i18n::{strings, LanguagePref};
 use crate::platform::Logger;
-use crate::state::{route_click_decision, AppState, MenuModel, RouteClickDecision};
+use crate::state::{
+    escape_menu_mnemonics, route_click_decision, AppState, MenuModel, RouteClickDecision,
+};
 use crate::win::dialogs::{
     confirm_cert_change, confirm_down_tunnel, show_error_box, show_router_address_dialog,
 };
@@ -213,7 +215,7 @@ fn show_context_menu(hwnd: HWND, app: &TrayApp) {
         }
 
         // Status header (disabled info row).
-        let header_w = to_wide(&menu.header);
+        let header_w = to_wide(&escape_menu_mnemonics(&menu.header));
         AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, header_w.as_ptr());
 
         // Primary VPN toggle.
@@ -231,7 +233,7 @@ fn show_context_menu(hwnd: HWND, app: &TrayApp) {
             let mut checked_cmd: Option<u32> = None;
             for (idx, item) in menu.routes.iter().take(route_count).enumerate() {
                 let id = CMD_ROUTE_BASE + idx as u32;
-                let item_w = to_wide(&item.label);
+                let item_w = to_wide(&escape_menu_mnemonics(&item.label));
                 let flags = MF_STRING | if menu.routes_enabled { 0 } else { MF_GRAYED };
                 AppendMenuW(hmenu, flags, id as usize, item_w.as_ptr());
                 if item.checked {
@@ -330,6 +332,9 @@ fn show_context_menu(hwnd: HWND, app: &TrayApp) {
     app.menu_open.set(false);
 
     dispatch_menu_command(hwnd, app, &snap, selected_cmd);
+    if app.alive.load(Ordering::Acquire) {
+        drain_mutation_errors(hwnd, app);
+    }
 }
 
 fn dispatch_menu_command(
@@ -421,7 +426,7 @@ fn dispatch_menu_command(
 }
 
 fn drain_mutation_errors(hwnd: HWND, app: &TrayApp) {
-    if app.dialog_open.get() {
+    if app.dialog_open.get() || app.menu_open.get() {
         return;
     }
     loop {

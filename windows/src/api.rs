@@ -16,7 +16,10 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const EXPECTED_SERVICE: &str = "vpn-director";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_TIMEOUT: Duration = Duration::from_secs(5);
-const MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
+// Covers the router's applyDeadline (ApplyTimeout 5 min + 60 s slack) and the
+// platform refresh after a route change; a shorter wait reports an error for a
+// change the router still applies.
+const MUTATION_TIMEOUT: Duration = Duration::from_secs(420);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteInfo {

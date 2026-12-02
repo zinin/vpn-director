@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zinin/vpn-director/server/internal/platform"
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
 )
 
@@ -391,7 +392,7 @@ func handleSelfStatus(deps *Deps) http.HandlerFunc {
 		if platErr != nil {
 			info = vpnconfig.PlatformInfo{}
 		}
-		degraded := platErr != nil || !info.HasFirmwareTunnels()
+		degraded := platErr != nil || (info.Platform != platform.Merlin && !info.HasFirmwareTunnels())
 
 		stopped := isGloballyStopped(deps)
 		jsonOK(w, selfStatusResponse{
@@ -410,12 +411,12 @@ func handleSelfStatus(deps *Deps) http.HandlerFunc {
 }
 
 func precheckSelfMutation(w http.ResponseWriter, r *http.Request, deps *Deps, requireJSON bool) (string, bool) {
-	if !checkSelfCSRF(w, r, requireJSON) {
-		return "", false
-	}
 	callerIP, callerErr := extractCallerIPv4(r, deps.DevMode)
 	if callerErr != nil {
 		writeSelfError(w, callerErr.status, callerErr.code, callerErr.message, callerErr.ip, callerErr.service)
+		return "", false
+	}
+	if !checkSelfCSRF(w, r, requireJSON) {
 		return "", false
 	}
 	cfg, err := deps.Config.LoadVPNConfig()
@@ -440,6 +441,23 @@ func precheckSelfMutation(w http.ResponseWriter, r *http.Request, deps *Deps, re
 	return callerIP, true
 }
 
+// updateAndApplySelf is updateAndApply for /api/self mutations: it runs
+// ApplyUnlessStopped so a concurrent stop from SSH or Telegram is not undone.
+// If the script skipped the apply because a stop took the lock first, the saved
+// config change stays on disk and the caller gets 409 vpn_stopped.
+func updateAndApplySelf(deps *Deps, mutate func(cfg *vpnconfig.VPNDirectorConfig) error) error {
+	if err := deps.Config.UpdateVPNConfig(mutate); err != nil {
+		return err
+	}
+	if err := deps.VPN.ApplyUnlessStopped(); err != nil {
+		return &errSavedNotApplied{cause: err}
+	}
+	if isGloballyStopped(deps) {
+		return stoppedErr()
+	}
+	return nil
+}
+
 func handleSelfPause(deps *Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		callerIP, ok := precheckSelfMutation(w, r, deps, false)
@@ -453,7 +471,7 @@ func handleSelfPause(deps *Deps) http.HandlerFunc {
 		}
 		defer unlock()
 
-		err := updateAndApply(deps, func(cfg *vpnconfig.VPNDirectorConfig) error {
+		err := updateAndApplySelf(deps, func(cfg *vpnconfig.VPNDirectorConfig) error {
 			if isGloballyStopped(deps) {
 				return stoppedErr()
 			}
@@ -496,7 +514,7 @@ func handleSelfResume(deps *Deps) http.HandlerFunc {
 		}
 		defer unlock()
 
-		err := updateAndApply(deps, func(cfg *vpnconfig.VPNDirectorConfig) error {
+		err := updateAndApplySelf(deps, func(cfg *vpnconfig.VPNDirectorConfig) error {
 			if isGloballyStopped(deps) {
 				return stoppedErr()
 			}
@@ -538,7 +556,14 @@ func handleSelfRoute(deps *Deps) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		defer unlock()
+		unlocked := false
+		release := func() {
+			if !unlocked {
+				unlocked = true
+				unlock()
+			}
+		}
+		defer release()
 
 		skipApply := false
 		err := deps.Config.UpdateVPNConfig(func(cfg *vpnconfig.VPNDirectorConfig) error {
@@ -572,13 +597,19 @@ func handleSelfRoute(deps *Deps) http.HandlerFunc {
 			return
 		}
 		if !skipApply {
-			if err := deps.VPN.Apply(); err != nil {
+			if err := deps.VPN.ApplyUnlessStopped(); err != nil {
 				writeSelfResult(w, &errSavedNotApplied{cause: err})
 				return
 			}
+			if isGloballyStopped(deps) {
+				writeSelfResult(w, stoppedErr())
+				return
+			}
 		}
+		release()
 		// Refresh cached tunnel connectivity after a route change so the next
 		// GET /api/self reflects live tunnel state immediately.
+		extendWriteDeadline(w, statusDeadline)
 		_, _ = selfPlatformCache(deps).Get(true, deps.VPN.Platform)
 		writeSelfResult(w, nil)
 	}

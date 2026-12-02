@@ -19,10 +19,31 @@ fn load_icon(ico: &[u8], cx: i32, cy: i32) -> HICON {
     let Some(payload) = select_ico_entry(ico, desired) else {
         return ptr::null_mut();
     };
+    if payload.is_empty() {
+        return ptr::null_mut();
+    }
     let Ok(len) = u32::try_from(payload.len()) else {
         return ptr::null_mut();
     };
-    unsafe { CreateIconFromResourceEx(payload.as_ptr(), len, 1, ICON_RESOURCE_VERSION, cx, cy, 0) }
+    // CreateIconFromResourceEx requires a DWORD-aligned buffer; ICO frames
+    // inside `include_bytes!` may start at unaligned offsets.
+    let mut aligned = vec![0u32; payload.len().div_ceil(4)];
+    unsafe {
+        ptr::copy_nonoverlapping(
+            payload.as_ptr(),
+            aligned.as_mut_ptr().cast::<u8>(),
+            payload.len(),
+        );
+        CreateIconFromResourceEx(
+            aligned.as_ptr().cast::<u8>(),
+            len,
+            1,
+            ICON_RESOURCE_VERSION,
+            cx,
+            cy,
+            0,
+        )
+    }
 }
 
 pub struct TrayIcons {
@@ -60,6 +81,32 @@ impl Drop for TrayIcons {
             if !icon.is_null() {
                 unsafe {
                     DestroyIcon(icon);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_icon_creates_valid_hicon_for_all_icons_and_sizes() {
+        for (name, ico) in [
+            ("green", GREEN_ICO),
+            ("grey", GREY_ICO),
+            ("amber", AMBER_ICO),
+            ("red", RED_ICO),
+        ] {
+            for size in [16, 32] {
+                let hicon = load_icon(ico, size, size);
+                assert!(
+                    !hicon.is_null(),
+                    "failed to load {name} icon at {size}x{size}"
+                );
+                unsafe {
+                    DestroyIcon(hicon);
                 }
             }
         }

@@ -57,6 +57,10 @@ pub struct Strings {
     pub confirm_cert_new_label: &'static str,
     pub confirm_cert_question: &'static str,
     pub error_title: &'static str,
+    pub error_rate_limited: &'static str,
+    pub error_unexpected_server: &'static str,
+    pub error_http_prefix: &'static str,
+    pub error_no_router: &'static str,
 }
 
 static RU: Strings = Strings {
@@ -100,6 +104,10 @@ static RU: Strings = Strings {
     confirm_cert_new_label: "Новый SHA-256:",
     confirm_cert_question: "Доверять новому сертификату?",
     error_title: "Ошибка — VPN Director",
+    error_rate_limited: "Слишком много запросов, повторите чуть позже",
+    error_unexpected_server: "По этому адресу отвечает не VPN Director",
+    error_http_prefix: "Роутер вернул ошибку",
+    error_no_router: "Адрес роутера не задан, и шлюз по умолчанию не найден",
 };
 
 static EN: Strings = Strings {
@@ -143,6 +151,10 @@ static EN: Strings = Strings {
     confirm_cert_new_label: "New SHA-256:",
     confirm_cert_question: "Trust the new certificate?",
     error_title: "Error — VPN Director",
+    error_rate_limited: "Too many requests, try again shortly",
+    error_unexpected_server: "The router address does not answer as VPN Director",
+    error_http_prefix: "The router returned an error",
+    error_no_router: "No router address is set and no default gateway was found",
 };
 
 pub fn resolve_lang(pref: LanguagePref, os_lang: Lang) -> Lang {
@@ -174,35 +186,115 @@ mod tests {
 
     #[test]
     fn strings_non_empty_for_both_languages() {
-        let ru = strings(Lang::Ru);
-        let en = strings(Lang::En);
-        for (name, r, e) in [
-            ("menu_disable_vpn", ru.menu_disable_vpn, en.menu_disable_vpn),
-            ("menu_enable_vpn", ru.menu_enable_vpn, en.menu_enable_vpn),
-            ("menu_refresh", ru.menu_refresh, en.menu_refresh),
-            ("menu_router_addr", ru.menu_router_addr, en.menu_router_addr),
-            ("menu_language", ru.menu_language, en.menu_language),
-            ("menu_exit", ru.menu_exit, en.menu_exit),
-            ("status_offline", ru.status_offline, en.status_offline),
-            (
-                "status_router_stopped",
-                ru.status_router_stopped,
-                en.status_router_stopped,
-            ),
-            (
-                "dialog_router_title",
-                ru.dialog_router_title,
-                en.dialog_router_title,
-            ),
-            (
-                "confirm_cert_title",
-                ru.confirm_cert_title,
-                en.confirm_cert_title,
-            ),
-        ] {
+        fn all_fields(s: &Strings) -> Vec<(&'static str, &'static str, bool)> {
+            let Strings {
+                app_title,
+                status_loading,
+                status_busy,
+                status_active_prefix,
+                status_paused_prefix,
+                status_failover_word,
+                status_tunnel_down_prefix,
+                status_tunnel_down_suffix,
+                status_router_stopped,
+                status_not_allowed_prefix,
+                status_ipv4_required,
+                status_cert_changed,
+                status_offline,
+                menu_disable_vpn,
+                menu_enable_vpn,
+                menu_trust_cert,
+                menu_refresh,
+                menu_router_addr,
+                menu_language,
+                menu_lang_auto,
+                menu_lang_ru,
+                menu_lang_en,
+                menu_exit,
+                down_suffix,
+                dialog_router_title,
+                dialog_router_prompt,
+                dialog_router_default_prefix,
+                dialog_router_auto_none,
+                dialog_router_invalid,
+                dialog_ok,
+                dialog_cancel,
+                confirm_down_title,
+                confirm_down_prefix,
+                confirm_down_suffix,
+                confirm_cert_title,
+                confirm_cert_intro,
+                confirm_cert_old_label,
+                confirm_cert_new_label,
+                confirm_cert_question,
+                error_title,
+                error_rate_limited,
+                error_unexpected_server,
+                error_http_prefix,
+                error_no_router,
+            } = *s;
+            vec![
+                ("app_title", app_title, false),
+                ("status_loading", status_loading, true),
+                ("status_busy", status_busy, true),
+                ("status_active_prefix", status_active_prefix, true),
+                ("status_paused_prefix", status_paused_prefix, true),
+                ("status_failover_word", status_failover_word, false),
+                ("status_tunnel_down_prefix", status_tunnel_down_prefix, true),
+                ("status_tunnel_down_suffix", status_tunnel_down_suffix, true),
+                ("status_router_stopped", status_router_stopped, true),
+                ("status_not_allowed_prefix", status_not_allowed_prefix, true),
+                ("status_ipv4_required", status_ipv4_required, true),
+                ("status_cert_changed", status_cert_changed, true),
+                ("status_offline", status_offline, true),
+                ("menu_disable_vpn", menu_disable_vpn, true),
+                ("menu_enable_vpn", menu_enable_vpn, true),
+                ("menu_trust_cert", menu_trust_cert, true),
+                ("menu_refresh", menu_refresh, true),
+                ("menu_router_addr", menu_router_addr, true),
+                ("menu_language", menu_language, true),
+                ("menu_lang_auto", menu_lang_auto, true),
+                ("menu_lang_ru", menu_lang_ru, false),
+                ("menu_lang_en", menu_lang_en, false),
+                ("menu_exit", menu_exit, true),
+                ("down_suffix", down_suffix, false),
+                ("dialog_router_title", dialog_router_title, true),
+                ("dialog_router_prompt", dialog_router_prompt, true),
+                (
+                    "dialog_router_default_prefix",
+                    dialog_router_default_prefix,
+                    true,
+                ),
+                ("dialog_router_auto_none", dialog_router_auto_none, true),
+                ("dialog_router_invalid", dialog_router_invalid, true),
+                ("dialog_ok", dialog_ok, false),
+                ("dialog_cancel", dialog_cancel, true),
+                ("confirm_down_title", confirm_down_title, true),
+                ("confirm_down_prefix", confirm_down_prefix, true),
+                ("confirm_down_suffix", confirm_down_suffix, true),
+                ("confirm_cert_title", confirm_cert_title, true),
+                ("confirm_cert_intro", confirm_cert_intro, true),
+                ("confirm_cert_old_label", confirm_cert_old_label, true),
+                ("confirm_cert_new_label", confirm_cert_new_label, true),
+                ("confirm_cert_question", confirm_cert_question, true),
+                ("error_title", error_title, true),
+                ("error_rate_limited", error_rate_limited, true),
+                ("error_unexpected_server", error_unexpected_server, true),
+                ("error_http_prefix", error_http_prefix, true),
+                ("error_no_router", error_no_router, true),
+            ]
+        }
+
+        let ru_fields = all_fields(strings(Lang::Ru));
+        let en_fields = all_fields(strings(Lang::En));
+        assert_eq!(ru_fields.len(), en_fields.len());
+        for ((name, r, must_differ), (en_name, e, _)) in ru_fields.into_iter().zip(en_fields) {
+            assert_eq!(name, en_name);
             assert!(!r.is_empty(), "ru.{name} empty");
             assert!(!e.is_empty(), "en.{name} empty");
-            assert_ne!(r, e, "{name} should differ between RU and EN");
+            if must_differ {
+                assert_ne!(r, e, "{name} should differ between RU and EN");
+            }
         }
     }
 }

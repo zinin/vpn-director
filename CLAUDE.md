@@ -44,6 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/zinin/vpn-director/master/install.s
 make build-webui         # Vue SPA -> go:embed -> webui binary
 make build-all           # all three daemons for arm64, arm and mipsle
 make -C server test      # Go tests
+make test-windows        # Windows tray cross-platform Rust tests (cd windows && cargo test)
 
 # Web UI in development: plain HTTP, testdata/dev paths, mock shell, admin/admin
 cd server && go run ./cmd/webui --dev
@@ -102,9 +103,13 @@ cd server && go run ./cmd/watchd --dev
 | `server/internal/netpath/` | Path dialing (`DialPath`, SO_BINDTODEVICE/SO_MARK control), readiness markers and TCP reach |
 | `router/opt/etc/init.d/S98vpn-director-watchd` | Entware init.d script of the server monitor |
 | `server/internal/webapi/` | HTTP API: router, JWT middleware, handlers, response deadlines |
+| `server/internal/webapi/handler_self.go` | Passwordless `/api/self` self-control API for opted-in LAN IPv4 clients |
+| `server/internal/webapi/platform_cache.go` | 20 s singleflight cache of `vpn-director.sh platform` |
 | `server/internal/subscription/` | Go subscription decoder, the twin of `lib/subscription.sh`; resolution and import summaries |
 | `server/internal/auth/` | Password check against the platform password file, JWT issue and validation |
 | `web/` | Vue 3 SPA, embedded into the webui binary with `go:embed` |
+| `windows/` | Rust Windows tray client: cross-platform core in `src/*.rs`, Win32 shell in `src/win/` |
+| `windows/installer/vpn-director-tray.iss` | Per-machine Inno Setup installer for the Windows tray client |
 | `router/opt/vpn-director/setup_telegram_bot.sh` | Bot configuration script |
 
 ## Key Concepts

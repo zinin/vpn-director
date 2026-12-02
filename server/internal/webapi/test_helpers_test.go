@@ -21,22 +21,31 @@ import (
 
 // mockVPN implements service.VPNDirector for testing.
 type mockVPN struct {
-	mu            sync.Mutex
-	statusOutput  string
-	err           error
-	applyCalls    int // number of Apply() calls, to assert auto-apply
-	updateCalls   int // number of Update() calls
-	platform      vpnconfig.PlatformInfo
-	platformErr   error
-	platformCalls int
+	mu                      sync.Mutex
+	statusOutput            string
+	err                     error
+	applyCalls              int // number of Apply() calls, to assert auto-apply
+	applyUnlessStoppedCalls int // number of ApplyUnlessStopped() calls
+	onApplyUnlessStopped    func() error
+	updateCalls             int // number of Update() calls
+	platform                vpnconfig.PlatformInfo
+	platformErr             error
+	platformCalls           int
 }
 
 func (m *mockVPN) Status() (string, error) { return m.statusOutput, m.err }
 func (m *mockVPN) Apply() error            { m.applyCalls++; return m.err }
-func (m *mockVPN) Restart() error          { return m.err }
-func (m *mockVPN) RestartXray() error      { return m.err }
-func (m *mockVPN) Stop() error             { return m.err }
-func (m *mockVPN) Update() error           { m.updateCalls++; return m.err }
+func (m *mockVPN) ApplyUnlessStopped() error {
+	m.applyUnlessStoppedCalls++
+	if m.onApplyUnlessStopped != nil {
+		return m.onApplyUnlessStopped()
+	}
+	return m.err
+}
+func (m *mockVPN) Restart() error     { return m.err }
+func (m *mockVPN) RestartXray() error { return m.err }
+func (m *mockVPN) Stop() error        { return m.err }
+func (m *mockVPN) Update() error      { m.updateCalls++; return m.err }
 func (m *mockVPN) Platform() (vpnconfig.PlatformInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

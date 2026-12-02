@@ -176,3 +176,57 @@ func TestPlatformCache_PanicInFetchDoesNotDeadlockWaiters(t *testing.T) {
 		t.Fatalf("post-panic Get: info=%+v err=%v", info, err)
 	}
 }
+
+func TestPlatformCache_StaleFetchDoesNotOverwriteNewerForceFetch(t *testing.T) {
+	c := newPlatformCache(20 * time.Second)
+	slowStarted := make(chan struct{})
+	slowRelease := make(chan struct{})
+	slowDone := make(chan struct{})
+
+	go func() {
+		defer close(slowDone)
+		_, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+			close(slowStarted)
+			<-slowRelease
+			return vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "wgc1", Connected: false}},
+			}, nil
+		})
+		if err != nil {
+			t.Errorf("slow Get: %v", err)
+		}
+	}()
+
+	<-slowStarted
+
+	// Forced fetch completes first with newer data.
+	fresh, err := c.Get(true, func() (vpnconfig.PlatformInfo, error) {
+		return vpnconfig.PlatformInfo{
+			Platform: "merlin",
+			Tunnels:  []vpnconfig.PlatformTunnel{{ID: "wgc1", Connected: true}},
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("forced Get: %v", err)
+	}
+	if len(fresh.Tunnels) != 1 || !fresh.Tunnels[0].Connected {
+		t.Fatalf("forced Get returned %+v", fresh.Tunnels)
+	}
+
+	// Let the older non-forced fetch finish afterwards.
+	close(slowRelease)
+	<-slowDone
+
+	// The cache must still hold the forced fetch's newer data without re-fetching.
+	cached, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+		t.Fatal("unexpected fetch on warm cache")
+		return vpnconfig.PlatformInfo{}, nil
+	})
+	if err != nil {
+		t.Fatalf("cached Get: %v", err)
+	}
+	if len(cached.Tunnels) != 1 || !cached.Tunnels[0].Connected {
+		t.Fatalf("stale fetch overwrote newer forced data: got %+v", cached.Tunnels)
+	}
+}

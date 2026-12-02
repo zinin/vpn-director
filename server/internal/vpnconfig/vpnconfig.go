@@ -127,14 +127,14 @@ func (c MonitorConfig) MarshalJSON() ([]byte, error) {
 }
 
 type VPNDirectorConfig struct {
-	DataDir        string                 `json:"data_dir"`
-	WebUI          WebUIConfig            `json:"webui,omitempty"`
-	Monitor        *MonitorConfig         `json:"monitor,omitempty"`
+	DataDir            string                 `json:"data_dir"`
+	WebUI              WebUIConfig            `json:"webui,omitempty"`
+	Monitor            *MonitorConfig         `json:"monitor,omitempty"`
 	PausedClients      []string               `json:"paused_clients,omitempty"`
 	SelfControlClients []string               `json:"self_control_clients,omitempty"`
-	TunnelDirector TunnelDirectorConfig   `json:"tunnel_director"`
-	Xray           XrayConfig             `json:"xray"`
-	Advanced       map[string]interface{} `json:"advanced,omitempty"`
+	TunnelDirector     TunnelDirectorConfig   `json:"tunnel_director"`
+	Xray               XrayConfig             `json:"xray"`
+	Advanced           map[string]interface{} `json:"advanced,omitempty"`
 }
 
 type TunnelConfig struct {

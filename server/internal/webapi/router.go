@@ -24,19 +24,19 @@ type UpdateFlow interface {
 
 // Deps holds all dependencies required by the HTTP API handlers.
 type Deps struct {
-	Config       service.ConfigStore
-	VPN          service.VPNDirector
-	Xray         service.XrayGenerator
-	Network      service.NetworkInfo
-	Logs         service.LogReader
-	LogPaths     map[string]string  // log source name -> file path, built by main from paths.Paths
-	Update       UpdateFlow         // self-update orchestration, shared with the bot
-	Monitor      watchdapi.API      // vpn-director-watchd's server monitor; nil reads as not running
-	Watch        watchdapi.WatchAPI // subscription automation; independent of the monitor
-	Shadow       *auth.ShadowAuth
-	JWT          *auth.JWTService
-	Version      string
-	Commit       string
+	Config        service.ConfigStore
+	VPN           service.VPNDirector
+	Xray          service.XrayGenerator
+	Network       service.NetworkInfo
+	Logs          service.LogReader
+	LogPaths      map[string]string  // log source name -> file path, built by main from paths.Paths
+	Update        UpdateFlow         // self-update orchestration, shared with the bot
+	Monitor       watchdapi.API      // vpn-director-watchd's server monitor; nil reads as not running
+	Watch         watchdapi.WatchAPI // subscription automation; independent of the monitor
+	Shadow        *auth.ShadowAuth
+	JWT           *auth.JWTService
+	Version       string
+	Commit        string
 	OpMutex       *sync.Mutex          // serializes mutating shell operations
 	ImportClient  *http.Client         // subscription downloads; nil means ssrf.NewClient
 	StoppedMarker string               // path to /tmp/vpn-director/stopped; empty disables check

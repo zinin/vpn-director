@@ -81,19 +81,21 @@ func (m *mockConfigClients) SaveSubscription(vpnconfig.Subscription) error      
 func (m *mockConfigClients) DeleteSubscription(string) error                      { return nil }
 
 type mockVPNClients struct {
-	applyErr      error
-	applyCalls    int
-	platform      vpnconfig.PlatformInfo
-	platformErr   error
-	platformCalls int
+	applyErr                error
+	applyCalls              int
+	applyUnlessStoppedCalls int
+	platform                vpnconfig.PlatformInfo
+	platformErr             error
+	platformCalls           int
 }
 
-func (m *mockVPNClients) Status() (string, error) { return "", nil }
-func (m *mockVPNClients) Apply() error            { m.applyCalls++; return m.applyErr }
-func (m *mockVPNClients) Restart() error          { return nil }
-func (m *mockVPNClients) RestartXray() error      { return nil }
-func (m *mockVPNClients) Stop() error             { return nil }
-func (m *mockVPNClients) Update() error           { return nil }
+func (m *mockVPNClients) Status() (string, error)   { return "", nil }
+func (m *mockVPNClients) Apply() error              { m.applyCalls++; return m.applyErr }
+func (m *mockVPNClients) ApplyUnlessStopped() error { m.applyUnlessStoppedCalls++; return m.applyErr }
+func (m *mockVPNClients) Restart() error            { return nil }
+func (m *mockVPNClients) RestartXray() error        { return nil }
+func (m *mockVPNClients) Stop() error               { return nil }
+func (m *mockVPNClients) Update() error             { return nil }
 func (m *mockVPNClients) Platform() (vpnconfig.PlatformInfo, error) {
 	m.platformCalls++
 	return m.platform, m.platformErr

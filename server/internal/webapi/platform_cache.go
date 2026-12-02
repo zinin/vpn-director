@@ -11,6 +11,7 @@ import (
 const defaultPlatformCacheTTL = 20 * time.Second
 
 type platformInflight struct {
+	gen  uint64
 	done chan struct{}
 	info vpnconfig.PlatformInfo
 	err  error
@@ -25,6 +26,8 @@ type platformCache struct {
 
 	mu        sync.Mutex
 	cached    vpnconfig.PlatformInfo
+	cachedGen uint64
+	nextGen   uint64
 	expiresAt time.Time
 	valid     bool
 	inflight  *platformInflight
@@ -56,7 +59,11 @@ func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, er
 		return clonePlatformInfo(call.info), call.err
 	}
 
-	call := &platformInflight{done: make(chan struct{})}
+	c.nextGen++
+	call := &platformInflight{
+		gen:  c.nextGen,
+		done: make(chan struct{}),
+	}
 	c.inflight = call
 	c.mu.Unlock()
 
@@ -79,8 +86,9 @@ func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, er
 	c.mu.Lock()
 	call.info = info
 	call.err = err
-	if err == nil {
+	if err == nil && call.gen > c.cachedGen {
 		c.cached = clonePlatformInfo(info)
+		c.cachedGen = call.gen
 		c.expiresAt = c.now().Add(c.ttl)
 		c.valid = true
 	}

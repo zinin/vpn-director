@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/zinin/vpn-director/server/internal/service"
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
 )
 
@@ -315,6 +316,7 @@ type setSelfControlRequest struct {
 // updates vpn-director.json directly without OpMutex or vpn-director.sh apply.
 func handleSetClientSelfControl(deps *Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		extendWriteDeadline(w, service.ConfigLockTimeout+deadlineSlack)
 		var req setSelfControlRequest
 		if err := decodeJSON(r, &req); err != nil {
 			jsonError(w, http.StatusBadRequest, "invalid request body")

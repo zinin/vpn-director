@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -321,6 +322,25 @@ func TestSelf_CSRFDefense(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Errorf("Sec-Fetch-Site none: expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
+
+	// Non-LAN caller without X-VPN-Director-Self gets 403 forbidden without service marker.
+	req = httptest.NewRequest("POST", "/api/self/pause", nil)
+	req.RemoteAddr = "203.0.113.5:54321"
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-LAN without CSRF header: expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var nonLANResp map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&nonLANResp); err != nil {
+		t.Fatalf("decode non-LAN response: %v", err)
+	}
+	if nonLANResp["error"] != "forbidden" {
+		t.Errorf("non-LAN error = %v, want forbidden", nonLANResp["error"])
+	}
+	if _, hasService := nonLANResp["service"]; hasService {
+		t.Errorf("non-LAN response must not include service key, got %v", nonLANResp)
+	}
 }
 
 func TestSelf_PauseResumeIdempotentAndStopFence(t *testing.T) {
@@ -334,31 +354,32 @@ func TestSelf_PauseResumeIdempotentAndStopFence(t *testing.T) {
 	// First pause applies once; second pause is idempotent no-op.
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/pause", "192.168.50.10:54321", ""))
-	if rec.Code != http.StatusOK || mv.applyCalls != 1 {
-		t.Fatalf("pause 1: code=%d applyCalls=%d", rec.Code, mv.applyCalls)
+	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
+		t.Fatalf("pause 1: code=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/pause", "192.168.50.10:54321", ""))
-	if rec.Code != http.StatusOK || mv.applyCalls != 1 {
-		t.Fatalf("pause 2 (idempotent): code=%d applyCalls=%d", rec.Code, mv.applyCalls)
+	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
+		t.Fatalf("pause 2 (idempotent): code=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 
 	// First resume applies; second resume is idempotent no-op.
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/resume", "192.168.50.10:54321", ""))
-	if rec.Code != http.StatusOK || mv.applyCalls != 2 {
-		t.Fatalf("resume 1: code=%d applyCalls=%d", rec.Code, mv.applyCalls)
+	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 2 || mv.applyCalls != 0 {
+		t.Fatalf("resume 1: code=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/resume", "192.168.50.10:54321", ""))
-	if rec.Code != http.StatusOK || mv.applyCalls != 2 {
-		t.Fatalf("resume 2 (idempotent): code=%d applyCalls=%d", rec.Code, mv.applyCalls)
+	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 2 || mv.applyCalls != 0 {
+		t.Fatalf("resume 2 (idempotent): code=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 
 	// Queued mutations must re-check StoppedMarker and SelfControlClients AFTER
-	// acquiring OpMutex (Review Focus #4). Use a synchronized wrapper that
-	// confirms precheckSelfMutation passed before mutating state and releasing
-	// OpMutex, covering pause, resume, and route with zero data races.
+	// acquiring OpMutex (Review Focus #4). Use a ResponseWriter wrapper whose
+	// SetWriteDeadline signals when lockLongOp begins (strictly after
+	// precheckSelfMutation and before OpMutex.Lock()), covering pause, resume,
+	// and route deterministically with zero data races.
 	for _, tc := range []struct {
 		name           string
 		path           string
@@ -432,37 +453,22 @@ func TestSelf_PauseResumeIdempotentAndStopFence(t *testing.T) {
 				},
 			}
 			rdeps, rmc, rmv := newSelfTestDeps(t, rcfg)
-			precheckDone := make(chan struct{}, 2)
-			hc := &syncHookConfig{
-				inner: rmc,
-				onLoad: func() {
-					select {
-					case precheckDone <- struct{}{}:
-					default:
-					}
-				},
-			}
-			rdeps.Config = hc
 			rrouter := NewRouter(rdeps, nil)
 
 			rdeps.OpMutex.Lock()
-			done := make(chan *httptest.ResponseRecorder, 1)
+			rec := newDeadlineSignalRecorder()
+			done := make(chan struct{})
 			go func() {
-				r := httptest.NewRecorder()
-				rrouter.ServeHTTP(r, selfReq("POST", tc.path, "192.168.50.10:54321", tc.body))
-				done <- r
+				defer close(done)
+				rrouter.ServeHTTP(rec, selfReq("POST", tc.path, "192.168.50.10:54321", tc.body))
 			}()
 
-			// Wait until precheckSelfMutation has loaded config (and for /route, checkClientRoute too).
-			<-precheckDone
-			if tc.path == "/api/self/route" {
-				<-precheckDone
-			}
-			// Give the goroutine a brief moment to enter OpMutex.Lock().
-			time.Sleep(15 * time.Millisecond)
+			// Wait until lockLongOp's first extendWriteDeadline runs (after
+			// precheckSelfMutation and checkClientRouteOpts, before OpMutex.Lock()).
+			<-rec.signaled
 
 			if tc.revokeInstead {
-				if err := hc.UpdateVPNConfig(func(c *vpnconfig.VPNDirectorConfig) error {
+				if err := rmc.UpdateVPNConfig(func(c *vpnconfig.VPNDirectorConfig) error {
 					c.SelfControlClients = nil
 					return nil
 				}); err != nil {
@@ -477,49 +483,89 @@ func TestSelf_PauseResumeIdempotentAndStopFence(t *testing.T) {
 			}
 			rdeps.OpMutex.Unlock()
 
-			got := <-done
-			if got.Code != tc.expectedStatus || !strings.Contains(got.Body.String(), tc.expectedCode) || rmv.applyCalls != 0 {
-				t.Fatalf("%s: code=%d applyCalls=%d body=%s", tc.name, got.Code, rmv.applyCalls, got.Body.String())
+			<-done
+			if rec.Code != tc.expectedStatus || !strings.Contains(rec.Body.String(), tc.expectedCode) || rmv.applyUnlessStoppedCalls != 0 || rmv.applyCalls != 0 {
+				t.Fatalf("%s: code=%d applyUnlessStopped=%d applyCalls=%d body=%s", tc.name, rec.Code, rmv.applyUnlessStoppedCalls, rmv.applyCalls, rec.Body.String())
 			}
 		})
 	}
 }
 
-type syncHookConfig struct {
-	inner  *mockConfig
-	onLoad func()
+type deadlineSignalRecorder struct {
+	*httptest.ResponseRecorder
+	once     sync.Once
+	signaled chan struct{}
 }
 
-func (s *syncHookConfig) LoadVPNConfig() (*vpnconfig.VPNDirectorConfig, error) {
-	s.inner.upd.Lock()
-	cfg, err := s.inner.LoadVPNConfig()
-	var cp *vpnconfig.VPNDirectorConfig
-	if cfg != nil {
-		raw, _ := json.Marshal(cfg)
-		var cloned vpnconfig.VPNDirectorConfig
-		_ = json.Unmarshal(raw, &cloned)
-		cp = &cloned
+func newDeadlineSignalRecorder() *deadlineSignalRecorder {
+	return &deadlineSignalRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		signaled:         make(chan struct{}),
 	}
-	s.inner.upd.Unlock()
-	if s.onLoad != nil {
-		s.onLoad()
-	}
-	return cp, err
 }
 
-func (s *syncHookConfig) LoadServers() ([]vpnconfig.Server, error) { return s.inner.LoadServers() }
-func (s *syncHookConfig) LoadSubscriptions() ([]vpnconfig.Subscription, error) {
-	return s.inner.LoadSubscriptions()
+func (r *deadlineSignalRecorder) SetWriteDeadline(time.Time) error {
+	r.once.Do(func() { close(r.signaled) })
+	return nil
 }
-func (s *syncHookConfig) SaveSubscription(sub vpnconfig.Subscription) error {
-	return s.inner.SaveSubscription(sub)
+
+func TestSelf_StopDuringApplyUnlessStopped(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		path          string
+		body          string
+		initialPaused []string
+	}{
+		{
+			name: "pause",
+			path: "/api/self/pause",
+		},
+		{
+			name:          "resume",
+			path:          "/api/self/resume",
+			initialPaused: []string{"192.168.50.10"},
+		},
+		{
+			name: "route",
+			path: "/api/self/route",
+			body: `{"route":"wgc1"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &vpnconfig.VPNDirectorConfig{
+				PausedClients:      tc.initialPaused,
+				SelfControlClients: []string{"192.168.50.10"},
+				Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.10"}},
+				TunnelDirector: vpnconfig.TunnelDirectorConfig{
+					Tunnels: map[string]vpnconfig.TunnelConfig{
+						"wgc1": {},
+					},
+				},
+			}
+			deps, mc, mv := newSelfTestDeps(t, cfg)
+			mv.onApplyUnlessStopped = func() error {
+				return os.WriteFile(deps.StoppedMarker, []byte("1"), 0600)
+			}
+			router := NewRouter(deps, nil)
+
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, selfReq("POST", tc.path, "192.168.50.10:54321", tc.body))
+
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"vpn_stopped"`) {
+				t.Fatalf("%s: expected 409 vpn_stopped, got %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+			if mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
+				t.Fatalf("%s: applyUnlessStopped=%d applyCalls=%d, want 1 and 0", tc.name, mv.applyUnlessStoppedCalls, mv.applyCalls)
+			}
+			if mc.savedCfg == nil {
+				t.Fatalf("%s: expected config change to stay saved", tc.name)
+			}
+			if tc.path == "/api/self/route" && mv.platformCallCount() != 0 {
+				t.Fatalf("route: expected platform cache refresh to be skipped, got %d calls", mv.platformCallCount())
+			}
+		})
+	}
 }
-func (s *syncHookConfig) DeleteSubscription(id string) error { return s.inner.DeleteSubscription(id) }
-func (s *syncHookConfig) UpdateVPNConfig(fn func(*vpnconfig.VPNDirectorConfig) error) error {
-	return s.inner.UpdateVPNConfig(fn)
-}
-func (s *syncHookConfig) DataDir() (string, error) { return s.inner.DataDir() }
-func (s *syncHookConfig) ScriptsDir() string       { return s.inner.ScriptsDir() }
 
 func TestSelf_RouteMoveAndCommittedFailover(t *testing.T) {
 	cfg := &vpnconfig.VPNDirectorConfig{
@@ -541,8 +587,8 @@ func TestSelf_RouteMoveAndCommittedFailover(t *testing.T) {
 	// Moving xray -> wgc1 applies once and preserves paused state.
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/route", "192.168.50.10:54321", `{"route":"wgc1"}`))
-	if rec.Code != http.StatusOK || mv.applyCalls != 1 {
-		t.Fatalf("move to wgc1: code=%d applyCalls=%d body=%s", rec.Code, mv.applyCalls, rec.Body.String())
+	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
+		t.Fatalf("move to wgc1: code=%d applyUnlessStopped=%d applyCalls=%d body=%s", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls, rec.Body.String())
 	}
 	if len(mc.savedCfg.PausedClients) != 1 || mc.savedCfg.PausedClients[0] != "192.168.50.10" {
 		t.Errorf("paused state lost on move: %v", mc.savedCfg.PausedClients)
@@ -562,14 +608,14 @@ func TestSelf_RouteMoveAndCommittedFailover(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/route", "192.168.50.10:54321", `{"route":"xray"}`))
-	if rec.Code != http.StatusOK || mc.savedCfg != nil || mv.applyCalls != 1 {
-		t.Fatalf("failover route=xray: code=%d saved=%v applyCalls=%d", rec.Code, mc.savedCfg != nil, mv.applyCalls)
+	if rec.Code != http.StatusOK || mc.savedCfg != nil || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
+		t.Fatalf("failover route=xray: code=%d saved=%v applyUnlessStopped=%d applyCalls=%d", rec.Code, mc.savedCfg != nil, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/route", "192.168.50.10:54321", `{"route":"wgc1"}`))
-	if rec.Code != http.StatusOK || mc.savedCfg == nil || mv.applyCalls != 1 {
-		t.Fatalf("failover route=wgc1: code=%d saved=%v applyCalls=%d body=%s", rec.Code, mc.savedCfg != nil, mv.applyCalls, rec.Body.String())
+	if rec.Code != http.StatusOK || mc.savedCfg == nil || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
+		t.Fatalf("failover route=wgc1: code=%d saved=%v applyUnlessStopped=%d applyCalls=%d body=%s", rec.Code, mc.savedCfg != nil, mv.applyUnlessStoppedCalls, mv.applyCalls, rec.Body.String())
 	}
 	if len(mc.savedCfg.Xray.Failover.Clients) != 0 {
 		t.Errorf("expected failover detached, got %+v", mc.savedCfg.Xray.Failover)
@@ -626,8 +672,8 @@ func TestSelf_StagedFailoverRestoreRouteSelect(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/route", "192.168.50.10:54321", `{"route":"wgc1"}`))
-	if rec.Code != http.StatusOK || mv.applyCalls != 1 {
-		t.Fatalf("staged failover -> wgc1: code=%d applyCalls=%d body=%s", rec.Code, mv.applyCalls, rec.Body.String())
+	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
+		t.Fatalf("staged failover -> wgc1: code=%d applyUnlessStopped=%d applyCalls=%d body=%s", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls, rec.Body.String())
 	}
 	if len(mc.savedCfg.Xray.Clients) != 0 {
 		t.Errorf("expected client removed from xray.clients, got %v", mc.savedCfg.Xray.Clients)
@@ -687,6 +733,86 @@ func TestSelf_StatusDegradesWhenFirmwareTunnelsSilent(t *testing.T) {
 			t.Errorf("expected configured tunnel %s connected=true in degraded mode, got %+v (ok=%v)", want, rt, ok)
 		}
 	}
+}
+
+func TestSelf_StatusEmptyTunnelsMerlinVsKeenetic(t *testing.T) {
+	t.Run("merlin_empty_tunnels_not_degraded", func(t *testing.T) {
+		cfg := &vpnconfig.VPNDirectorConfig{
+			SelfControlClients: []string{"192.168.50.10"},
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{
+					"wgc1": {Clients: []string{"192.168.50.10"}},
+				},
+			},
+		}
+		deps, _, mv := newSelfTestDeps(t, cfg)
+		mv.platform = vpnconfig.PlatformInfo{
+			Platform: "merlin",
+		}
+		router := NewRouter(deps, nil)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, selfReq("GET", "/api/self", "192.168.50.10:54321", ""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp selfStatusResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if resp.TunnelsDegraded {
+			t.Fatalf("expected tunnels_degraded=false on Merlin with empty tunnels")
+		}
+		var found *selfRouteInfo
+		for i := range resp.Routes {
+			if resp.Routes[i].ID == "wgc1" {
+				found = &resp.Routes[i]
+				break
+			}
+		}
+		if found == nil || found.Type != "unlisted" || found.Connected {
+			t.Fatalf("expected wgc1 with type=unlisted connected=false, got %+v (routes=%+v)", found, resp.Routes)
+		}
+	})
+
+	t.Run("keenetic_no_firmware_tunnels_degraded", func(t *testing.T) {
+		cfg := &vpnconfig.VPNDirectorConfig{
+			SelfControlClients: []string{"192.168.50.10"},
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{
+					"Wireguard0": {Clients: []string{"192.168.50.10"}},
+				},
+			},
+		}
+		deps, _, mv := newSelfTestDeps(t, cfg)
+		mv.platform = vpnconfig.PlatformInfo{
+			Platform: "keenetic",
+		}
+		router := NewRouter(deps, nil)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, selfReq("GET", "/api/self", "192.168.50.10:54321", ""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp selfStatusResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if !resp.TunnelsDegraded {
+			t.Fatalf("expected tunnels_degraded=true on Keenetic with no firmware tunnels")
+		}
+		var found *selfRouteInfo
+		for i := range resp.Routes {
+			if resp.Routes[i].ID == "Wireguard0" {
+				found = &resp.Routes[i]
+				break
+			}
+		}
+		if found == nil || found.Type != "configured" || !found.Connected {
+			t.Fatalf("expected Wireguard0 with type=configured connected=true, got %+v (routes=%+v)", found, resp.Routes)
+		}
+	})
 }
 
 func TestSelf_RouteDevModeLocalhostAndRefreshesPlatformCache(t *testing.T) {

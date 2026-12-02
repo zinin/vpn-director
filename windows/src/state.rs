@@ -353,6 +353,10 @@ pub fn build_menu(state: &AppState, busy: bool, lang: Lang) -> MenuModel {
     }
 }
 
+pub fn escape_menu_mnemonics(s: &str) -> String {
+    s.replace('&', "&&")
+}
+
 pub fn route_click_decision(state: &AppState, clicked_route: &str) -> RouteClickDecision {
     let status = match state {
         AppState::Active(st)
@@ -547,5 +551,12 @@ mod tests {
             route_click_decision(&st, "ovpnc1"),
             RouteClickDecision::ConfirmDownThenMove("ovpnc1".into())
         );
+    }
+
+    #[test]
+    fn escape_menu_mnemonics_doubles_ampersands() {
+        assert_eq!(escape_menu_mnemonics("Germany"), "Germany");
+        assert_eq!(escape_menu_mnemonics("US & Canada"), "US && Canada");
+        assert_eq!(escape_menu_mnemonics("A && B &"), "A &&&& B &&");
     }
 }

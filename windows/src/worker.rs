@@ -93,7 +93,6 @@ pub struct WorkerSnapshot {
     pub lang: Lang,
     pub lang_pref: LanguagePref,
     pub user_router_override: String,
-    pub effective_router_display: String,
     pub default_router_display: String,
     pub last_updated: Option<Instant>,
 }
@@ -133,6 +132,28 @@ fn default_router_label(machine: &MachineConfig, gw: Option<Ipv4Addr>, lang: Lan
         .unwrap_or_else(|| strings(lang).dialog_router_auto_none.to_string())
 }
 
+fn format_api_error(err: &ApiError, lang: Lang) -> String {
+    let s = strings(lang);
+    match err {
+        ApiError::NotAllowed { ip, .. } => {
+            if ip.is_empty() {
+                s.status_not_allowed_prefix.to_string()
+            } else {
+                format!("{} ({ip})", s.status_not_allowed_prefix)
+            }
+        }
+        ApiError::RouterStopped => s.status_router_stopped.to_string(),
+        ApiError::Ipv4Required => s.status_ipv4_required.to_string(),
+        ApiError::CertMismatch(_) => s.status_cert_changed.to_string(),
+        ApiError::Transport(_) => s.status_offline.to_string(),
+        ApiError::RateLimited => s.error_rate_limited.to_string(),
+        ApiError::UnexpectedServer(_) => s.error_unexpected_server.to_string(),
+        ApiError::HttpError { status, message } => {
+            format!("{} (HTTP {status}): {message}", s.error_http_prefix)
+        }
+    }
+}
+
 impl<B: Backend> WorkerRuntime<B> {
     fn lang(&self) -> Lang {
         resolve_lang(self.user.language, self.cfg.os_lang)
@@ -140,12 +161,6 @@ impl<B: Backend> WorkerRuntime<B> {
 
     fn publish_snapshot(&self, machine: &MachineConfig, gw: Option<Ipv4Addr>, busy: bool) {
         let lang = self.lang();
-        let eff = resolve_effective(machine, &self.user, gw);
-        let effective_router_display = eff
-            .target
-            .as_ref()
-            .map(RouterTarget::authority)
-            .unwrap_or_else(|| strings(lang).dialog_router_auto_none.to_string());
         let default_router_display = default_router_label(machine, gw, lang);
         let menu = build_menu(&self.state, busy, lang);
 
@@ -156,7 +171,6 @@ impl<B: Backend> WorkerRuntime<B> {
         snap.lang = lang;
         snap.lang_pref = self.user.language;
         snap.user_router_override = self.user.router.clone().unwrap_or_default();
-        snap.effective_router_display = effective_router_display;
         snap.default_router_display = default_router_display;
         snap.last_updated = self.last_updated;
         drop(snap);
@@ -197,10 +211,13 @@ impl<B: Backend> WorkerRuntime<B> {
                 message: "No router address or default gateway found".into(),
             };
             self.last_updated = Some(Instant::now());
-            if clear_busy {
+            let busy = if clear_busy {
                 self.busy.store(false, Ordering::Release);
-            }
-            self.publish_snapshot(&machine, gw, false);
+                false
+            } else {
+                self.busy.load(Ordering::Acquire)
+            };
+            self.publish_snapshot(&machine, gw, busy);
             return;
         };
 
@@ -235,10 +252,13 @@ impl<B: Backend> WorkerRuntime<B> {
 
         self.state = derive_state(mapped, &authority);
         self.last_updated = Some(Instant::now());
-        if clear_busy {
+        let busy = if clear_busy {
             self.busy.store(false, Ordering::Release);
-        }
-        self.publish_snapshot(&machine, gw, false);
+            false
+        } else {
+            self.busy.load(Ordering::Acquire)
+        };
+        self.publish_snapshot(&machine, gw, busy);
     }
 
     fn run_mutation<F>(&mut self, action_name: &str, f: F)
@@ -253,10 +273,14 @@ impl<B: Backend> WorkerRuntime<B> {
         self.publish_snapshot(&machine, gw, true);
 
         let Some(target) = eff.target else {
+            self.cfg.logger.log(
+                "ERROR",
+                &format!("{action_name} failed: no router address or default gateway found"),
+            );
             self.busy.store(false, Ordering::Release);
             self.publish_snapshot(&machine, gw, false);
             (self.cfg.on_event)(WorkerEvent::MutationError(
-                "No router address or default gateway found".into(),
+                strings(self.lang()).error_no_router.to_string(),
             ));
             return;
         };
@@ -266,7 +290,10 @@ impl<B: Backend> WorkerRuntime<B> {
             self.cfg
                 .logger
                 .log("ERROR", &format!("{action_name} failed: {err}"));
-            (self.cfg.on_event)(WorkerEvent::MutationError(err.to_string()));
+            (self.cfg.on_event)(WorkerEvent::MutationError(format_api_error(
+                &err,
+                self.lang(),
+            )));
         } else {
             self.cfg
                 .logger
@@ -320,7 +347,9 @@ impl<B: Backend> WorkerRuntime<B> {
                     "WARN",
                     &format!("rejected router address {trimmed:?}: {err}"),
                 );
-                (self.cfg.on_event)(WorkerEvent::MutationError(err.to_string()));
+                (self.cfg.on_event)(WorkerEvent::MutationError(
+                    strings(self.lang()).dialog_router_invalid.to_string(),
+                ));
             }
         }
     }
@@ -351,7 +380,6 @@ impl WorkerHandle {
         let user = load_user_config(&cfg.user_config_path);
         let gw = (cfg.gateway_fn)();
         let lang = resolve_lang(user.language, cfg.os_lang);
-        let eff = resolve_effective(&machine, &user, gw);
 
         let initial_state = AppState::Loading;
         let initial_menu = build_menu(&initial_state, false, lang);
@@ -362,11 +390,6 @@ impl WorkerHandle {
             lang,
             lang_pref: user.language,
             user_router_override: user.router.clone().unwrap_or_default(),
-            effective_router_display: eff
-                .target
-                .as_ref()
-                .map(RouterTarget::authority)
-                .unwrap_or_else(|| strings(lang).dialog_router_auto_none.to_string()),
             default_router_display: default_router_label(&machine, gw, lang),
             last_updated: None,
         };
@@ -388,9 +411,25 @@ impl WorkerHandle {
         let join = thread::spawn(move || {
             rt.poll(false, false);
 
+            let mut pending: Option<WorkerCommand> = None;
             loop {
-                match rx.recv_timeout(rt.cfg.poll_interval) {
-                    Ok(WorkerCommand::Poll { force_refresh }) => {
+                let cmd = match pending.take() {
+                    Some(cmd) => Ok(cmd),
+                    None => rx.recv_timeout(rt.cfg.poll_interval),
+                };
+                match cmd {
+                    Ok(WorkerCommand::Poll { mut force_refresh }) => {
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                WorkerCommand::Poll { force_refresh: fr } => {
+                                    force_refresh |= fr;
+                                }
+                                other => {
+                                    pending = Some(other);
+                                    break;
+                                }
+                            }
+                        }
                         rt.poll(force_refresh, false);
                     }
                     Ok(WorkerCommand::Pause) => {
@@ -525,6 +564,8 @@ mod tests {
         status_results: Mutex<VecDeque<Result<StatusOutcome, ApiError>>>,
         mutation_results: Mutex<VecDeque<Result<(), ApiError>>>,
         calls: Mutex<Vec<RecordedCall>>,
+        status_enter_barrier: Mutex<Option<Arc<Barrier>>>,
+        status_release_barrier: Mutex<Option<Arc<Barrier>>>,
         mutation_enter_barrier: Mutex<Option<Arc<Barrier>>>,
         mutation_release_barrier: Mutex<Option<Arc<Barrier>>>,
     }
@@ -535,6 +576,8 @@ mod tests {
                 status_results: Mutex::new(status_results.into()),
                 mutation_results: Mutex::new(VecDeque::new()),
                 calls: Mutex::new(Vec::new()),
+                status_enter_barrier: Mutex::new(None),
+                status_release_barrier: Mutex::new(None),
                 mutation_enter_barrier: Mutex::new(None),
                 mutation_release_barrier: Mutex::new(None),
             }
@@ -546,6 +589,11 @@ mod tests {
 
         fn push_mutation(&self, res: Result<(), ApiError>) {
             self.mutation_results.lock().unwrap().push_back(res);
+        }
+
+        fn set_status_barriers(&self, enter: Arc<Barrier>, release: Arc<Barrier>) {
+            *self.status_enter_barrier.lock().unwrap() = Some(enter);
+            *self.status_release_barrier.lock().unwrap() = Some(release);
         }
 
         fn set_mutation_barriers(&self, enter: Arc<Barrier>, release: Arc<Barrier>) {
@@ -570,6 +618,12 @@ mod tests {
                 authority: target.authority(),
                 pinned: pinned_sha256.map(str::to_string),
             });
+            if let Some(b) = self.status_enter_barrier.lock().unwrap().take() {
+                b.wait();
+            }
+            if let Some(b) = self.status_release_barrier.lock().unwrap().take() {
+                b.wait();
+            }
             self.status_results
                 .lock()
                 .unwrap()
@@ -1075,6 +1129,254 @@ mod tests {
             Some("http://127.0.0.1:8444")
         );
 
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_coalesces_queued_polls_and_preserves_following_command() {
+        let dir = tempdir().unwrap();
+        let machine_path = dir.path().join("machine.json");
+        let user_path = dir.path().join("user.json");
+        let log_path = dir.path().join("tray.log");
+
+        let (tx, rx) = mpsc::channel();
+        let backend = Arc::new(MockBackend::new(vec![
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(true, "xray"),
+                observed_cert_sha256: None,
+            }),
+        ]));
+        backend.push_mutation(Ok(()));
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        backend.set_status_barriers(enter.clone(), release.clone());
+
+        let handle = WorkerHandle::spawn(
+            backend.clone(),
+            WorkerConfig {
+                machine_config_path: machine_path,
+                user_config_path: user_path,
+                os_lang: Lang::En,
+                poll_interval: Duration::from_secs(60),
+                logger: Logger::new(log_path),
+                gateway_fn: Arc::new(|| Some(Ipv4Addr::new(192, 168, 50, 1))),
+                on_event: Arc::new(move |ev| {
+                    let _ = tx.send(ev);
+                }),
+            },
+        );
+
+        // Hold initial poll in flight so all queued commands sit in the channel together.
+        enter.wait();
+        assert!(handle.send(WorkerCommand::Poll {
+            force_refresh: false,
+        }));
+        assert!(handle.send(WorkerCommand::Poll {
+            force_refresh: true,
+        }));
+        assert!(handle.send(WorkerCommand::Poll {
+            force_refresh: false,
+        }));
+        assert!(handle.send(WorkerCommand::Pause));
+        release.wait();
+
+        // 1) initial poll, 2) single coalesced poll, 3) mutation busy, 4) post-mutation poll.
+        for _ in 0..4 {
+            assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+        }
+        assert!(matches!(handle.snapshot().state, AppState::Paused(_)));
+
+        let kinds: Vec<String> = backend.calls().into_iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "get_status(false)",
+                "get_status(true)",
+                "pause",
+                "get_status(false)",
+            ]
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_poll_preserves_busy_flag_in_snapshot() {
+        let dir = tempdir().unwrap();
+        let machine_path = dir.path().join("machine.json");
+        let user_path = dir.path().join("user.json");
+        let log_path = dir.path().join("tray.log");
+
+        // Normal poll branch.
+        let (tx, rx) = mpsc::channel();
+        let backend = Arc::new(MockBackend::new(vec![
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+        ]));
+        let handle = WorkerHandle::spawn(
+            backend,
+            WorkerConfig {
+                machine_config_path: machine_path.clone(),
+                user_config_path: user_path.clone(),
+                os_lang: Lang::En,
+                poll_interval: Duration::from_secs(60),
+                logger: Logger::new(log_path.clone()),
+                gateway_fn: Arc::new(|| Some(Ipv4Addr::new(192, 168, 50, 1))),
+                on_event: Arc::new(move |ev| {
+                    let _ = tx.send(ev);
+                }),
+            },
+        );
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+        assert!(!handle.snapshot().busy);
+
+        handle.busy.store(true, Ordering::Release);
+        assert!(handle.send(WorkerCommand::Poll {
+            force_refresh: false,
+        }));
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+        let snap = handle.snapshot();
+        assert!(snap.busy);
+        assert!(!snap.menu.toggle_enabled);
+        handle.shutdown();
+
+        // No-target poll branch.
+        let (tx2, rx2) = mpsc::channel();
+        let handle2 = WorkerHandle::spawn(
+            Arc::new(MockBackend::new(vec![])),
+            WorkerConfig {
+                machine_config_path: machine_path,
+                user_config_path: user_path,
+                os_lang: Lang::En,
+                poll_interval: Duration::from_secs(60),
+                logger: Logger::new(log_path),
+                gateway_fn: Arc::new(|| None),
+                on_event: Arc::new(move |ev| {
+                    let _ = tx2.send(ev);
+                }),
+            },
+        );
+        assert_eq!(wait_event(&rx2), WorkerEvent::StateUpdated);
+        assert!(!handle2.snapshot().busy);
+
+        handle2.busy.store(true, Ordering::Release);
+        assert!(handle2.send(WorkerCommand::Poll {
+            force_refresh: false,
+        }));
+        assert_eq!(wait_event(&rx2), WorkerEvent::StateUpdated);
+        assert!(handle2.snapshot().busy);
+        handle2.shutdown();
+    }
+
+    #[test]
+    fn format_api_error_localizes_all_variants_in_both_languages() {
+        let cert_mismatch = CertMismatch {
+            expected: "aa".repeat(32),
+            actual: "bb".repeat(32),
+        };
+        let cases: Vec<(ApiError, String, String)> = vec![
+            (
+                ApiError::NotAllowed {
+                    ip: "192.168.50.10".into(),
+                    observed_cert_sha256: None,
+                },
+                "Управление не разрешено (192.168.50.10)".into(),
+                "Not allowed on router (192.168.50.10)".into(),
+            ),
+            (
+                ApiError::RouterStopped,
+                strings(Lang::Ru).status_router_stopped.into(),
+                strings(Lang::En).status_router_stopped.into(),
+            ),
+            (
+                ApiError::Ipv4Required,
+                strings(Lang::Ru).status_ipv4_required.into(),
+                strings(Lang::En).status_ipv4_required.into(),
+            ),
+            (
+                ApiError::CertMismatch(cert_mismatch),
+                strings(Lang::Ru).status_cert_changed.into(),
+                strings(Lang::En).status_cert_changed.into(),
+            ),
+            (
+                ApiError::Transport("connection refused".into()),
+                strings(Lang::Ru).status_offline.into(),
+                strings(Lang::En).status_offline.into(),
+            ),
+            (
+                ApiError::RateLimited,
+                "Слишком много запросов, повторите чуть позже".into(),
+                "Too many requests, try again shortly".into(),
+            ),
+            (
+                ApiError::UnexpectedServer("not vpn-director".into()),
+                "По этому адресу отвечает не VPN Director".into(),
+                "The router address does not answer as VPN Director".into(),
+            ),
+            (
+                ApiError::HttpError {
+                    status: 500,
+                    message: "apply failed".into(),
+                },
+                "Роутер вернул ошибку (HTTP 500): apply failed".into(),
+                "The router returned an error (HTTP 500): apply failed".into(),
+            ),
+        ];
+
+        for (err, want_ru, want_en) in cases {
+            assert_eq!(format_api_error(&err, Lang::Ru), want_ru);
+            assert_eq!(format_api_error(&err, Lang::En), want_en);
+        }
+
+        // Verify worker emits localized MutationError for missing router and invalid address.
+        let dir = tempdir().unwrap();
+        let machine_path = dir.path().join("machine.json");
+        let user_path = dir.path().join("user.json");
+        let log_path = dir.path().join("tray.log");
+        let (tx, rx) = mpsc::channel();
+        let handle = WorkerHandle::spawn(
+            Arc::new(MockBackend::new(vec![])),
+            WorkerConfig {
+                machine_config_path: machine_path,
+                user_config_path: user_path,
+                os_lang: Lang::Ru,
+                poll_interval: Duration::from_secs(60),
+                logger: Logger::new(log_path),
+                gateway_fn: Arc::new(|| None),
+                on_event: Arc::new(move |ev| {
+                    let _ = tx.send(ev);
+                }),
+            },
+        );
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+
+        assert!(handle.send(WorkerCommand::Pause));
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // busy=true
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // busy=false
+        assert_eq!(
+            wait_event(&rx),
+            WorkerEvent::MutationError(strings(Lang::Ru).error_no_router.into())
+        );
+
+        assert!(handle.send(WorkerCommand::SetRouterAddr("ftp://bad".into())));
+        assert_eq!(
+            wait_event(&rx),
+            WorkerEvent::MutationError(strings(Lang::Ru).dialog_router_invalid.into())
+        );
         handle.shutdown();
     }
 }
