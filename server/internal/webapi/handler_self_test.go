@@ -245,8 +245,8 @@ func TestSelf_StatusFailoverDegradedAndStopped(t *testing.T) {
 	}
 	st = selfStatusResponse{}
 	_ = json.NewDecoder(rec.Body).Decode(&st)
-	if !st.TunnelsDegraded || len(st.Routes) < 2 {
-		t.Errorf("degraded status = %+v", st)
+	if !st.TunnelsDegraded || len(st.Routes) != 2 || st.Routes[1].ID != "wgc1" || st.Routes[1].Type != "configured" || !st.Routes[1].Connected {
+		t.Errorf("degraded status must ignore stale PlatformInfo on platErr: %+v", st)
 	}
 
 	// StoppedMarker marks stopped=true, active=false.

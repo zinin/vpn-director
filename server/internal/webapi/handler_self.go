@@ -388,6 +388,9 @@ func handleSelfStatus(deps *Deps) http.HandlerFunc {
 		forceRefresh := r.URL.Query().Get("refresh") == "1"
 		extendWriteDeadline(w, statusDeadline)
 		info, platErr := selfPlatformCache(deps).Get(forceRefresh, deps.VPN.Platform)
+		if platErr != nil {
+			info = vpnconfig.PlatformInfo{}
+		}
 		degraded := platErr != nil || !info.HasFirmwareTunnels()
 
 		stopped := isGloballyStopped(deps)

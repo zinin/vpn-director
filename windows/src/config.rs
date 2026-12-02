@@ -114,9 +114,17 @@ pub fn parse_router_addr(input: &str) -> Result<RouterTarget, ConfigError> {
         return Err(ConfigError("invalid characters in router address".into()));
     }
 
-    let (scheme, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let (scheme, rest) = if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         (Scheme::Https, &trimmed[8..])
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
         (Scheme::Http, &trimmed[7..])
     } else if trimmed.contains("://") {
         return Err(ConfigError("unsupported URL scheme".into()));
@@ -388,6 +396,8 @@ mod tests {
             "192.168.1.1/api/self",
             "https://",
             ":8444",
+            "роутер",
+            "aроутер",
         ] {
             assert!(
                 parse_router_addr(bad).is_err(),
