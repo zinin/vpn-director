@@ -2,83 +2,113 @@
 
 **Date:** 2026-12-02
 **Branch:** `feat/vpn-only-services`
-**Status:** Ready for review (builder check completed)
+**Status:** Ready for approval (revised after independent builder check and Opus adversarial review)
 
 ---
 
 ## 1. Intent & Why
 
-Prevent any IPv4 traffic destined for official Anthropic subnets (`AS399358`) from ever egressing through the router's ISP WAN IP address — neither from LAN clients (including unprotected, paused, `main`-routed, or exclusion-matched clients) nor from processes running on the router itself.
+Prevent IPv4 traffic destined for Anthropic's official IPv4 address space (`AS399358` / ARIN organization `AP-2440`) from egressing directly through the router's ISP WAN IP address — neither from LAN clients (including unprotected, paused, `main`-routed, or exclusion-matched clients) nor from processes running on the router itself.
 
-Today VPN Director only intercepts selected LAN clients in `mangle PREROUTING` (`XRAY_TPROXY` and `TUN_DIR`). Unlisted LAN devices, paused clients, clients assigned to `main`, protocols TPROXY skips (such as ICMP from Xray clients), router-originated traffic (`OUTPUT`), and all clients during a manual `vpn-director.sh stop` or `S99vpn-director restart` exit directly through the ISP WAN. If even one request to Anthropic leaks from the ISP's IP address, the risk this feature exists to close has already materialized.
+Today VPN Director only intercepts selected LAN clients in `mangle PREROUTING` (`XRAY_TPROXY` and `TUN_DIR`). Unlisted LAN devices, paused clients, clients assigned to `main`, protocols TPROXY skips (such as ICMP from Xray clients), router-originated traffic (`OUTPUT`), and all clients during a manual `vpn-director.sh stop` or `S99vpn-director restart` exit directly through the ISP WAN.
 
-The design starts with **Anthropic (`AS399358`)** only, while structuring configuration, registry, storage, API, Web UI, and Telegram bot around a named-services model so future providers (e.g. OpenAI, Gemini) can be added cleanly later.
+**Exact scope of the guarantee:** The feature blocks direct ISP WAN IPv4 egress to the configured service's official IPv4 subnets (`153.61.0.0/16`, `160.79.104.0/21`, `216.73.216.0/22` for Anthropic — encompassing all documented `docs.claude.com` inbound/outbound IPv4 ranges and ARIN `AP-2440` allocations). It does **not** cover IPv6, third-party cloud asset hosts outside Anthropic's IP ranges (such as `a-cdn.anthropic.com` / `downloads.claude.ai` on GCP), or Claude accessed via AWS Bedrock / GCP Vertex AI.
+
+The design ships **Anthropic** first while structuring the catalog, configuration, enforcement, drift monitor, API, Web UI, and Telegram bot around named services so future providers (e.g. OpenAI, Gemini) can be added cleanly later.
 
 ---
 
 ## 2. Goals, Non-Goals, and Anti-Goals
 
 ### Goals
-- Provide an opt-in per-service toggle (`anthropic` first) that blocks all direct ISP WAN egress (IPv4) to the service's subnets — from every LAN device and from the router itself.
-- Allow traffic from clients already routed through VPN (Xray TPROXY or any VPN tunnel — firmware OpenVPN/WireGuard clients or `tunnel_director.interfaces`) and router processes explicitly bound to a VPN tunnel or Xray SOCKS to reach the service normally.
-- Automatically fetch and update IPv4 prefixes for `AS399358` during `vpn-director.sh update` (daily cron and manual update), cache them in `data_dir`, and back them up with a curated built-in baseline so protection works immediately even offline.
-- Keep the block active across firmware firewall rebuilds (Merlin `firewall-start`, Keenetic NDM `netfilter.d`), Merlin WAN `ip rule flush` events, `vpn-director.sh stop`, and `S99vpn-director restart`; remove it only when disabled in configuration or via explicit `vpn-director.sh stop vpn-only`.
-- Support both **Asuswrt-Merlin** and **KeeneticOS** behind the `lib/platform.sh` contract.
-- Provide full management through `vpn-director.json`, `vpn-director.sh` CLI, Web UI, and a Telegram bot command.
+- Provide an opt-in per-service toggle (`anthropic` first) that blocks all direct ISP WAN IPv4 egress to the service's subnets — from every LAN device and from the router itself.
+- Allow traffic from clients routed through VPN (Xray TPROXY or any VPN tunnel — firmware OpenVPN/WireGuard clients or `tunnel_director.interfaces`) and router processes explicitly bound to a VPN tunnel or Xray SOCKS to reach the service normally.
+- Enforce a curated, version-controlled static IPv4 prefix list (zero network calls in `apply`/`update`/hooks, zero risk of self-bricking the router from a bad external feed), paired with a **read-only daily drift check in `vpn-director-watchd`** against ARIN `AP-2440` and RIPEstat `AS399358` that alerts in Telegram if Anthropic adds an uncovered IPv4 prefix.
+- Keep the block active across firmware firewall rebuilds (Merlin `firewall-start`, Keenetic NDM `netfilter.d`), Merlin WAN `ip rule flush` events, `vpn-director.sh stop`, and `S99vpn-director restart`; remove it only on explicit disable (`"services": []` + apply) or `vpn-director.sh stop vpn-only`.
+- Support both **Asuswrt-Merlin** and **KeeneticOS** behind `lib/platform.sh`.
+- Surface real kernel enforcement state (including a prominent warning when router IPv6 is enabled) across CLI `status`, Web UI, and Telegram `/vpnonly`.
 
 ### Non-Goals
-- **IPv6** — explicitly out of scope; VPN Director remains IPv4-only.
-- **Force-routing unprotected clients or router traffic into a VPN** — devices not assigned to a VPN and the router itself are blocked from direct WAN, not automatically redirected into a VPN.
-- **OpenAI, Gemini, or arbitrary user-defined ASN/CIDR lists** — deferred to future iterations (though the schema and catalog structure accommodate adding services later).
-- **Modifying Xray or Tunnel Director client routing/exclusion rules** — if a VPN client happens to exclude an Anthropic IP (e.g., via `exclude_ips` or an excluded country), the packet hits the direct-WAN block and is refused rather than leaking.
+- **IPv6 blocking** — explicitly out of scope for v1; instead, when `platform_ipv6_enabled` is `1`, VPN Director logs a warning and clearly flags in `status`, Web UI, and `/vpnonly` that router IPv6 is enabled and not protected.
+- **Closing the pre-Entware boot window** — documented honestly under **Left open** (all VPN Director scripts live on `/opt`).
+- **Force-routing unprotected clients or router traffic into a VPN** — unprotected devices and the router itself are refused on direct WAN rather than redirected into a VPN.
+- **Auto-applying untrusted external BGP/ARIN feeds** — external checks only alert via Telegram; enforced prefixes change only via explicit VPN Director releases.
+- **Allowing inbound connections initiated by Anthropic** (e.g. MCP connectors calling into a home server) — Anthropic's outbound ranges are included in the blocked set.
+- **OpenAI, Gemini, or custom user-defined CIDR/ASN entries** — deferred to future iterations.
 
-### Anti-Goals (what would make this a failure even if it technically works)
-- **Leaking during `vpn-director.sh stop`, `S99vpn-director restart`, firewall rebuilds, or Merlin WAN events** — a temporary hole while debugging VPN or renewing DHCP defeats the entire purpose.
-- **Bricking the router or LAN via a bad external ASN response** — a malformed, hijacked, or over-broad external feed (e.g. `/0`, `/8`, RFC1918, loopback) must never reach `ipset` or `ip route`.
-- **Breaking existing users who do not enable the feature** — when `vpn_only.services` is absent or empty, zero rules, zero ipsets, zero routes, zero external downloads, and zero extra cron jobs are created.
-- **Waking up a stopped VPN Director when toggling a service** — toggling `anthropic` in Web UI or Telegram bot while VPN Director is stopped must apply only `vpn-only`, leaving Xray and Tunnel Director stopped.
-- **Polluting `freshness.json`** — `watchd` and `listasks` treat `freshness.json` as strictly 2-letter country codes; service prefix metadata must live separately.
+### Anti-Goals
+- **Silent disarmament by an older Go daemon** — an older `webui`/`bot`/`watchd` binary that does not know `vpn_only` must never silently remove an active block when saving `vpn-director.json`.
+- **Breaking legitimate VPN routing** — Layer 2 (`prohibit` in `table main`) must never override a VPN default route or a user's static route in `main`.
+- **Breaking existing users or Xray/Tunnel Director** — when disabled, zero rules, ipsets, routes, cron entries, or drift checks run; a `vpn_only` config/runtime error must never abort Xray or Tunnel Director.
+- **Waking up a stopped VPN Director on toggle** — toggling a service in Web UI or Telegram bot runs only `apply vpn-only` and leaves `/tmp/vpn-director/stopped` intact.
+- **Unrecoverable block on broken config** — `vpn-director.sh stop vpn-only` must work even if `vpn-director.json` is missing or corrupted.
 
 ---
 
 ## 3. Constraints
 
-- **Platforms:** Asuswrt-Merlin (kernel 4.1+, BusyBox 1.25 awk/sh, `iptables 1.4.15` without `-w`, `cru`, `iproute2`, umask 0) and KeeneticOS (kernel 4.9-ndm-5, Entware `ip-full`/`iptables 1.4.21`/`jq` without regex functions, `cron.d`, NDM fast path `PPE`/`fastnat`, NDM firewall rebuilds on every DHCP lease renewal).
-- **Shell conventions (`CLAUDE.md`):** `lib/vpnonly.sh` sourced with `#!/usr/bin/env bash` and `set -euo pipefail`; `lib/fwsnap-restore.sh` must remain fast POSIX `#!/bin/sh` with no `jq`, no `common.sh`, no lock, always exiting `0`, and strict root-only directory/file trust checks (`ensure_owned_dir` / `trusted`).
-- **Platform contract:** Core modules never check the platform name directly; firmware-specific VPN interface discovery goes behind a `platform_*` function in `lib/platform.sh`, implemented in `merlin.sh` and `keenetic.sh`.
-- **Self-update & installer:** Every shipped router script must be registered in `router/files.manifest`.
-- **Config locking:** All writers to `vpn-director.json` (Web UI, Telegram bot, watchd, `configure.sh`) use the shared `.vpn-director.json.lock` (`ConfigService.UpdateVPNConfig` in Go, `substore_lock` in shell). `configure.sh` must preserve `vpn_only`.
-- **No `jq` regex functions:** Entware `jq` on KeeneticOS lacks `test`/`match`/`sub`.
-- **BusyBox awk compatibility:** Reuse `_zone_parse` / `_zone_count` patterns (no `^` power operator, no leading-zero octal traps).
+- **Platforms:** Asuswrt-Merlin (kernel 4.1+, BusyBox 1.25 awk/sh, `iptables 1.4.15` without `-w`, `cru`, `iproute2`, umask 0) and KeeneticOS (kernel 4.9-ndm-5, Entware `ip-full`/`iptables 1.4.21`/`jq` without regex functions, `cron.d`, NDM fast path `PPE`/`fastnat`, NDM firewall rebuilds on every DHCP renewal).
+- **Shell conventions (`CLAUDE.md`):** Sourced libraries use `#!/usr/bin/env bash` and `set -euo pipefail`; `lib/fwsnap-restore.sh` stays fast POSIX `#!/bin/sh` with no `jq`, no `common.sh`, no lock, always exiting `0`, and strict root-only `trusted` checks.
+- **Platform contract:** Core modules never inspect `VPD_PLATFORM`; firmware VPN interface patterns live behind `platform_vpn_iface_patterns` in `lib/platform.sh` (`merlin.sh` and `keenetic.sh`).
+- **Self-update & installer:** Every shipped router file is listed in `router/files.manifest`.
+- **Config locking:** All writers to `vpn-director.json` hold `.vpn-director.json.lock` (`ConfigService.UpdateVPNConfig` in Go, `substore_lock` in `configure.sh`).
+- **Notification ownership (`watchd.md`):** `vpn-director-watchd` is the sole writer of `<data_dir>/watchd-notifications.json` and owns Telegram alerting via its durable queue; `freshness.json` remains strictly for 2-letter country lists.
 
 ---
 
 ## 4. Approaches Considered
 
-All three approaches share the same ASN prefix fetcher/cache, config schema, CLI, Web UI, and Telegram bot; they differ in how the router kernel blocks direct WAN egress.
+All three approaches share the static catalog, `watchd` drift alerter, config, CLI, Web UI, and Telegram bot; they differ in how the router kernel blocks direct WAN egress.
 
 ### Approach 1: Routing-only (`ip route prohibit` in `table main`)
-Install `ip route replace prohibit <cidr> proto <N> table main` for each prefix. Xray uses table `100` (`pref 200`) and all Tunnel Director tunnels on both platforms use tables `2000+idx` (`pref 16384+`), bypassing `main`; everything else hits `prohibit` in `main`.
-- **Pros:** Zero leak window across firewall rebuilds, Merlin `ip rule flush`, and `stop`; defeats Keenetic `fastnat`; no `iptables` or `fwsnap` changes.
-- **Tradeoffs:** Misses traffic routed via alternate firmware WAN tables (Keenetic LTE backup `table 4096` / user policies `table 4097`, Merlin Dual-WAN); on Merlin, a non-TD firmware VPN client copies `main` into `ovpncN`/`wgcN`; scales poorly if a future provider has hundreds of prefixes.
+Install `prohibit` routes in `table main` for each prefix. Xray uses table `100` (`pref 200`) and Tunnel Director uses tables `2000+idx` (`pref 16384+`), bypassing `main`.
+- **Pros:** Survives firewall rebuilds, Merlin `ip rule flush`, and `stop`; defeats Keenetic `fastnat` on `main`; no `iptables`/`fwsnap` changes.
+- **Tradeoffs:** Misses alternate firmware WAN tables (Keenetic LTE backup `table 4096` / user policies `table 4097`, Merlin Dual-WAN); conflicts if `main`'s default route is a VPN or has user static routes; poor scaling for future providers with many prefixes.
 
 ### Approach 2: Firewall-only (`iptables filter` `FORWARD` + `OUTPUT` with `ipset` + `fwsnap`)
-Store prefixes in a `hash:net` ipset; jump at position 1 of `filter FORWARD` and `filter OUTPUT` to a chain that `RETURN`s non-matching destinations and allowed VPN tunnel interfaces (`-o <vpn_iface>`) and `REJECT`s/`DROP`s everything else. Snapshot and restore `filter` via `fwsnap`.
-- **Pros:** O(1) lookup for any number of prefixes; covers all WANs including Keenetic LTE backup and Dual-WAN; leaves `table main` untouched.
-- **Tradeoffs:** Leaves a brief leak window (milliseconds to ~1s) during firmware firewall rebuilds before `fwsnap-restore.sh` runs; on KeeneticOS, an already-established direct flow bound to `fastnat` can bypass `filter FORWARD` until conntrack expires.
+Store prefixes in a `hash:net` ipset; jump at position 1 of `filter FORWARD` and `filter OUTPUT` to a chain that `RETURN`s non-matching destinations and allowed VPN tunnel interfaces (`-o <vpn_pattern_or_iface>`) and `REJECT`s/`DROP`s everything else. Snapshot and restore `filter` via `fwsnap`.
+- **Pros:** O(1) lookup for any number of prefixes; covers all WANs including Keenetic LTE backup and Dual-WAN; never touches `table main`.
+- **Tradeoffs:** Brief leak window (milliseconds to ~1s) during firmware firewall rebuilds before `fwsnap-restore.sh` runs; on KeeneticOS, already-established direct flows in `fastnat` bypass `filter FORWARD`.
 
-### Approach 3: Defense-in-depth — `iptables filter` (`ipset` + `fwsnap`) + routing-layer `ip route prohibit` in `table main` *(Selected)*
-Combine Approach 2 as the primary wall with Approach 1 as a routing-layer guard when the active prefix count is compact (`<= route_max`, default 64).
-- **Why selected:** Mirrors VPN Director's existing architecture (`mangle` chains + `guard.sh` ip rules + `fwsnap`). `iptables filter` + `ipset` handles Dual-WAN / Keenetic LTE backup and scales to future providers with many prefixes, while `ip route prohibit` in `table main` closes the firewall-rebuild window to zero, survives Merlin's `ip rule flush` and `stop` automatically, and stops Keenetic `fastnat` on `main`.
-- **Tradeoffs accepted:** Two coordinated layers to maintain and tear down cleanly; rare edge case where a Merlin user runs a firmware OpenVPN/WireGuard client *outside* Tunnel Director whose table copies `main` (documented, and controllable via `advanced.vpn_only.route_max: 0`).
+### Approach 3: Defense-in-depth — `iptables filter` (`ipset` + `fwsnap`) + guarded `ip route prohibit` in `table main` *(Selected)*
+Combine Approach 2 as the primary wall with guarded Approach 1 routes in `table main` while the active prefix count is compact (`<= route_max`, default 64).
+- **Why selected:** Matches VPN Director's existing pattern (`mangle` chains + `guard.sh` ip rules + `fwsnap`). Layer 1 (`ipset` + `filter` + `fwsnap`) handles Dual-WAN / Keenetic LTE backup and scales to future providers; Layer 2 (`prohibit` in `table main`, installed safely without clobbering VPN defaults or foreign static routes) closes the firewall-rebuild and Merlin `ip rule flush` window for `table main` traffic and stops Keenetic `fastnat` on `main`.
+- **Tradeoffs accepted:** Two coordinated layers to maintain and report; Layer 2 is skipped automatically if `main`'s default route is a VPN or for any prefix already carrying a foreign route in `main`, and can be disabled via `advanced.vpn_only.route_max: 0`.
 
 ---
 
 ## 5. Detailed Design
 
-### 5.1 Configuration Schema (`vpn-director.json`)
+### 5.1 Service Catalog (Single Source of Truth)
 
-Both sections are optional and omitted from `vpn-director.json.template` (like `paused_clients` and `tunnel_director.interfaces`), so existing configurations remain clean and `configure.sh` automatically preserves user-configured `vpn_only` settings across wizard runs.
+Shipped in `router/opt/vpn-director/lib/vpnonly-services.json` (registered in `router/files.manifest`):
+
+```json
+{
+  "version": 1,
+  "services": [
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "description": "Official Anthropic IPv4 subnets (AS399358 / ARIN AP-2440)",
+      "asn": "AS399358",
+      "arin_org": "AP-2440",
+      "cidrs": [
+        "153.61.0.0/16",
+        "160.79.104.0/21",
+        "216.73.216.0/22"
+      ]
+    }
+  ]
+}
+```
+
+- **Why these 3 CIDRs for Anthropic:** All three blocks are registered directly to Anthropic, PBC (`AP-2440`) in ARIN. Together they cover every documented `docs.claude.com` inbound (`160.79.104.0/23`, `153.61.224.0/22`) and outbound (`160.79.104.0/21`, `153.61.208.0/20`) IPv4 range, as well as the blocks Anthropic announces via Google Cloud (`AS396982`) and AWS (`AS16509`), in just 3 CIDRs.
+- **Go/shell parity:** `server/internal/vpnconfig/vpnonly.go` holds the matching catalog (used by `webui`, `telegram-bot`, and `watchd`), pinned by a Go unit test that parses `router/opt/vpn-director/lib/vpnonly-services.json` and asserts exact equality (same cross-language parity discipline as `testdata/subscription/` and `testdata/substore/`).
+
+### 5.2 Configuration Schema & Old-Binary Safety
+
+Omitted from `vpn-director.json.template` until enabled (so existing configs remain clean and `configure.sh` preserves it via `jq -s '.[0] * .[1]'`):
 
 ```json
 {
@@ -87,274 +117,256 @@ Both sections are optional and omitted from `vpn-director.json.template` (like `
   },
   "advanced": {
     "vpn_only": {
-      "chain": "VPD_VPN_ONLY",
-      "ipset": "VPD_VPN_ONLY",
-      "route_proto": 199,
       "route_max": 64
     }
   }
 }
 ```
 
-- `vpn_only.services`: Array of lowercase service IDs (currently only `"anthropic"`). Absent or empty disables the feature completely.
-  - On the router (`lib/vpnonly.sh`), unknown or non-string entries are logged with `WARN` and ignored (never aborting apply).
-  - In Go API / Telegram bot, toggling validates the service ID against the known catalog (`vpnconfig.KnownVPNOnlyServices()`).
-- `advanced.vpn_only` defaults (loaded in `lib/config.sh`, with fallbacks in `lib/vpnonly.sh`):
-  - `chain`: `"VPD_VPN_ONLY"` (validated: 1–24 chars `[A-Za-z0-9_-]`, leaving room for `_NEW`).
-  - `ipset`: `"VPD_VPN_ONLY"` (validated: 1–27 chars `[A-Za-z0-9_-]`, leaving room for `_NEW`).
-  - `route_proto`: `199` (validated: decimal integer `100..253`, outside kernel reserved `0..18` and common daemon protocols).
-  - `route_max`: `64` (validated: decimal integer `0..1024`; `0` disables Layer 2 routing guards while keeping Layer 1 active).
-- Invalid `advanced.vpn_only` values are logged with `ERROR` and cause `vpnonly_apply` to fail before touching live rules (same fail-early discipline as `guard_layout_check`).
-
-### 5.2 Service Catalog & ASN Prefix Lifecycle
-
-#### Service Definition: `anthropic`
-- **ID:** `anthropic`
-- **Display name:** `Anthropic`
-- **ASN:** `AS399358`
-- **Curated built-in baseline (IPv4):**
-  - `160.79.104.0/21` (encompasses inbound `160.79.104.0/23` and outbound `160.79.104.0/21`)
-  - `153.61.208.0/20` (outbound)
-  - `153.61.224.0/22` (inbound)
-- **Effective prefix set (our design call):** Union of the curated built-in baseline and the latest validated dynamic ASN list (fetched or cached), deduplicated with redundant sub-prefixes covered by a broader prefix in the union collapsed (e.g. `160.79.104.0/23` is covered by `160.79.104.0/21`).
-  - *Rationale:* Guarantees documented Anthropic ranges are never lost if a BGP collector transiently drops a prefix, while automatically picking up any new IPv4 prefixes Anthropic announces under `AS399358`.
-
-#### External Sources for `AS399358` (tried in order; first valid wins)
-1. **RIPEstat** (`RIPEstat`):
-   `https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS399358`
-   Extracted via `jq -r '.data.prefixes[]?.prefix // empty'` (no jq regex; pipes directly into IPv4 validator).
-2. **`ipverse/as-ip-blocks` via GitHub** (`ipverse`):
-   `https://raw.githubusercontent.com/ipverse/as-ip-blocks/master/as/399358/ipv4-aggregated.txt`
-3. **`ipverse/as-ip-blocks` via jsDelivr** (`ipverse`):
-   `https://cdn.jsdelivr.net/gh/ipverse/as-ip-blocks@master/as/399358/ipv4-aggregated.txt`
-
-Download timeout: `8s` per URL via `download_file` (because `lib/common.sh`'s `download_file` runs `wget -T $t -t 3` then `curl --max-time $t` — up to `4 × t` per host on Merlin, so `8s` caps a 3-host blackhole at `96s`, safely inside `--wait`'s 120s lock timeout); down-host skipping within a run follows the same pattern as `_IPSET_DOWN_HOSTS` in `lib/ipset.sh`.
-
-#### Strict Feed Validation (Anti-Brick Guard)
-Every downloaded list (and every cached `.cidrs` file before use) MUST pass all checks, or the entire file is refused:
-1. `_zone_parse` validation (valid IPv4 CIDR `a.b.c.d/len`, no leading zeros, no host bits set past prefix, IPv6 lines skipped, zero malformed lines, at least 1 IPv4 network).
-2. **Prefix length floor:** Every prefix length must be `>= 16` (and `<= 32`).
-3. **Total address cap:** Merged unique IPv4 address count (via `_zone_count`) must be `<= 262144` (`/14` equivalent) per service.
-4. **No private/reserved/bogon overlap:** Reject any prefix that overlaps `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `224.0.0.0/4`, or `240.0.0.0/4`.
-
-#### Storage & Cache Layout
-Stored under `<data_dir>/vpn-only/` (mode `0755`, files `0644`, written atomically via `mktemp` + `chmod 644` + `mv`, refusing symlinks):
-- `<service>.cidrs` — canonical sorted effective merged IPv4 CIDR list (one per line) written on every normal fetch or offline fallback (never by `--offline`). Go daemons (`LoadVPNOnlyStatus`) and `status` read active prefixes from this single file without duplicating the built-in baseline in Go.
-- `<service>.meta.json` — version 1 metadata for `status`, Web UI, and Telegram bot:
-  ```json
-  {
-    "version": 1,
-    "service": "anthropic",
-    "asn": "AS399358",
-    "source": "RIPEstat",
-    "updated_at": "2026-12-02T03:00:12Z",
-    "prefixes": 3,
-    "addresses": 7168
-  }
-  ```
-  (`source` is `"RIPEstat"`, `"ipverse"`, or `"builtin"` if no external fetch has succeeded yet; `updated_at` omitted or empty if clock `< IPSET_CLOCK_FLOOR` as in `ipset.sh`).
-
-#### Resolution Order on `apply` vs `update` *(cache fallback semantics: designer's call)*
-- **`vpnonly_apply --offline` (boot pre-wait and `apply tunnel` interface refresh):**
-  - If `<data_dir>/vpn-only/<service>.cidrs` exists and passes strict validation -> use it (unioned with built-in baseline).
-  - Else -> use the in-memory built-in baseline **without** writing `<service>.cidrs` or `<service>.meta.json`. This guarantees that on first boot, the post-boot-wait `vpnonly_apply` still sees no cache and performs one live ASN fetch once WAN is up.
-- **Normal `apply` / `apply vpn-only`:**
-  1. If `<data_dir>/vpn-only/<service>.cidrs` exists and passes strict validation (and `--force` / `IPSET_FORCE_UPDATE=1` is not set) -> use it (unioned with built-in baseline). **Zero network calls**, so routine firmware hooks (`firewall-start`, Keenetic 30-minute DHCP `netfilter.d`, `wan-event`) never block on external hosts.
-  2. Else (no valid `.cidrs`, or `--force`): attempt one fetch across external sources (`RIPEstat` -> `ipverse` GitHub -> `ipverse` jsDelivr).
-     - On valid fetch: write merged effective list to `<service>.cidrs` and metadata (`source: "RIPEstat"|"ipverse"`) to `<service>.meta.json`.
-     - On failure of all sources: log `WARN`; if a previously valid `.cidrs` existed (during `--force`), keep it; otherwise write the built-in baseline to `<service>.cidrs` and metadata (`source: "builtin"`) to `<service>.meta.json`. **Never fails or leaves protection unapplied due to offline sources.** A router that first enabled the service offline stays on `"builtin"` across routine applies until the next daily `vpn-director.sh update` (03:00 cron), manual `update` / Web UI "Update IPsets", or `apply --force`.
-- **`apply` at boot (`_ipset_boot_wait`):**
-  - If `vpn_only.services` is non-empty and boot wait will sleep, run `vpnonly_apply --offline` + `fwsnap_save_filter` + `_routes_cron_sync` **before** `_ipset_boot_wait`, so direct-WAN blocking is active immediately instead of waiting 60s; after `_ipset_boot_wait`, normal `vpnonly_apply` runs (fetching once if no cache existed yet).
-- **`update` (`vpn-director.sh update`):**
-  - `vpnonly_update` fetches live ASN prefixes for every enabled service from external sources.
-  - On valid fetch: writes merged effective `.cidrs` + `.meta.json`.
-  - On failure of all sources: logs `WARN`, keeps existing valid `.cidrs` (or writes/uses `"builtin"` if none existed yet), and does not abort the rest of `update` (and does not touch country `freshness.json`).
-  - Followed by `vpnonly_apply --offline` to install the updated/retained list.
+- **Fixed kernel identifiers (no user-configurable chain/ipset/proto):**
+  - `filter` chain: `VPD_VPN_ONLY` (shadow `VPD_VPN_ONLY_NEW`)
+  - `ipset` name: `VPD_VPN_ONLY` (shadow `VPD_VPN_ONLY_NEW`)
+  - `ip route` protocol: `199` (outside Linux reserved `0..18` and FRR/BIRD `186..192`)
+  - Keeping these fixed eliminates name collisions (e.g. with country sets or `XRAY_CLIENTS`), orphaned renamed rules, and config-dependent teardown failures.
+- **`advanced.vpn_only.route_max`:** Optional decimal integer `0..1024`, default `64` (`0` disables Layer 2 routing guards while keeping Layer 1 active). Only validated when `vpn_only` is enabled; an invalid value logs `ERROR` and falls back to the default `64` (never aborting Xray or Tunnel Director).
+- **Explicit-disable-only rule (protects against older Go daemons dropping `vpn_only`):**
+  - Go `VPNDirectorConfig.VPNOnly` is `*VPNOnlyConfig` with `Services []string` (non-nil empty slice marshals as `{"services": []}` once configured — never stripped back to absent when disabling!).
+  - `lib/config.sh` exports both `VPN_ONLY_CONFIG_PRESENT` (`1` if `.vpn_only` object exists with an array `.services`, else `0`) and `VPN_ONLY_SERVICES` (space-separated valid IDs; unknown IDs logged with `WARN` and ignored).
+  - In `lib/vpnonly.sh`:
+    - `VPN_ONLY_CONFIG_PRESENT == 1` and `VPN_ONLY_SERVICES` non-empty → apply enabled services.
+    - `VPN_ONLY_CONFIG_PRESENT == 1` and `VPN_ONLY_SERVICES` empty → explicit disable → run `vpnonly_stop`.
+    - `VPN_ONLY_CONFIG_PRESENT == 0` and no live state file (`/tmp/vpn-director/vpn_only.state`) → feature unused → no-op.
+    - `VPN_ONLY_CONFIG_PRESENT == 0` and `/tmp/vpn-director/vpn_only.state` exists (active block in kernel!) → **do NOT disarm**; keep live block intact and log `WARN` explaining that `vpn_only` disappeared from config (e.g., an older daemon binary saved the config) and must be disabled explicitly via Web UI, `/vpnonly`, or `vpn-director.sh stop vpn-only`.
 
 ### 5.3 Platform Contract Extension (`lib/platform.sh`)
 
-Add one contract function to `lib/platform.sh`, implemented in both `merlin.sh` and `keenetic.sh`:
+Add one pure contract function to `lib/platform.sh`:
 
-- **`platform_vpn_ifaces`**: Prints Linux interface names of all firmware VPN **client** tunnels on stdout (one per line, sorted/unique), returning `0` (empty output is valid when no firmware VPN clients exist).
-  - **Asuswrt-Merlin (`merlin.sh`):** All `wgcN` and `ovpncN` -> `tun1N` present in `rt_tables` (regardless of `vpn_clientN_rgw` mode, because any `wgcN`/`tun1N` is a VPN client interface, never an ISP WAN; `tun2N` OpenVPN server interfaces are never listed).
-  - **KeeneticOS (`keenetic.sh`):** All `OpenVPNN` -> `ovpn_brN` and `WireguardN` -> `nwgN` reported by RCI `show/interface` (even while disconnected, so iptables `-o <iface>` already allows the interface the instant it reconnects).
-- In `lib/vpnonly.sh`, the full allowed VPN egress interface list is the deduplicated union of:
-  1. `platform_vpn_ifaces`
-  2. Kept interface tunnels from `tunnel_director.interfaces` (`iftunnel_init`)
-  3. Mapped interface names of configured keys in `tunnel_director.tunnels` (except `main`, via `vpd_tunnel_iface`) — resilience fallback if Keenetic RCI is momentarily silent during an apply.
-  - Safety filter: explicitly exclude `main`, `lo`, `platform_wan_if`, and `platform_lan_ifaces` so a misconfiguration can never whitelist WAN or LAN.
+- **`platform_vpn_iface_patterns`**: Prints kernel `iptables -o` interface patterns for firmware VPN **client** tunnels, one per line, returning `0`:
+  - **Asuswrt-Merlin (`lib/platform/merlin.sh`):**
+    - `wgc+` (WireGuard clients `wgc1..N`)
+    - `tun1+` (OpenVPN clients `tun11..15`; never matches OpenVPN server interfaces `tun21..22`)
+  - **KeeneticOS (`lib/platform/keenetic.sh`):**
+    - `ovpn_br+` (OpenVPN clients)
+    - `nwg+` (WireGuard clients)
+- **Why patterns instead of enumerating live interfaces:** Zero RCI calls (never fails when Keenetic RCI is silent), automatically covers newly started/created firmware tunnels without rebuilding `VPD_VPN_ONLY`, and never collides with `platform_wan_if` even if a Keenetic user sets a VPN as their primary connection.
+- In `lib/vpnonly.sh`, the full allowed `-o` list is:
+  1. `platform_vpn_iface_patterns`
+  2. Every kept interface in `tunnel_director.interfaces` (via `iftunnel_init`, e.g. `awg1`), filtered only to exclude `lo`, `main`, and `platform_lan_ifaces`.
 
 ### 5.4 Router Enforcement Module (`router/opt/vpn-director/lib/vpnonly.sh`)
 
+State file: `/tmp/vpn-director/vpn_only.state` (directory vetted via `ensure_owned_dir`, file written atomically 0644, never through a symlink). Stores applied metadata (active service IDs, applied CIDRs, `layer1_ok`, `layer2_active`, `layer2_routes`, `last_error`) so `stop vpn-only`, `cmd_ensure_routes`, and `status vpn-only --json` work reliably without re-reading `config.sh` on teardown or healthy minute checks.
+
 #### Layer 1: `ipset` + `iptables filter` (`FORWARD` + `OUTPUT`)
 1. **IPSet (`VPD_VPN_ONLY`):**
-   - Built as `${VPN_ONLY_IPSET}_NEW` (`hash:net family inet`) and swapped atomically (`ipset swap` + `ipset destroy`) when the live set already exists, or created directly when absent (destroying on partial failure).
-2. **Filter chain (`VPD_VPN_ONLY`):**
-   - Built into `${VPN_ONLY_CHAIN}_NEW` and swapped atomically (make-before-break) into position 1 of both `filter FORWARD` and `filter OUTPUT`:
+   - `hash:net family inet` holding all deduplicated IPv4 CIDRs of enabled services from `vpnonly-services.json`.
+   - Atomic update via `VPD_VPN_ONLY_NEW` → `ipset swap` → `ipset destroy` when `VPD_VPN_ONLY` already exists; direct create (destroying on partial failure) when absent.
+2. **Filter chain (`VPD_VPN_ONLY`) — make-before-break swap (`_vpnonly_swap_chain`):**
+   - Chain contents:
      ```
      -A VPD_VPN_ONLY -m set ! --match-set VPD_VPN_ONLY dst -j RETURN
-     -A VPD_VPN_ONLY -o <vpn_iface_1> -j RETURN
-     -A VPD_VPN_ONLY -o <vpn_iface_2> -j RETURN
+     -A VPD_VPN_ONLY -o <vpn_pattern_or_iface_1> -j RETURN
+     -A VPD_VPN_ONLY -o <vpn_pattern_or_iface_2> -j RETURN
      ...
      -A VPD_VPN_ONLY -j REJECT --reject-with icmp-admin-prohibited
      ```
-   - If the kernel/iptables refuses `-j REJECT --reject-with icmp-admin-prohibited` (e.g., missing `xt_REJECT`), fall back to `-j DROP` with a `WARN`.
-   - Cutover sequence:
-     1. Finish any interrupted `_NEW` swap first (same principle as `swap_fw_chain`).
-     2. Create and populate `${VPN_ONLY_CHAIN}_NEW`.
-     3. Insert `-I FORWARD 1 -j ${VPN_ONLY_CHAIN}_NEW` and `-I OUTPUT 1 -j ${VPN_ONLY_CHAIN}_NEW` ahead of any existing jumps.
-     4. Remove all jumps to `${VPN_ONLY_CHAIN}` from `FORWARD` and `OUTPUT`.
-     5. Delete old `${VPN_ONLY_CHAIN}` and rename `${VPN_ONLY_CHAIN}_NEW` -> `${VPN_ONLY_CHAIN}` (`iptables -t filter -E`).
-   - Why Xray works seamlessly: Xray TPROXY intercepts LAN TCP/UDP in `mangle PREROUTING` and delivers locally to `lo` (`INPUT`), never entering `filter FORWARD`; Xray's upstream connection targets the proxy server IP, never an Anthropic prefix. Meanwhile, protocols TPROXY skips (like ICMP from an Xray client) hit `FORWARD` + `table main` and are cleanly blocked instead of leaking over WAN.
+     (If `iptables` refuses `REJECT --reject-with icmp-admin-prohibited`, fall back to `-j DROP` with a `WARN`.)
+   - Dedicated `_vpnonly_swap_chain` (since `swap_fw_chain` in `lib/firewall.sh` is `PREROUTING`-specific):
+     1. Finish any interrupted `VPD_VPN_ONLY_NEW` cutover first (or delete an unreferenced shadow).
+     2. Create and populate `VPD_VPN_ONLY_NEW` (`iptables -t filter -N`).
+     3. Insert `-I FORWARD 1 -j VPD_VPN_ONLY_NEW` and `-I OUTPUT 1 -j VPD_VPN_ONLY_NEW` ahead of existing jumps.
+     4. Remove all jumps to `VPD_VPN_ONLY` from `FORWARD` and `OUTPUT`, flush and delete old `VPD_VPN_ONLY`, and rename `VPD_VPN_ONLY_NEW` → `VPD_VPN_ONLY` (`iptables -t filter -E`).
+   - Also check `platform_ipv6_enabled`: if `1`, log a `WARN` ("Router IPv6 is enabled; VPN-only direct block protects IPv4 only").
 
-#### Layer 2: Routing-Layer Guard (`ip route prohibit` in `table main`)
-- Active when enabled prefixes count `N` satisfies `1 <= N <= VPN_ONLY_ROUTE_MAX` (default 64):
-  - For each CIDR: `ip route replace prohibit <cidr> proto $VPN_ONLY_ROUTE_PROTO table main`.
-  - Prune stale routes: inspect `ip -4 route show table main proto $VPN_ONLY_ROUTE_PROTO` and delete any `prohibit` route whose prefix is no longer in the desired list (`ip route del prohibit <cidr> proto $VPN_ONLY_ROUTE_PROTO table main`).
-  - Record applied CIDRs atomically in `/tmp/vpn-director/vpn_only_routes` (one `<cidr>` per line; directory held to `ensure_owned_dir`).
-- When `N > VPN_ONLY_ROUTE_MAX` or `VPN_ONLY_ROUTE_MAX == 0`:
-  - Remove any existing `proto $VPN_ONLY_ROUTE_PROTO` routes from `table main` and remove `/tmp/vpn-director/vpn_only_routes` (logging a `WARN` if capped by `route_max > 0`).
-- If `ip route replace` fails for a prefix: log `WARN`, do not abort Layer 1.
+#### Layer 2: Guarded `ip route prohibit` in `table main`
+Active when `1 <= N <= route_max` (default `64`) and all safety guards pass:
+1. **VPN-as-default-WAN guard:** Inspect `ip -4 route show table main default`. If the default route's `dev` matches any allowed VPN pattern (`platform_vpn_iface_patterns`) or kept `tunnel_director.interfaces` (e.g., Keenetic with VPN as primary connection), **skip Layer 2** (removing any old `proto 199` routes) and log a `WARN`; Layer 1 remains active.
+2. **No-clobber foreign routes guard:** List `ip -4 route show table main`. For each desired CIDR:
+   - If already present as `prohibit <cidr> ... proto 199`, leave alone.
+   - If a **foreign** (non-`proto 199`) route already exists for that exact CIDR (e.g., a user's static route to Anthropic via VPN), skip that CIDR with a `WARN` rather than replacing it.
+   - Otherwise run `ip route add prohibit <cidr> proto 199 table main` (never `replace`).
+3. **Prune stale routes:** Delete any `prohibit ... proto 199` route in `table main` whose CIDR is no longer in the desired list.
+4. **Merlin `ovpncN`/`wgcN` cleanup:** On Merlin, when a firmware OpenVPN/WireGuard client starts (`hooks/openvpn-event` and `hooks/wgclient-start`), `platform_tunnel_route_ensure` or a one-liner cleans any copied `proto 199` routes out of the firmware's `ovpncN`/`wgcN` table (`ip route flush proto 199 table "$id"` — no-op when empty), preventing copied `prohibit` routes from blocking Anthropic inside non-Tunnel-Director firmware VPN clients.
+5. **If `route_max == 0` or `N > route_max`:** Remove any `proto 199` routes from `table main` (logging `WARN` if capped by `route_max > 0`).
 
-#### Teardown (`vpnonly_stop` / when `vpn_only.services` is empty)
-1. Remove `filter.rules` snapshot (`fwsnap_remove_filter`).
-2. Remove `FORWARD` and `OUTPUT` jumps to `VPD_VPN_ONLY` (and any interrupted `_NEW`), flush and delete chain(s).
-3. Delete all `proto $VPN_ONLY_ROUTE_PROTO` `prohibit` routes from `table main` and remove `/tmp/vpn-director/vpn_only_routes`.
-4. Destroy `VPD_VPN_ONLY` (and `_NEW`) ipset.
+#### Config-Independent Teardown (`vpnonly_stop`)
+Does **not** require `vpn-director.json` or `lib/config.sh`:
+1. Remove `filter.rules` snapshot (`fwsnap_remove_filter`) first.
+2. Remove all jumps to `VPD_VPN_ONLY` and `VPD_VPN_ONLY_NEW` from `filter FORWARD` and `filter OUTPUT`; flush and delete both chains.
+3. Delete all `proto 199` `prohibit` routes from `table main`.
+4. Destroy `VPD_VPN_ONLY` and `VPD_VPN_ONLY_NEW` ipsets.
+5. Remove `/tmp/vpn-director/vpn_only.state`.
 
-### 5.5 Persistence Across `stop`, Firewall Rebuilds, WAN Events, and Cron
+### 5.5 Persistence Across `stop`, Firewall Rebuilds, `ensure-routes`, and Cron
 
-This is critical to the anti-leak guarantee:
-
-1. **`vpn-director.sh stop` behavior:**
-   - **Full `stop` (`vpn-director.sh stop`):** Stops Xray and Tunnel Director and writes `/tmp/vpn-director/stopped` as today, **leaves `vpn_only` completely intact** (ipset, `filter` chain/jumps, `table main` `prohibit` routes, `filter.rules` snapshot, `/tmp/vpn-director/vpn_only_routes`). Logs an INFO note when `vpn_only` remains active.
-   - **Component stops (`stop xray`, `stop tunnel`):** Leave `vpn_only` intact.
-   - **Explicit `stop vpn-only`:** Runs `vpnonly_stop`, cleanly tearing down all `vpn_only` state and `filter.rules`.
-   - **Disabling in config + `apply` / `apply vpn-only`:** `vpnonly_apply` sees empty `vpn_only.services` and runs `vpnonly_stop`.
+1. **`vpn-director.sh stop` & `S99vpn-director stop`:**
+   - **Full `stop` (`vpn-director.sh stop`):** Stops Xray and Tunnel Director and writes `/tmp/vpn-director/stopped` as today, **leaves `vpn_only` completely intact** (ipset, `filter` chain/jumps, `proto 199` routes, `filter.rules` snapshot, `/tmp/vpn-director/vpn_only.state`), and logs INFO if active.
+   - **`stop xray` / `stop tunnel`:** Leave `vpn_only` intact.
+   - **`stop vpn-only`:** Loads only `common.sh`, `firewall.sh`, `fwsnap.sh`, `vpnonly.sh` (skipping `config.sh`!), calls `vpnonly_stop`, and drops the `vpn_only` cron check if nothing else needs `ensure-routes`.
+   - **`cmd_cron remove` (called by `S99vpn-director stop`):** Removes `vpn_director_update` and `update_ipsets` as today, **keeps `vpn_director_routes`** (and its marker) whenever `/tmp/vpn-director/vpn_only.state` exists so self-healing stays active across `S99vpn-director stop` / `restart`. Only drops `vpn_director_routes` when no active `vpn_only.state` exists.
 
 2. **Firewall snapshot & restore (`lib/fwsnap.sh`, `lib/fwsnap-restore.sh`, hooks):**
-   - `fwsnap.sh` gains `filter.rules` handling:
-     - `_fwsnap_filter` snapshots `VPD_VPN_ONLY` chain (`:VPD_VPN_ONLY - [0:0]`, its rules, and `-I FORWARD 1 -j VPD_VPN_ONLY`, `-I OUTPUT 1 -j VPD_VPN_ONLY`) when the chain exists in `iptables -t filter -S`.
-     - `fwsnap_save` writes `mangle.rules`, `nat.rules`, and `filter.rules`.
-     - `fwsnap_save_filter` writes/removes ONLY `filter.rules` (used by `apply vpn-only` so toggling while stopped never touches `mangle.rules`/`nat.rules`).
-     - `fwsnap_remove` removes `mangle.rules` and `nat.rules` ONLY (preserving `filter.rules` across full `stop`!).
-     - `fwsnap_remove_filter` removes `filter.rules` (used by `stop vpn-only` and `vpnonly_stop`).
+   - `fwsnap.sh`:
+     - `_fwsnap_filter`: snapshots `:VPD_VPN_ONLY - [0:0]`, its rules from `iptables -t filter -S VPD_VPN_ONLY`, and `-I FORWARD 1 -j VPD_VPN_ONLY`, `-I OUTPUT 1 -j VPD_VPN_ONLY` when the chain exists.
+     - `fwsnap_save`: saves `mangle.rules`, `nat.rules`, and `filter.rules`.
+     - `fwsnap_save_filter`: saves/removes ONLY `filter.rules` (used by `apply vpn-only` so toggling while stopped never touches `mangle.rules`/`nat.rules`).
+     - `fwsnap_remove`: removes ONLY `mangle.rules` and `nat.rules` (preserving `filter.rules` across full `stop`).
+     - `fwsnap_remove_filter`: removes `filter.rules` (called by `vpnonly_stop`).
    - `fwsnap-restore.sh`:
      - Accepts `mangle|nat|filter`.
      - `mangle` and `nat` remain gated by `[ ! -e "$VPD_STOPPED_FILE" ] || exit 0`.
-     - **`filter` runs EVEN WHEN `$VPD_STOPPED_FILE` exists** (because `filter.rules` only exists while `vpn_only` is active!). Checks `trusted "$snap"`, checks whether `FORWARD` and `OUTPUT` both already have `-j <chain>` and `<chain>` is non-empty; if either jump or chain body is missing, feeds a filtered copy to `iptables-restore --noflush` inserting only missing jumps at position 1.
+     - **`filter` runs EVEN WHEN `$VPD_STOPPED_FILE` exists** (because `filter.rules` exists only while `vpn_only` is active). Validates `trusted "$snap"`, checks that `FORWARD` rule 1 and `OUTPUT` rule 1 both equal `-j VPD_VPN_ONLY` and `VPD_VPN_ONLY` is non-empty; if missing or displaced from position 1, restores `VPD_VPN_ONLY` and inserts/restores the position-1 jump(s) via `iptables-restore --noflush` (skipping cleanly on busy xtables lock).
    - **Hooks:**
-     - `router/opt/vpn-director/hooks/firewall-start` (Asuswrt-Merlin): invoke `"$VPD_RESTORE" filter` alongside `"$VPD_RESTORE" mangle`.
-     - `router/opt/etc/ndm/netfilter.d/50-vpn-director.sh` (KeeneticOS): already dispatches `filter` to `"$VPD_RESTORE" "$table"`; verify it works unchanged.
+     - `router/opt/vpn-director/hooks/firewall-start` (Merlin): runs `"$VPD_RESTORE" filter` **before** `"$VPD_RESTORE" mangle` (closing `filter` first).
+     - `router/opt/etc/ndm/netfilter.d/50-vpn-director.sh` (KeeneticOS): already passes `filter` to `"$VPD_RESTORE" "$table"`.
 
 3. **Minute check (`cmd_ensure_routes` & `_routes_cron_wanted`):**
-   - `_routes_cron_wanted` also returns true when `/tmp/vpn-director/vpn_only_routes` is non-empty.
-   - `cmd_ensure_routes` checks `vpn_only` **even when `VPD_STOPPED_FILE` exists**:
-     - If `/tmp/vpn-director/vpn_only_routes` is non-empty, verify all recorded CIDRs exist in `ip -4 route show table main proto $VPN_ONLY_ROUTE_PROTO` (fast check, no config/jq on a healthy minute — state file stores proto header or uses a tiny helper). If any route is missing, take lock and run `COMPONENT=vpn-only cmd_apply` (which preserves `VPD_STOPPED_FILE`).
-   - When `VPD_STOPPED_FILE` is absent, existing fuse and tunnel route checks run as before.
+   - `_routes_cron_wanted` also returns true while `/tmp/vpn-director/vpn_only.state` exists.
+   - `cmd_ensure_routes` checks `vpn_only` **before** returning on `VPD_STOPPED_FILE`:
+     - If `/tmp/vpn-director/vpn_only.state` exists:
+       1. Checks Layer 1 without lock/config/jq: `FORWARD` rule 1 is `-j VPD_VPN_ONLY`, `OUTPUT` rule 1 is `-j VPD_VPN_ONLY`, chain exists & non-empty. If broken, first tries `fwsnap-restore.sh filter`; if still broken, marks `vpnonly_broken=1`.
+       2. Checks Layer 2 without lock/config/jq: every recorded CIDR in `vpn_only.state` (when `layer2_active=1`) is present in `ip -4 route show table main proto 199`. If any is missing, marks `vpnonly_broken=1`.
+       3. If `vpnonly_broken=1`: acquires lock, re-checks, and runs `COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply` (which does NOT clear `VPD_STOPPED_FILE` and is exempt from `--unless-stopped`!).
+     - Then, only if `VPD_STOPPED_FILE` does NOT exist, proceeds to existing fuse and tunnel route checks.
 
-4. **Tunnel changes refresh allowed VPN interfaces:**
-   - When `apply tunnel` or `restart tunnel` runs and `vpn_only.services` is non-empty, call `vpnonly_apply --offline` after `tunnel_apply` so any newly added/removed `tunnel_director.interfaces` immediately updates the `-o <iface> -j RETURN` rules in `VPD_VPN_ONLY`.
+4. **CLI ordering & component rules (`vpn-director.sh`):**
+   - `_load_modules` verifies `[[ -f "$SCRIPT_DIR/lib/vpnonly.sh" ]]` (matching `guard.sh` and `fwsnap.sh`).
+   - **`apply vpn-only` and `restart vpn-only`:**
+     - Exempt from `_skip_when_stopped`, `_ipset_boot_wait` (no 60s boot sleep), and `COMPONENT=all` escalation (`guard_fuse_blown` / `guard_layout_moved` / `guard_direct_mark_moved`).
+     - Leaves `VPD_STOPPED_FILE` untouched.
+     - Runs `vpnonly_apply`, `fwsnap_save_filter`, `_routes_cron_sync`.
+     - Propagates `rc 1` on runtime Layer 1 error so Web UI (`500 {"saved": true}`) and Telegram `/vpnonly` report failure honestly.
+   - **Full `apply` (`""|all`), `restart`, and `update`:**
+     - Run `vpnonly_apply` + `fwsnap_save_filter` + `_routes_cron_sync` **before** `_ipset_boot_wait` and **before** country `_ensure_ipsets` / `IPSET_MISSING` abort (zero network needed since static!), so neither boot wait nor broken country lists ever delay or prevent direct-WAN blocking.
+     - Runtime `vpnonly_apply` error inside full `apply`/`update`/`restart` logs `ERROR`, still syncs Layer 2, and **soft-fails** (does not abort Xray, Tunnel Director, `fwsnap_save`, or `S99vpn-director start`'s `cron install`).
+   - **`apply tunnel` / `restart tunnel`:**
+     - When `/tmp/vpn-director/vpn_only.state` or enabled `vpn_only.services` exists, calls `vpnonly_apply` (soft-fail) after `tunnel_apply` so changes to `tunnel_director.interfaces` immediately update `-o <iface> -j RETURN` rules.
+   - **`status [tunnel|xray|ipset|vpn-only]` and `status vpn-only --json`:**
+     - Full `status`: compact 1–2 lines (so Telegram `/status` tail stays uncluttered), e.g.:
+       ```
+       === VPN-Only Direct Block ===
+       Active: anthropic (3 prefixes; filter: ok, routes: 3)
+       ```
+       plus a one-line `WARN: router IPv6 is enabled (IPv6 traffic is not blocked)` when `platform_ipv6_enabled=1`.
+     - `status vpn-only`: detailed breakdown (services, CIDRs, `filter` chain/jumps, `proto 199` routes, IPv6 state, last error if any).
+     - `status vpn-only --json`: single-line JSON document (matching `cmd_platform` convention: callers decode last non-empty line) reporting **actual live kernel state**:
+       ```json
+       {"active":true,"services":["anthropic"],"prefixes":["153.61.0.0/16","160.79.104.0/21","216.73.216.0/22"],"layer1_ok":true,"layer2_active":true,"layer2_routes":3,"ipv6_enabled":false,"last_error":""}
+       ```
 
-### 5.6 CLI Integration, Ordering, and Failure Semantics (`vpn-director.sh`)
+### 5.6 Daily Drift Monitor in `vpn-director-watchd` (Read-Only -> Telegram Alert)
 
-#### Execution Order & Failure Semantics *(designer's call)*
-`vpnonly_validate_config` is separated from `vpnonly_apply`:
-- **Config validation (`vpnonly_validate_config`):** Validates `advanced.vpn_only` (`chain`, `ipset`, `route_proto`, `route_max`) before touching any live rule. Invalid config logs `ERROR` and **hard-fails (`rc 1`)** across all commands (`apply`, `apply vpn-only`, `restart`, `update`), matching `guard_layout_check`.
-- **Independence from country ipsets:** `vpn_only` has no dependency on country lists, Xray, or Tunnel Director.
-  - In **full `apply` (`""|all`)**:
-    1. `vpnonly_validate_config` (fail early on bad config).
-    2. Pre-boot-wait: if `vpn_only.services` is non-empty and boot wait will sleep, run `vpnonly_apply --offline` + `fwsnap_save_filter` + `_routes_cron_sync` (soft-failing runtime errors).
-    3. `_ipset_boot_wait`.
-    4. Run `vpnonly_apply` + `fwsnap_save_filter` + `_routes_cron_sync` **before** `_ensure_ipsets` so broken/missing country lists cannot block `vpn_only` enforcement.
-    5. Existing `_ensure_ipsets` -> `_apply_all_routing` -> `VPD_FUSE_RECHECK` -> `_routes_cron_sync` -> `fwsnap_save`.
-  - In **`update`**:
-    1. `vpnonly_validate_config`.
-    2. After `_ipset_boot_wait`: run `vpnonly_update` + `vpnonly_apply --offline` + `fwsnap_save_filter` + `_routes_cron_sync` **before** country `IPSET_MISSING` abort, so `vpn_only` prefixes are refreshed and enforced even when a country list is missing.
-    3. Existing country `ipset_update_all` -> `ipset_facts_prune` -> `ipset_verdict_write` -> `IPSET_MISSING` check -> `_apply_all_routing` -> `_routes_cron_sync` -> `fwsnap_save`.
-- **Runtime Layer 1 (`ipset`/`iptables`) error handling:**
-  - Inside `vpnonly_apply`, even if Layer 1 (`ipset` or `filter` chain/jumps) fails at runtime (e.g., busy xtables lock), Layer 2 (`ip route prohibit` in `table main`) is still synced so direct `main` egress remains blocked, an `ERROR` is logged, and `vpnonly_apply` returns `1`.
-  - **`apply vpn-only` and `restart vpn-only`:** propagate `rc 1` (hard fail) so `POST /api/vpn-only` returns `500 {"saved": true}` and Telegram `/vpnonly` reports the apply error.
-  - **Full `apply`, `update`, and `restart`:** soft-fail a runtime `vpnonly_apply` error (already logged at `ERROR`, continuing without aborting under `set -e`), matching `tproxy_apply` and `tunnel_apply` so Xray, Tunnel Director, `fwsnap_save`, and `S99vpn-director start`'s `vpn-director.sh cron install` still execute.
+Lives in Go (`server/internal/vpnonlydrift/` + goroutine in `server/cmd/watchd/runtime.go` + `Store.ObserveVPNOnlyDrift` in `server/internal/notifications/`), disabled in `--dev` mode:
 
-#### CLI Commands
-- `vpn-director.sh status [tunnel|xray|ipset|vpn-only]`
-  - Full `status` appends `=== VPN-Only Direct Block ===` (compact: enabled services, prefix count + CIDR list when `<= 10`, source & last update date, filter chain/jumps check, route guard count; or `disabled` when none enabled).
-  - `status vpn-only` prints full details including all active prefixes and exact `filter` / `ip route` rules.
-- `vpn-director.sh apply [tunnel|xray|vpn-only]` (including `--dry-run`).
-- `vpn-director.sh restart [tunnel|xray|vpn-only]`.
-- `vpn-director.sh stop [tunnel|xray|vpn-only]`.
-- `vpn-director.sh update` — refreshes enabled `vpn_only` ASN lists + country sets + applies all.
-- `router/files.manifest` — add `common   router/opt/vpn-director/lib/vpnonly.sh`.
+- **When it runs:** Once every 24 hours (with an initial check after a short startup delay, e.g. 2 minutes, if no check ran recently) **only while at least one known `vpn_only` service is enabled** in `vpn-director.json`. Never acquires the `vpn-director` shell lock.
+- **What it queries (read-only, 15s timeout per source, 1 MiB body limit, SSRF-safe client with WAN-first and Xray SOCKS / Tunnel Director fallback like `subfetch`):**
+  1. **ARIN RDAP:** `https://rdap.arin.net/registry/entity/AP-2440` — extracts IPv4 prefixes from `.networks[]` where `ipVersion == "v4"` (via `cidr0_cidrs`, falling back to `startAddress`/`endAddress` range conversion).
+  2. **RIPEstat:** `https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS399358` — extracts IPv4 prefixes from `.data.prefixes[].prefix`.
+- **Containment check (`net/netip`):**
+  - Parses each returned IPv4 prefix, ignores malformed entries, bogons/private ranges, and implausibly broad prefixes (`< /12`).
+  - A prefix `p` is **covered** if any static CIDR `s` of the service satisfies `s.Contains(p.Addr()) && s.Bits() <= p.Bits()`.
+  - Collects sorted, deduplicated **uncovered** prefixes (capped at 16 for message size).
+- **Notifications (`notifications.Store.ObserveVPNOnlyDrift`):**
+  - Persists last alerted drift fingerprint per service in `<data_dir>/watchd-notifications.json` (durable across restarts, exact twin of `ObserveCountryLists`).
+  - When uncovered prefixes appear (or change to a new set): publishes ONE durable Telegram notification:
+    `VPN-only (Anthropic): new IPv4 prefixes detected outside the built-in list: <cidrs>. Update VPN Director when a new release adds them.`
+  - When a later release covers all prefixes (uncovered becomes empty after an alerted drift): clears drift state and publishes:
+    `VPN-only (Anthropic): prefix list is up to date again.`
+  - When all external queries fail: logs `WARN`, keeps prior drift state unchanged (no false clear, no alert spam).
+  - **Never mutates `vpn-director.json`, ipsets, firewall rules, or routes.**
 
 ### 5.7 Go Backend (`server/`), Web UI (`web/`), and Telegram Bot
 
 #### `server/internal/vpnconfig/`
-- `VPNOnlyConfig { Services []string }` on `VPNDirectorConfig` (`json:"vpn_only,omitempty"`).
+- Add `VPNOnly *VPNOnlyConfig` (`json:"vpn_only,omitempty"`) to `VPNDirectorConfig`, where `VPNOnlyConfig` has `Services []string` (`json:"services"`).
 - `vpnonly.go`:
-  - Service catalog (`KnownVPNOnlyServices()`) containing `anthropic` (`AS399358`).
-  - Helpers: `IsKnownVPNOnlyService`, `VPNOnlyEnabled`, `SetVPNOnlyService` (omits `VPNOnly` when slice becomes empty), and read-only loader `LoadVPNOnlyStatus(dataDir, cfg)` reading `<data_dir>/vpn-only/<id>.cidrs` and `<id>.meta.json` if present (ignoring unreadable/missing files gracefully).
+  - `VPNOnlyServiceSpec` (`ID`, `Name`, `Description`, `ASN`, `ARINOrg`, `CIDRs`) and `KnownVPNOnlyServices()`.
+  - `IsKnownVPNOnlyService(id)`, `VPNOnlyEnabled(cfg, id)`, `SetVPNOnlyService(cfg, id, enabled)` (always keeps `cfg.VPNOnly = &VPNOnlyConfig{Services: []string{}}` when disabling the last service so `"services": []` is written explicitly — never `nil`!).
+  - `VPNOnlyRuntimeStatus` struct decoding `vpn-director.sh status vpn-only --json`.
 
 #### `server/internal/service/`
-- Add `ApplyVPNOnly() error` to `VPNDirector` interface (`vpn-director.sh --wait apply vpn-only`, bounded by `ApplyTimeout`).
-- `devmode/executor.go`: `apply` already accepts any component argument; update mock `status` output if helpful.
+- Extend `VPNDirector` interface with:
+  - `ApplyVPNOnly() error` (`vpn-director.sh --wait apply vpn-only`, `ApplyTimeout`).
+  - `VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error)` (`vpn-director.sh status vpn-only --json`, `StatusTimeout`, parsing last non-empty line like `Platform()`).
+- Update `devmode/executor.go` to answer `status vpn-only --json` with a clean mock JSON response.
 
 #### Web API (`server/internal/webapi/`)
+- Extract `updateAndApplyWith(deps, applyFn, mutate)` in `webapi/apply.go` so `updateAndApply` delegates to it and `POST /api/vpn-only` passes `deps.VPN.ApplyVPNOnly`.
 - `GET /api/vpn-only`:
-  Returns list of known services with their enabled state and cached metadata (prefixes, source, updated_at).
+  - Loads config + calls `deps.VPN.VPNOnlyStatus()` (if shell status fails, sets `runtime_error` / `runtime_known: false` instead of falsely claiming healthy enforcement).
+  - Returns catalog entries with both `configured` (from `vpn-director.json`) and live runtime enforcement status (`active`, `layer1_ok`, `layer2_active`, `layer2_routes`, `ipv6_enabled`, `prefixes`, `last_error`).
 - `POST /api/vpn-only`:
-  Request body: `{"service": "anthropic", "enabled": true}` (atomic per-service toggle so concurrent toggles of future services never race).
-  - Validates `service` against known catalog (`400` on unknown/empty).
-  - Takes `OpMutex` (`lockLongOp` with `applyDeadline`).
-  - Updates `vpn-director.json` via `Config.UpdateVPNConfig`, then runs `deps.VPN.ApplyVPNOnly()`.
-  - Uses `writeSaveApplyResult` (`200 {"ok": true}`, or `500 {"error": ..., "saved": true}` if only apply failed).
+  - Body: `{"service": "anthropic", "enabled": true|false}`.
+  - Validates `service` against catalog (`400` on unknown/empty).
+  - Holds `OpMutex` (`lockLongOp` with `applyDeadline`), mutates via `SetVPNOnlyService`, applies via `ApplyVPNOnly()`, answers with `writeSaveApplyResult` (`200 {"ok": true}`, `500 {"error": ..., "saved": true}` on apply error, `503` on lock busy).
 
-#### Web UI (`web/src/`)
-- New card **"VPN-Only Services (Block Direct WAN)"** in `SettingsTab.vue` (placed above Version/Configuration, matching "settings" mental model; kept clean so adding OpenAI/Gemini later is just another row from `GET /api/vpn-only`):
+#### Web UI (`web/src/components/SettingsTab.vue`)
+- Add **"VPN-Only Services (Block Direct WAN)"** card above Version/Configuration:
   ```
-  ┌──────────────────────────────────────────────────────────┐
-  │ VPN-Only Services (Block Direct WAN)                     │
-  │                                                          │
-  │  Anthropic (AS399358)                        [ Enabled ] │
-  │  3 IPv4 prefixes · RIPEstat · updated 2026-12-02 03:00   │
-  │  153.61.208.0/20, 153.61.224.0/22, 160.79.104.0/21       │
-  └──────────────────────────────────────────────────────────┘
+  ┌────────────────────────────────────────────────────────────────┐
+  │ VPN-Only Services (Block Direct WAN)                           │
+  │                                                                │
+  │  Anthropic (AS399358)                      [ Active ] [Toggle] │
+  │  Filter: ok · Main routes: 3 · IPv4 only                       │
+  │  153.61.0.0/16, 160.79.104.0/21, 216.73.216.0/22               │
+  │  ⚠ Router IPv6 is enabled and is not blocked                   │
+  │  ℹ Existing direct connections persist until apps reconnect    │
+  └────────────────────────────────────────────────────────────────┘
   ```
-- Clicking the toggle calls `POST /api/vpn-only`, shows a loading indicator while applying, reloads `GET /api/vpn-only`, and shows an error alert if save/apply fails (refreshing state if `saved: true`, matching `ExclusionsTab.vue`).
+- Displays real enforcement state badge (`Active` / `Degraded` / `Off` / `Config only — apply failed`), shows the IPv6 warning banner whenever `ipv6_enabled` is true, and displays a concise note after enabling that existing direct flows persist until applications reconnect.
 
 #### Telegram Bot (`server/internal/handler/`, `server/internal/bot/`)
-- New command **`/vpnonly`** (registered in `RegisterCommands()` as `"Block direct WAN to VPN-only services"`, added to `/start` help text in `misc.go`, wired in `bot.go` and `router.go`).
-- Handler `VPNOnlyHandler` (`server/internal/handler/vpnonly.go`):
-  - `/vpnonly` (no args): displays each known service with status (`✅` / `⬜`), ASN, cached prefix count & source (if enabled/cached), and inline toggle buttons using explicit target callbacks `vpnonly:set:<id>:on` / `vpnonly:set:<id>:off` (idempotent on double-tap).
-  - `/vpnonly <service> on|off`: direct CLI-style shortcut that applies immediately and replies with updated status.
-  - On toggle: updates `vpn-director.json` under config lock (`UpdateVPNConfig`), runs `deps.VPN.ApplyVPNOnly()`, and updates the message (or shows save/apply error clearly).
-  - Calling `/vpnonly` clears active stateful prompts (`wizard`, `clients`, `exclude`, `subs`), matching `/clients` and `/exclude`.
+- New command **`/vpnonly`** (`VPNOnlyHandler`, registered in `RegisterCommands()` as `"Block direct WAN to VPN-only services"`, added to `/start` help in `misc.go`, routed in `router.go` clearing active stateful prompts in `wizard`/`clients`/`exclude`/`subs`).
+- `/vpnonly` (no args): queries config + `VPNOnlyStatus()` and displays real enforcement status per service (`✅ Active` / `⚠️ Degraded` / `⬜ Off`), IPv6 warning if enabled, active prefix count, and explicit-target inline buttons (`vpnonly:set:<id>:on` / `vpnonly:set:<id>:off` — idempotent on double-tap).
+- `/vpnonly <service> on|off`: direct shortcut.
+- On toggle: updates config under lock (`SetVPNOnlyService`), calls `deps.VPN.ApplyVPNOnly()`, refreshes live status, and updates the message (including the reconnect hint on enable, or clear save/apply error).
+- `/stop` (`handler/status.go`): when `vpn_only` has enabled services, appends a line noting that the VPN-only direct-WAN block remains active and can be turned off via `/vpnonly`.
 
 ---
 
-## 6. Testing Strategy
+## 6. Left Open (Known Limitations)
 
-- **Router Bats unit & integration tests (`router/test/`):**
-  - ASN prefix parser & anti-brick validator (valid RIPEstat JSON, valid ipverse text, IPv6 skipped, malformed lines, `/0` and `/15` refused, RFC1918/loopback/bogon overlap refused, total address cap refused, sub-prefix collapsing with built-in baseline).
-  - Source fallback order (RIPEstat -> ipverse GitHub -> ipverse jsDelivr -> cache -> built-in baseline; down-host skip).
-  - `vpnonly_apply` / `vpnonly_stop` on both `VPD_PLATFORM=merlin` and `VPD_PLATFORM=keenetic`: atomic ipset swap, atomic `filter` chain swap, `FORWARD`/`OUTPUT` pos 1 jumps, `-o <vpn_iface>` allowlist (excluding WAN/LAN/`main`), `REJECT` fallback to `DROP`, Layer 2 `ip route prohibit` + `route_max` cap + stale route pruning.
-  - `stop` persistence: full `vpn-director.sh stop` preserves `vpn_only` rules, routes, and `filter.rules`; `stop vpn-only` removes them.
-  - `fwsnap.sh` + `fwsnap-restore.sh filter`: restores even when `VPD_STOPPED_FILE` exists, skips when jumps+chain already intact, rejects untrusted directory/symlink.
-  - `cmd_ensure_routes`: self-heals missing `vpn_only` routes even when `VPD_STOPPED_FILE` exists, without clearing `VPD_STOPPED_FILE`.
-  - `configure.sh`: preserves `vpn_only` section across wizard regeneration.
+Documented explicitly here and in `.claude/rules/` / `README`:
+
+1. **IPv6:** Not routed or blocked by VPN Director. On routers with IPv6 enabled (`platform_ipv6_enabled=1`), hosts with AAAA records (such as `claude.ai` → `2607:6bc0::10`) can still connect over ISP IPv6. VPN Director surfaces a persistent warning in `status`, Web UI, and `/vpnonly` whenever router IPv6 is enabled.
+2. **Pre-Entware reboot window:** Between WAN coming up after a router reboot and Entware (`/opt`) mounting + `S99vpn-director start` running, neither `filter` rules nor `proto 199` routes exist yet.
+3. **Firewall-rebuild window outside `table main`:** On Keenetic LTE backup (`table 4096`), Keenetic user connection policies (`table 4097`), and Merlin Dual-WAN tables, packets bypass `table main` (Layer 2), leaving the brief milliseconds-to-second window during firmware firewall rebuilds before `fwsnap-restore.sh filter` restores Layer 1. On Asuswrt-Merlin, `iptables 1.4.15` has no xtables lock, so concurrent firmware writes to `filter` during `firewall-start` are mitigated by the queued `apply` and minute check.
+4. **Already-established direct connections at enable time:** Long-lived TCP/HTTP2 connections already bound to hardware/software fast path (`fcache` on Merlin, `fastnat` on Keenetic) before enabling `vpn_only` can continue until they close or conntrack expires. Web UI and `/vpnonly` advise reconnecting apps after enabling.
+5. **Domains outside Anthropic's IP ranges:** Static asset / updater hosts on shared clouds (`a-cdn.anthropic.com`, `downloads.claude.ai` on GCP) and Bedrock/Vertex endpoints are outside `153.61.0.0/16`, `160.79.104.0/21`, `216.73.216.0/22`.
+6. **Disable micro-race:** A firmware firewall rebuild whose `fwsnap-restore.sh filter` reads `filter.rules` in the instant before `vpnonly_stop` removes it can briefly restore `VPD_VPN_ONLY`; running `apply` or `stop vpn-only` again removes it cleanly.
+7. **Uninstall / downgrade:** `README.md` and `README.ru.md` must instruct running `vpn-director.sh stop vpn-only` before downgrading or uninstalling so `proto 199` routes and `VPD_VPN_ONLY` do not outlive removal.
+
+---
+
+## 7. Testing Strategy
+
+- **Router Bats tests (`router/test/`):**
+  - Static catalog loading (`vpnonly-services.json`), unknown service `WARN` & ignore, `route_max` validation fallback (never aborting Xray/TD).
+  - Explicit-disable-only behavior (missing `vpn_only` key with active `vpn_only.state` preserves live block + `WARN`; explicit `{"services": []}` tears down cleanly).
+  - Layer 1 & Layer 2 on both `VPD_PLATFORM=merlin` and `VPD_PLATFORM=keenetic`: atomic ipset swap, atomic `filter FORWARD`/`OUTPUT` pos 1 swap, wildcard `-o` patterns (`wgc+`/`tun1+` vs `ovpn_br+`/`nwg+`) + `tunnel_director.interfaces`, `REJECT` → `DROP` fallback, IPv6 warning.
+  - Layer 2 safety guards: skips Layer 2 when `main` default route is a VPN interface; skips prefix with foreign static route (no `replace` clobber); prunes stale `proto 199` routes; respects `route_max: 0`; Merlin `ovpncN`/`wgcN` `proto 199` cleanup.
+  - Config-independent `stop vpn-only` (works with missing/corrupt `vpn-director.json`).
+  - Persistence across full `stop`, `S99 stop` (`cron remove`), `fwsnap-restore.sh filter` (with `VPD_STOPPED_FILE` set, verifying pos 1 check and `trusted` check), and `cmd_ensure_routes` (both Layer 1 and Layer 2 self-healing with `VPD_STOPPED_FILE` set, not blocked by `UNLESS_STOPPED`).
+  - `apply vpn-only` skips `_ipset_boot_wait` and does not escalate to `COMPONENT=all`; full `apply`/`update` runs `vpnonly_apply` before boot wait and before country ipsets, soft-failing runtime Layer 1 errors.
+  - `status`, `status vpn-only`, and `status vpn-only --json` outputs.
+  - `configure.sh` preserves `vpn_only`.
 - **Go unit tests (`server/`):**
-  - `vpnconfig`: catalog, JSON round-trip/omitempty, toggle idempotency, metadata/cidrs loading.
-  - `service`: `ApplyVPNOnly` command invocation.
-  - `webapi`: `GET /api/vpn-only` and `POST /api/vpn-only` (success, invalid service 400, apply failure 500 with `saved: true`, lock busy 503).
-  - `handler` & `bot`: `/vpnonly` command, args, inline callback `vpnonly:set:...`, idempotent double-tap, routing, `/start` help & `RegisterCommands`.
-- **Web UI build verification:** `make build-webui` (TypeScript + Vite build).
+  - `vpnconfig`: catalog parity with `router/opt/vpn-director/lib/vpnonly-services.json`, JSON round-trip, `SetVPNOnlyService` explicit `{"services": []}` (never omitting once disabled), old-struct round-trip compatibility note.
+  - `vpnonlydrift`: ARIN RDAP (`cidr0_cidrs` + start/end fallback) and RIPEstat parsers, `net/netip` supernet containment, bogon/`< /12` filtering, source failure preservation.
+  - `notifications`: `ObserveVPNOnlyDrift` state transitions, deduplication, persistence across reload, clear message.
+  - `watchd`: drift runner only active when services enabled, disabled in `--dev`.
+  - `service`: `ApplyVPNOnly` and `VPNOnlyStatus` invocations + `devmode` mocks.
+  - `webapi`: `GET /api/vpn-only` (live status + fallback on shell error), `POST /api/vpn-only` (200, 400 invalid service, 500 `saved: true`, 503 busy), `updateAndApplyWith`.
+  - `handler` & `bot`: `/vpnonly` command, `on`/`off` args, `vpnonly:set:...` callbacks, idempotent double-tap, `/stop` notice, `/start` help, `RegisterCommands`.
+- **Web UI build verification:** `make build-webui`.
 
 ---
 
-## 7. What's Left to the Builder
+## 8. What's Left to the Builder
 
-- Exact awk implementation for bogon/overlap detection and supernet sub-prefix collapsing (must stay POSIX BusyBox 1.25 compatible, no `^` operator, no leading-zero octal issues).
-- Exact format of `/tmp/vpn-director/vpn_only_routes` (e.g., whether to record `route_proto` in a header or separate file so `cmd_ensure_routes` needs no `jq`).
-- Exact helper factoring between `lib/ipset.sh` and `lib/vpnonly.sh` (e.g., sourcing `_zone_parse` / `_zone_count` from `ipset.sh` vs shared helper).
-- Exact CSS/markup styling of the `VPN-Only Services` card in `SettingsTab.vue` matching existing `.card`, `.kv`, `.badge`, `.btn` classes in `web/src/style.css`.
-- Updating `.claude/rules/` documentation (`packet-flow.md`, `webui.md`, `telegram-bot.md`, `CLAUDE.md`) to reflect the new module, API endpoints, and bot command.
+- Exact `/tmp/vpn-director/vpn_only.state` line/key format (simple `KEY=VALUE` or JSON — must be readable by `cmd_ensure_routes` without `jq`).
+- Exact helper factoring for `_vpnonly_swap_chain` (either inside `lib/vpnonly.sh` or generalized in `lib/firewall.sh`).
+- Exact CSS/markup of the `VPN-Only Services` card in `SettingsTab.vue` matching existing `.card`, `.kv`, `.badge`, `.btn` classes in `web/src/style.css`.
+- Exact ARIN RDAP `startAddress`/`endAddress` to CIDR fallback helper in `server/internal/vpnonlydrift/`.
+- Updating `CLAUDE.md`, `README.md`, `README.ru.md`, and `.claude/rules/` (`packet-flow.md`, `webui.md`, `telegram-bot.md`, `watchd.md`) to document the new module, API, bot command, drift monitor, and downgrade/uninstall note.
