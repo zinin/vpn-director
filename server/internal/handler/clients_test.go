@@ -286,6 +286,31 @@ func TestClientsHandler_HandleRemoveYes_Tunnel(t *testing.T) {
 	}
 }
 
+func TestClientsHandler_HandleRemove_ClearsSelfControl(t *testing.T) {
+	sender := &mockSenderClients{}
+	cfg := &vpnconfig.VPNDirectorConfig{
+		SelfControlClients: []string{"192.168.50.10", "192.168.50.20"},
+		Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.10/32", "192.168.50.20"}},
+	}
+	config := &mockConfigClients{vpnConfig: cfg}
+	vpn := &mockVPNClients{}
+	deps := &Deps{Sender: sender, Config: config, VPN: vpn}
+	h := NewClientsHandler(deps)
+
+	cb := &tgbotapi.CallbackQuery{
+		Data:    "clients:rm_yes:192.168.50.10/32",
+		Message: &tgbotapi.Message{MessageID: 42, Chat: &tgbotapi.Chat{ID: 100}},
+	}
+	h.HandleCallback(cb)
+
+	if config.savedConfig == nil {
+		t.Fatal("expected config to be saved")
+	}
+	if len(config.savedConfig.SelfControlClients) != 1 || config.savedConfig.SelfControlClients[0] != "192.168.50.20" {
+		t.Errorf("expected self_control_clients=[192.168.50.20], got %v", config.savedConfig.SelfControlClients)
+	}
+}
+
 func TestClientsHandler_HandleAdd_SetsState(t *testing.T) {
 	sender := &mockSenderClients{}
 	config := &mockConfigClients{

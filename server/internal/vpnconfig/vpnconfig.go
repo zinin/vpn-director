@@ -130,7 +130,8 @@ type VPNDirectorConfig struct {
 	DataDir        string                 `json:"data_dir"`
 	WebUI          WebUIConfig            `json:"webui,omitempty"`
 	Monitor        *MonitorConfig         `json:"monitor,omitempty"`
-	PausedClients  []string               `json:"paused_clients,omitempty"`
+	PausedClients      []string               `json:"paused_clients,omitempty"`
+	SelfControlClients []string               `json:"self_control_clients,omitempty"`
 	TunnelDirector TunnelDirectorConfig   `json:"tunnel_director"`
 	Xray           XrayConfig             `json:"xray"`
 	Advanced       map[string]interface{} `json:"advanced,omitempty"`
@@ -296,9 +297,10 @@ func RecordedIndex(a *ActiveServer, servers []Server) int {
 
 // ClientInfo represents a VPN client with its route and pause status.
 type ClientInfo struct {
-	IP     string `json:"ip"`
-	Route  string `json:"route"`
-	Paused bool   `json:"paused"`
+	IP          string `json:"ip"`
+	Route       string `json:"route"`
+	Paused      bool   `json:"paused"`
+	SelfControl bool   `json:"self_control"`
 }
 
 // PlatformInfo is the document `vpn-director.sh platform` prints (spec 5.3):
@@ -414,10 +416,12 @@ func CollectClients(cfg *VPNDirectorConfig) []ClientInfo {
 	var clients []ClientInfo
 
 	for _, ip := range cfg.Xray.Clients {
+		_, singleHost := IsSingleHostIPv4(ip)
 		clients = append(clients, ClientInfo{
-			IP:     ip,
-			Route:  "xray",
-			Paused: paused[ip],
+			IP:          ip,
+			Route:       "xray",
+			Paused:      paused[ip],
+			SelfControl: singleHost && HasSelfControl(cfg, ip),
 		})
 	}
 
@@ -431,10 +435,12 @@ func CollectClients(cfg *VPNDirectorConfig) []ClientInfo {
 	for _, name := range tunnelNames {
 		tunnel := cfg.TunnelDirector.Tunnels[name]
 		for _, ip := range tunnel.Clients {
+			_, singleHost := IsSingleHostIPv4(ip)
 			clients = append(clients, ClientInfo{
-				IP:     ip,
-				Route:  name,
-				Paused: paused[ip],
+				IP:          ip,
+				Route:       name,
+				Paused:      paused[ip],
+				SelfControl: name != "main" && singleHost && HasSelfControl(cfg, ip),
 			})
 		}
 	}
