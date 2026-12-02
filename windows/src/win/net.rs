@@ -36,7 +36,8 @@ pub fn default_ipv4_gateway() -> Option<Ipv4Addr> {
 
     let rows = unsafe {
         let count = (*raw_table).NumEntries as usize;
-        std::slice::from_raw_parts((*raw_table).Table.as_ptr(), count)
+        let first = ptr::addr_of!((*raw_table).Table).cast::<MIB_IPFORWARD_ROW2>();
+        std::slice::from_raw_parts(first, count)
     };
 
     let mut candidates = Vec::new();

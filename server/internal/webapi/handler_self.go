@@ -205,12 +205,13 @@ func isGloballyStopped(deps *Deps) bool {
 }
 
 type resolvedSelfClient struct {
-	route             string
-	effectiveRoute    string
-	paused            bool
-	failover          bool
-	committedFailover bool
-	stored            []string
+	route                string
+	effectiveRoute       string
+	paused               bool
+	failover             bool
+	committedFailover    bool
+	onlyOnFailoverTunnel bool
+	stored               []string
 }
 
 // resolveSelfClient checks whether callerIP is opted in via self_control_clients
@@ -263,6 +264,8 @@ func resolveSelfClient(cfg *vpnconfig.VPNDirectorConfig, callerIP string) (resol
 		res.effectiveRoute = fo.Tunnel
 		res.failover = true
 		res.committedFailover = fo.Committed || !seenRoute["xray"]
+		allRoutes := vpnconfig.ClientRoutes(cfg, callerIP)
+		res.onlyOnFailoverTunnel = len(allRoutes) == 1 && allRoutes[0] == fo.Tunnel
 	}
 
 	return res, true
@@ -276,20 +279,25 @@ func buildSelfRoutes(cfg *vpnconfig.VPNDirectorConfig, client resolvedSelfClient
 	}}
 	seen := map[string]bool{"xray": true}
 
-	if !degraded {
-		for _, t := range info.Tunnels {
-			if t.ID == "" || t.ID == "main" || seen[t.ID] {
-				continue
-			}
-			seen[t.ID] = true
-			routes = append(routes, selfRouteInfo{
-				ID:          t.ID,
-				Type:        t.Type,
-				Connected:   t.Connected,
-				Description: t.Description,
-			})
+	// Always include tunnels reported by platform (preserving real Connected status
+	// for interface tunnels such as awg1 even when firmware RCI is silent).
+	for _, t := range info.Tunnels {
+		if t.ID == "" || t.ID == "main" || seen[t.ID] {
+			continue
 		}
-	} else if cfg != nil {
+		seen[t.ID] = true
+		routes = append(routes, selfRouteInfo{
+			ID:          t.ID,
+			Type:        t.Type,
+			Connected:   t.Connected,
+			Description: t.Description,
+		})
+	}
+
+	// When platform failed or firmware tunnels are absent (e.g. KeeneticOS silent
+	// RCI), fall back to configured tunnels as Connected: true to avoid false
+	// "traffic blocked" alerts and missing menu entries.
+	if degraded && cfg != nil {
 		names := make([]string, 0, len(cfg.TunnelDirector.Tunnels))
 		for name := range cfg.TunnelDirector.Tunnels {
 			if name == "" || name == "main" || seen[name] {
@@ -380,7 +388,7 @@ func handleSelfStatus(deps *Deps) http.HandlerFunc {
 		forceRefresh := r.URL.Query().Get("refresh") == "1"
 		extendWriteDeadline(w, statusDeadline)
 		info, platErr := selfPlatformCache(deps).Get(forceRefresh, deps.VPN.Platform)
-		degraded := platErr != nil
+		degraded := platErr != nil || !info.HasFirmwareTunnels()
 
 		stopped := isGloballyStopped(deps)
 		jsonOK(w, selfStatusResponse{
@@ -519,7 +527,7 @@ func handleSelfRoute(deps *Deps) http.HandlerFunc {
 			jsonError(w, http.StatusBadRequest, "invalid route: must be xray or a VPN tunnel")
 			return
 		}
-		if !checkClientRoute(w, deps, callerIP, req.Route) {
+		if !checkClientRouteOpts(w, deps, callerIP, req.Route, deps.DevMode && callerIP == "127.0.0.1") {
 			return
 		}
 
@@ -542,7 +550,7 @@ func handleSelfRoute(deps *Deps) http.HandlerFunc {
 				if req.Route == "xray" {
 					return errSelfNoChange
 				}
-				if req.Route == client.effectiveRoute {
+				if req.Route == client.effectiveRoute && client.onlyOnFailoverTunnel {
 					vpnconfig.DetachFailoverClient(cfg, callerIP)
 					skipApply = true
 					return nil
@@ -566,6 +574,9 @@ func handleSelfRoute(deps *Deps) http.HandlerFunc {
 				return
 			}
 		}
+		// Refresh cached tunnel connectivity after a route change so the next
+		// GET /api/self reflects live tunnel state immediately.
+		_, _ = selfPlatformCache(deps).Get(true, deps.VPN.Platform)
 		writeSelfResult(w, nil)
 	}
 }

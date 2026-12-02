@@ -17,12 +17,13 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, TrackPopupMenuEx, TranslateMessage, GWLP_USERDATA, MF_BYCOMMAND,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, TPM_BOTTOMALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetLastActivePopup, GetMessageW,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenuEx,
+    TranslateMessage, GWLP_USERDATA, MF_BYCOMMAND, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MSG, PBT_APMRESUMEAUTOMATIC, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 use crate::i18n::{strings, LanguagePref};
@@ -154,7 +155,12 @@ fn set_tray_icon(hwnd: HWND, icons: &TrayIcons, menu: &MenuModel, add: bool) {
     copy_tooltip(&mut nid.szTip, &menu.tooltip);
     let action = if add { NIM_ADD } else { NIM_MODIFY };
     unsafe {
-        Shell_NotifyIconW(action, &nid);
+        let ok = Shell_NotifyIconW(action, &nid);
+        // Recover from an Explorer login race where the initial NIM_ADD failed
+        // after TaskbarCreated had already fired.
+        if !add && ok == 0 {
+            Shell_NotifyIconW(NIM_ADD, &nid);
+        }
     }
 }
 
@@ -169,7 +175,16 @@ fn remove_tray_icon(hwnd: HWND) {
 }
 
 fn show_context_menu(hwnd: HWND, app: &TrayApp) {
-    if app.menu_open.get() || app.dialog_open.get() {
+    if app.menu_open.get() {
+        return;
+    }
+    if app.dialog_open.get() {
+        unsafe {
+            let popup = GetLastActivePopup(hwnd);
+            if !popup.is_null() {
+                SetForegroundWindow(popup);
+            }
+        }
         return;
     }
     let Some(snap) = app.snapshot() else {
@@ -200,10 +215,10 @@ fn show_context_menu(hwnd: HWND, app: &TrayApp) {
         // Status header (disabled info row).
         let header_w = to_wide(&menu.header);
         AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, header_w.as_ptr());
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
 
         // Primary VPN toggle.
         if let Some(ref label) = menu.toggle_label {
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
             let label_w = to_wide(label);
             let flags = MF_STRING | if menu.toggle_enabled { 0 } else { MF_GRAYED };
             AppendMenuW(hmenu, flags, CMD_TOGGLE as usize, label_w.as_ptr());
@@ -353,6 +368,7 @@ fn dispatch_menu_command(
                         sha256: mismatch.actual.clone(),
                     });
                 }
+                drain_mutation_errors(hwnd, app);
             }
         }
         CMD_REFRESH => {
@@ -372,6 +388,7 @@ fn dispatch_menu_command(
             if let Some(addr) = chosen {
                 app.send_cmd(WorkerCommand::SetRouterAddr(addr));
             }
+            drain_mutation_errors(hwnd, app);
         }
         CMD_LANG_AUTO => app.send_cmd(WorkerCommand::SetLanguage(LanguagePref::Auto)),
         CMD_LANG_RU => app.send_cmd(WorkerCommand::SetLanguage(LanguagePref::Ru)),
@@ -394,6 +411,7 @@ fn dispatch_menu_command(
                         if ok {
                             app.send_cmd(WorkerCommand::SetRoute(target));
                         }
+                        drain_mutation_errors(hwnd, app);
                     }
                 }
             }

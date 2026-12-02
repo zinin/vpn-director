@@ -7,8 +7,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DialogBoxIndirectParamW, EndDialog, GetDlgItem, GetDlgItemTextW, GetWindowLongPtrW,
     MessageBoxW, SendMessageW, SetDlgItemTextW, SetWindowLongPtrW, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
     DLGTEMPLATE, DS_CENTER, DS_MODALFRAME, DS_SETFONT, ES_AUTOHSCROLL, GWLP_USERDATA, IDCANCEL,
-    IDOK, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, WM_COMMAND,
-    WM_INITDIALOG, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    IDOK, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    MB_YESNO, WM_COMMAND, WM_INITDIALOG, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::config::parse_router_addr;
@@ -295,7 +296,7 @@ pub fn confirm_down_tunnel(parent: HWND, route_id: &str, strings: &Strings) -> b
             parent,
             body_w.as_ptr(),
             title_w.as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
         )
     };
     res == IDYES
@@ -324,7 +325,7 @@ pub fn confirm_cert_change(
             parent,
             body_w.as_ptr(),
             title_w.as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
         )
     };
     res == IDYES
@@ -338,7 +339,7 @@ pub fn show_error_box(parent: HWND, message: &str, strings: &Strings) {
             parent,
             body_w.as_ptr(),
             title_w.as_ptr(),
-            MB_OK | MB_ICONERROR,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
         );
     }
 }

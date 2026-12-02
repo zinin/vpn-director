@@ -112,10 +112,14 @@ func handleAddClient(deps *Deps) http.HandlerFunc {
 // client would be on no route at all. It writes the error response itself and
 // returns false when the handler must stop.
 func checkClientRoute(w http.ResponseWriter, deps *Deps, ip, route string) bool {
+	return checkClientRouteOpts(w, deps, ip, route, false)
+}
+
+func checkClientRouteOpts(w http.ResponseWriter, deps *Deps, ip, route string, allowDevLoopback bool) bool {
 	if route == "xray" {
 		return true
 	}
-	if !vpnconfig.TDCarries(ip) {
+	if !vpnconfig.TDCarries(ip) && !(allowDevLoopback && ip == "127.0.0.1") {
 		jsonError(w, http.StatusBadRequest,
 			"invalid route: Tunnel Director routes private IPv4 addresses and networks only (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16); this client can go on xray")
 		return false

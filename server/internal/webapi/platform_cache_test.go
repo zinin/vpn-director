@@ -121,3 +121,58 @@ func TestPlatformCache_TTLSingleflightAndForce(t *testing.T) {
 		t.Fatalf("expected calls=4 after retry, got %d", got)
 	}
 }
+
+func TestPlatformCache_PanicInFetchDoesNotDeadlockWaiters(t *testing.T) {
+	c := newPlatformCache(20 * time.Second)
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	leaderDone := make(chan any, 1)
+	go func() {
+		defer func() {
+			leaderDone <- recover()
+		}()
+		_, _ = c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+			close(started)
+			<-release
+			panic("boom")
+		})
+	}()
+
+	<-started
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+			return vpnconfig.PlatformInfo{}, nil
+		})
+		waiterDone <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+
+	select {
+	case r := <-leaderDone:
+		if r != "boom" {
+			t.Fatalf("expected panic 'boom', got %v", r)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("leader hung")
+	}
+
+	select {
+	case err := <-waiterDone:
+		if err == nil {
+			t.Fatalf("expected non-nil error for waiter after leader panic")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter deadlocked after panic in fetch")
+	}
+
+	// Subsequent call recovers cleanly.
+	info, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+		return vpnconfig.PlatformInfo{Platform: "merlin"}, nil
+	})
+	if err != nil || info.Platform != "merlin" {
+		t.Fatalf("post-panic Get: info=%+v err=%v", info, err)
+	}
+}

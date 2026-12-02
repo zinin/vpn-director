@@ -3,6 +3,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,15 @@ impl RouterTarget {
             Scheme::Http => "http",
         };
         format!("{prefix}://{}:{}", self.host, self.port)
+    }
+
+    /// Canonical persistence string: `host:port` for HTTPS (the default scheme),
+    /// or `http://host:port` when plain HTTP was explicitly chosen.
+    pub fn canonical_config_str(&self) -> String {
+        match self.scheme {
+            Scheme::Https => self.authority(),
+            Scheme::Http => self.display_url(),
+        }
     }
 }
 
@@ -103,10 +114,10 @@ pub fn parse_router_addr(input: &str) -> Result<RouterTarget, ConfigError> {
         return Err(ConfigError("invalid characters in router address".into()));
     }
 
-    let (scheme, rest) = if let Some(s) = trimmed.strip_prefix("https://") {
-        (Scheme::Https, s)
-    } else if let Some(s) = trimmed.strip_prefix("http://") {
-        (Scheme::Http, s)
+    let (scheme, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        (Scheme::Https, &trimmed[8..])
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        (Scheme::Http, &trimmed[7..])
     } else if trimmed.contains("://") {
         return Err(ConfigError("unsupported URL scheme".into()));
     } else {
@@ -271,21 +282,29 @@ pub fn save_user_config_atomic(path: &Path, cfg: &UserConfig) -> io::Result<()> 
         return Err(err);
     }
 
-    if let Err(rename_err) = fs::rename(&tmp_path, path) {
-        // On Windows, fs::rename may fail if target exists; fall back to remove + rename.
-        if cfg!(windows) && path.exists() {
-            let _ = fs::remove_file(path);
-            if let Err(err) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
+    // std::fs::rename uses MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows,
+    // so never unlink the destination first (which risks losing config.json on
+    // a transient AV/indexer lock). Retry briefly on PermissionDenied instead.
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == io::ErrorKind::PermissionDenied
+                    && attempt < 2 =>
+            {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(15));
             }
-            return Ok(());
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
         }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(rename_err);
     }
-
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
 #[cfg(test)]
@@ -333,6 +352,22 @@ mod tests {
             RouterTarget {
                 scheme: Scheme::Https,
                 host: "router.local".into(),
+                port: 8444,
+            }
+        );
+        assert_eq!(
+            parse_router_addr("HTTPS://192.168.50.1:8444/").unwrap(),
+            RouterTarget {
+                scheme: Scheme::Https,
+                host: "192.168.50.1".into(),
+                port: 8444,
+            }
+        );
+        assert_eq!(
+            parse_router_addr("HTTP://127.0.0.1:8444").unwrap(),
+            RouterTarget {
+                scheme: Scheme::Http,
+                host: "127.0.0.1".into(),
                 port: 8444,
             }
         );

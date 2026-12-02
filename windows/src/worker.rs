@@ -281,8 +281,19 @@ impl<B: Backend> WorkerRuntime<B> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             self.user.router = None;
-            self.user.cert_host = None;
-            self.user.cert_sha256 = None;
+            let machine = load_machine_config(&self.cfg.machine_config_path);
+            let gw = (self.cfg.gateway_fn)();
+            let new_auth = resolve_effective(&machine, &self.user, gw)
+                .target
+                .map(|t| t.authority());
+            let pin_still_matches = match (self.user.cert_host.as_deref(), new_auth.as_deref()) {
+                (Some(h), Some(a)) => h.eq_ignore_ascii_case(a),
+                _ => false,
+            };
+            if !pin_still_matches {
+                self.user.cert_host = None;
+                self.user.cert_sha256 = None;
+            }
             self.persist_user_config();
             self.poll(true, false);
             return;
@@ -300,7 +311,7 @@ impl<B: Backend> WorkerRuntime<B> {
                     self.user.cert_host = None;
                     self.user.cert_sha256 = None;
                 }
-                self.user.router = Some(trimmed.to_string());
+                self.user.router = Some(target.canonical_config_str());
                 self.persist_user_config();
                 self.poll(true, false);
             }
@@ -978,6 +989,92 @@ mod tests {
         assert_eq!(snap.lang_pref, LanguagePref::Ru);
         assert_eq!(snap.menu.toggle_label.as_deref(), Some("Выключить VPN"));
         assert_eq!(load_user_config(&user_path).language, LanguagePref::Ru);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_empty_router_dialog_preserves_pin_and_canonicalizes_saved_addr() {
+        let dir = tempdir().unwrap();
+        let machine_path = dir.path().join("machine.json");
+        let user_path = dir.path().join("user.json");
+        let log_path = dir.path().join("tray.log");
+
+        let fp_gw = "cc".repeat(32);
+        save_user_config_atomic(
+            &user_path,
+            &UserConfig {
+                router: None,
+                cert_host: Some("192.168.50.1:8444".into()),
+                cert_sha256: Some(fp_gw.clone()),
+                language: LanguagePref::Auto,
+            },
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let backend = Arc::new(MockBackend::new(vec![
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+        ]));
+
+        let handle = WorkerHandle::spawn(
+            backend,
+            WorkerConfig {
+                machine_config_path: machine_path,
+                user_config_path: user_path.clone(),
+                os_lang: Lang::En,
+                poll_interval: Duration::from_secs(60),
+                logger: Logger::new(log_path),
+                gateway_fn: Arc::new(|| Some(Ipv4Addr::new(192, 168, 50, 1))),
+                on_event: Arc::new(move |ev| {
+                    let _ = tx.send(ev);
+                }),
+            },
+        );
+
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+
+        // Clicking OK on an already-blank router dialog must NOT wipe the matching TOFU pin.
+        assert!(handle.send(WorkerCommand::SetRouterAddr("".into())));
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+        let saved = load_user_config(&user_path);
+        assert_eq!(saved.cert_host.as_deref(), Some("192.168.50.1:8444"));
+        assert_eq!(saved.cert_sha256.as_deref(), Some(fp_gw.as_str()));
+
+        // HTTPS input is persisted in canonical authority form (host:port).
+        assert!(handle.send(WorkerCommand::SetRouterAddr(
+            "HTTPS://10.0.0.2:8444/".into()
+        )));
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+        assert_eq!(
+            load_user_config(&user_path).router.as_deref(),
+            Some("10.0.0.2:8444")
+        );
+
+        // HTTP input keeps its explicit http:// scheme.
+        assert!(handle.send(WorkerCommand::SetRouterAddr(
+            "HTTP://127.0.0.1:8444/".into()
+        )));
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+        assert_eq!(
+            load_user_config(&user_path).router.as_deref(),
+            Some("http://127.0.0.1:8444")
+        );
+
         handle.shutdown();
     }
 }

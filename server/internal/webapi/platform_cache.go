@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"errors"
 	"sync"
 	"time"
 
@@ -59,6 +60,20 @@ func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, er
 	c.inflight = call
 	c.mu.Unlock()
 
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		c.mu.Lock()
+		call.err = errors.New("platform fetch panicked")
+		if c.inflight == call {
+			c.inflight = nil
+		}
+		close(call.done)
+		c.mu.Unlock()
+	}()
+
 	info, err := fetch()
 
 	c.mu.Lock()
@@ -72,6 +87,7 @@ func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, er
 	if c.inflight == call {
 		c.inflight = nil
 	}
+	completed = true
 	close(call.done)
 	c.mu.Unlock()
 

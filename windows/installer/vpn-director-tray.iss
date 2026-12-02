@@ -132,9 +132,15 @@ end;
 
 procedure StopRunningInstances();
 var
+  TaskkillPath: String;
   ResultCode: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM vpn-director-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  TaskkillPath := ExpandConstant('{sys}\taskkill.exe');
+  // Ask tray instances to close gracefully (WM_CLOSE -> NIM_DELETE removes tray icon cleanly).
+  Exec(TaskkillPath, '/IM vpn-director-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+  // Force-kill any remaining instances across all user sessions so file locks are released.
+  Exec(TaskkillPath, '/F /IM vpn-director-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure InitializeWizard;
@@ -176,10 +182,10 @@ begin
   Result := '';
 end;
 
-function InitializeUninstall(): Boolean;
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  StopRunningInstances();
-  Result := True;
+  if CurUninstallStep = usUninstall then
+    StopRunningInstances();
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

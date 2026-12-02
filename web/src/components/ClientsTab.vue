@@ -398,6 +398,7 @@ onMounted(async () => {
               <input
                 v-if="isSelfControlEligible(client)"
                 type="checkbox"
+                :aria-label="'Self-control for ' + client.ip"
                 :checked="!!client.self_control"
                 :disabled="!!actionLoading"
                 @change="toggleSelfControl(client, $event)"
