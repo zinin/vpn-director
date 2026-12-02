@@ -56,6 +56,21 @@ func TestRouter_UnknownAPIPathStillRequiresAuth(t *testing.T) {
 	}
 }
 
+func TestRouter_SelfRoutesBypassAuthMiddleware(t *testing.T) {
+	deps := newTestDeps(t)
+	router := NewRouter(deps, testStaticFS())
+
+	req := httptest.NewRequest("GET", "/api/self", nil)
+	req.RemoteAddr = "192.168.50.10:54321"
+	rec := httptest.NewRecorder()
+
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 from self handler (not 401 auth), got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestRouter_KnownAPIPathSurvivesFallback proves the catch-all "/api/" pattern
 // does not shadow the real routes: a registered path must still reach its
 // handler rather than the JSON 404.

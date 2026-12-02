@@ -208,9 +208,11 @@ func main() {
 		Watch:   watchClient,
 		Shadow:  shadowAuth,
 		JWT:     jwtSvc,
-		Version: Version,
-		Commit:  Commit,
-		OpMutex: &sync.Mutex{},
+		Version:       Version,
+		Commit:        Commit,
+		OpMutex:       &sync.Mutex{},
+		StoppedMarker: p.StoppedMarker,
+		DevMode:       *devFlag,
 	}
 
 	// Embedded SPA files

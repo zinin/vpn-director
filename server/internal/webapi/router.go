@@ -37,9 +37,13 @@ type Deps struct {
 	JWT          *auth.JWTService
 	Version      string
 	Commit       string
-	OpMutex      *sync.Mutex  // serializes mutating shell operations
-	ImportClient *http.Client // subscription downloads; nil means ssrf.NewClient
-	loginLimiter *rateLimiter // rate limiter for login endpoint
+	OpMutex       *sync.Mutex          // serializes mutating shell operations
+	ImportClient  *http.Client         // subscription downloads; nil means ssrf.NewClient
+	StoppedMarker string               // path to /tmp/vpn-director/stopped; empty disables check
+	DevMode       bool                 // allows 127.0.0.1 callers on /api/self/* in local dev mode
+	loginLimiter  *rateLimiter         // rate limiter for login endpoint
+	platformCache *platformCache       // 20s TTL + singleflight cache for /api/self
+	selfLimiter   *selfMutationLimiter // per-IP mutation rate limiter for /api/self/*
 }
 
 // NewRouter creates the top-level HTTP handler with all routes registered.
@@ -50,9 +54,19 @@ func NewRouter(deps *Deps, staticFS fs.FS, ctx ...context.Context) http.Handler 
 	mux := http.NewServeMux()
 
 	deps.loginLimiter = newRateLimiter(5, 1*time.Minute, 30*time.Second, ctx...)
+	if deps.platformCache == nil {
+		deps.platformCache = newPlatformCache(defaultPlatformCacheTTL)
+	}
+	if deps.selfLimiter == nil {
+		deps.selfLimiter = newSelfMutationLimiter(selfMutationLimit, selfMutationWindow)
+	}
 
 	// Public routes (no auth required).
 	mux.HandleFunc("POST /api/login", handleLogin(deps))
+	mux.HandleFunc("GET /api/self", handleSelfStatus(deps))
+	mux.HandleFunc("POST /api/self/pause", handleSelfPause(deps))
+	mux.HandleFunc("POST /api/self/resume", handleSelfResume(deps))
+	mux.HandleFunc("POST /api/self/route", handleSelfRoute(deps))
 
 	// Protected routes (require valid JWT).
 	protectedMux := http.NewServeMux()

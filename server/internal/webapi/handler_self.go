@@ -1,0 +1,571 @@
+package webapi
+
+import (
+	"encoding/json"
+	"errors"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/zinin/vpn-director/server/internal/vpnconfig"
+)
+
+const (
+	selfServiceName    = "vpn-director"
+	selfCSRFHeader     = "X-VPN-Director-Self"
+	selfCSRFHeaderVal  = "1"
+	selfMutationLimit  = 10
+	selfMutationWindow = time.Minute
+)
+
+// errSelfNoChange signals an idempotent /api/self mutation that needed neither
+// a config write nor vpn-director.sh apply.
+var errSelfNoChange = errors.New("self state unchanged")
+
+type selfRouteInfo struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	Connected   bool   `json:"connected"`
+	Description string `json:"description"`
+}
+
+type selfStatusResponse struct {
+	Service         string          `json:"service"`
+	IP              string          `json:"ip"`
+	Active          bool            `json:"active"`
+	Paused          bool            `json:"paused"`
+	Stopped         bool            `json:"stopped"`
+	Route           string          `json:"route"`
+	EffectiveRoute  string          `json:"effective_route"`
+	Failover        bool            `json:"failover"`
+	Routes          []selfRouteInfo `json:"routes"`
+	TunnelsDegraded bool            `json:"tunnels_degraded"`
+}
+
+type selfRouteRequest struct {
+	Route string `json:"route"`
+}
+
+// selfError carries structured JSON error responses for /api/self/* so errors
+// raised inside locked UpdateVPNConfig callbacks preserve their error code and
+// service marker.
+type selfError struct {
+	status  int
+	code    string
+	message string
+	ip      string
+	service bool
+}
+
+func (e *selfError) Error() string { return e.message }
+
+func writeSelfError(w http.ResponseWriter, status int, code, message, ip string, includeService bool) {
+	body := map[string]string{
+		"error":   code,
+		"message": message,
+	}
+	if includeService {
+		body["service"] = selfServiceName
+	}
+	if ip != "" {
+		body["ip"] = ip
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeSelfResult(w http.ResponseWriter, err error) {
+	if err == nil || errors.Is(err, errSelfNoChange) {
+		jsonOK(w, map[string]bool{"ok": true})
+		return
+	}
+	var se *selfError
+	if errors.As(err, &se) {
+		writeSelfError(w, se.status, se.code, se.message, se.ip, se.service)
+		return
+	}
+	writeSaveApplyResult(w, err)
+}
+
+// selfMutationLimiter enforces a per-IP sliding-window limit on mutating
+// /api/self/* requests so a buggy client cannot starve OpMutex.
+type selfMutationLimiter struct {
+	mu      sync.Mutex
+	max     int
+	window  time.Duration
+	now     func() time.Time
+	buckets map[string][]time.Time
+}
+
+func newSelfMutationLimiter(max int, window time.Duration) *selfMutationLimiter {
+	return &selfMutationLimiter{
+		max:     max,
+		window:  window,
+		now:     time.Now,
+		buckets: make(map[string][]time.Time),
+	}
+}
+
+func (l *selfMutationLimiter) allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := l.now()
+	cutoff := now.Add(-l.window)
+	prev := l.buckets[ip]
+	kept := prev[:0]
+	for _, ts := range prev {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= l.max {
+		l.buckets[ip] = kept
+		return false
+	}
+	l.buckets[ip] = append(kept, now)
+	return true
+}
+
+// extractCallerIPv4 parses the peer IP strictly from r.RemoteAddr, unmapping
+// IPv4-mapped IPv6 addresses from dual-stack listeners and ignoring all proxy
+// or forwarding headers.
+func extractCallerIPv4(r *http.Request, allowLoopback bool) (string, *selfError) {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return "", &selfError{
+			status:  http.StatusForbidden,
+			code:    "forbidden",
+			message: "LAN IPv4 address required",
+		}
+	}
+	addr = addr.Unmap()
+	if !addr.Is4() {
+		return "", &selfError{
+			status:  http.StatusForbidden,
+			code:    "ipv4_required",
+			message: "self-control requires an IPv4 connection",
+			service: true,
+		}
+	}
+	ip := addr.String()
+	if vpnconfig.TDCarries(ip) || (allowLoopback && ip == "127.0.0.1") {
+		return ip, nil
+	}
+	return "", &selfError{
+		status:  http.StatusForbidden,
+		code:    "forbidden",
+		message: "LAN IPv4 address required",
+	}
+}
+
+// checkSelfCSRF blocks cross-origin browser requests to passwordless /api/self/*
+// mutations by requiring a custom header, rejecting Origin / cross-site
+// Sec-Fetch-Site headers, and enforcing application/json on JSON bodies.
+func checkSelfCSRF(w http.ResponseWriter, r *http.Request, requireJSON bool) bool {
+	if r.Header.Get(selfCSRFHeader) != selfCSRFHeaderVal {
+		writeSelfError(w, http.StatusForbidden, "csrf_required", "X-VPN-Director-Self header required", "", true)
+		return false
+	}
+	if r.Header.Get("Origin") != "" {
+		writeSelfError(w, http.StatusForbidden, "csrf_required", "cross-origin requests are not allowed", "", true)
+		return false
+	}
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" && sfs != "none" {
+		writeSelfError(w, http.StatusForbidden, "csrf_required", "cross-site browser requests are not allowed", "", true)
+		return false
+	}
+	if requireJSON {
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			writeSelfError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json", "", true)
+			return false
+		}
+	}
+	return true
+}
+
+func isGloballyStopped(deps *Deps) bool {
+	if deps.StoppedMarker == "" {
+		return false
+	}
+	_, err := os.Stat(deps.StoppedMarker)
+	return err == nil
+}
+
+type resolvedSelfClient struct {
+	route             string
+	effectiveRoute    string
+	paused            bool
+	failover          bool
+	committedFailover bool
+	stored            []string
+}
+
+// resolveSelfClient checks whether callerIP is opted in via self_control_clients
+// and explicitly configured as a single-host client on at least one non-"main"
+// route, returning its resolved route, pause, and failover state.
+func resolveSelfClient(cfg *vpnconfig.VPNDirectorConfig, callerIP string) (resolvedSelfClient, bool) {
+	if cfg == nil || !vpnconfig.HasSelfControl(cfg, callerIP) {
+		return resolvedSelfClient{}, false
+	}
+
+	var nonMainRoutes []string
+	var stored []string
+	seenStored := make(map[string]bool)
+	seenRoute := make(map[string]bool)
+	paused := false
+
+	for _, c := range vpnconfig.CollectClients(cfg) {
+		if !sameAddr(c.IP, callerIP) {
+			continue
+		}
+		if !seenStored[c.IP] {
+			seenStored[c.IP] = true
+			stored = append(stored, c.IP)
+		}
+		if c.Route == "main" {
+			continue
+		}
+		if !seenRoute[c.Route] {
+			seenRoute[c.Route] = true
+			nonMainRoutes = append(nonMainRoutes, c.Route)
+		}
+		if c.Paused {
+			paused = true
+		}
+	}
+
+	if len(nonMainRoutes) == 0 {
+		return resolvedSelfClient{}, false
+	}
+
+	res := resolvedSelfClient{
+		route:          nonMainRoutes[0],
+		effectiveRoute: nonMainRoutes[0],
+		paused:         paused,
+		stored:         stored,
+	}
+
+	if fo := cfg.Xray.Failover; fo != nil && fo.Tunnel != "" && containsAddr(fo.Clients, callerIP) && seenRoute[fo.Tunnel] {
+		res.route = "xray"
+		res.effectiveRoute = fo.Tunnel
+		res.failover = true
+		res.committedFailover = fo.Committed || !seenRoute["xray"]
+	}
+
+	return res, true
+}
+
+func buildSelfRoutes(cfg *vpnconfig.VPNDirectorConfig, client resolvedSelfClient, info vpnconfig.PlatformInfo, degraded bool) []selfRouteInfo {
+	routes := []selfRouteInfo{{
+		ID:        "xray",
+		Type:      "xray",
+		Connected: true,
+	}}
+	seen := map[string]bool{"xray": true}
+
+	if !degraded {
+		for _, t := range info.Tunnels {
+			if t.ID == "" || t.ID == "main" || seen[t.ID] {
+				continue
+			}
+			seen[t.ID] = true
+			routes = append(routes, selfRouteInfo{
+				ID:          t.ID,
+				Type:        t.Type,
+				Connected:   t.Connected,
+				Description: t.Description,
+			})
+		}
+	} else if cfg != nil {
+		names := make([]string, 0, len(cfg.TunnelDirector.Tunnels))
+		for name := range cfg.TunnelDirector.Tunnels {
+			if name == "" || name == "main" || seen[name] {
+				continue
+			}
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			seen[name] = true
+			routes = append(routes, selfRouteInfo{
+				ID:        name,
+				Type:      "configured",
+				Connected: true,
+			})
+		}
+	}
+
+	for _, own := range []string{client.route, client.effectiveRoute} {
+		if own == "" || own == "main" || seen[own] {
+			continue
+		}
+		seen[own] = true
+		routes = append(routes, selfRouteInfo{
+			ID:        own,
+			Type:      "unlisted",
+			Connected: false,
+		})
+	}
+
+	return routes
+}
+
+func selfPlatformCache(deps *Deps) *platformCache {
+	if deps.platformCache == nil {
+		deps.platformCache = newPlatformCache(defaultPlatformCacheTTL)
+	}
+	return deps.platformCache
+}
+
+func selfLimiter(deps *Deps) *selfMutationLimiter {
+	if deps.selfLimiter == nil {
+		deps.selfLimiter = newSelfMutationLimiter(selfMutationLimit, selfMutationWindow)
+	}
+	return deps.selfLimiter
+}
+
+func notAllowedErr(callerIP string) *selfError {
+	return &selfError{
+		status:  http.StatusForbidden,
+		code:    "not_allowed",
+		message: "self-control is not enabled for this IP",
+		ip:      callerIP,
+		service: true,
+	}
+}
+
+func stoppedErr() *selfError {
+	return &selfError{
+		status:  http.StatusConflict,
+		code:    "vpn_stopped",
+		message: "VPN Director is stopped on the router",
+		service: true,
+	}
+}
+
+func handleSelfStatus(deps *Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		callerIP, callerErr := extractCallerIPv4(r, deps.DevMode)
+		if callerErr != nil {
+			writeSelfError(w, callerErr.status, callerErr.code, callerErr.message, callerErr.ip, callerErr.service)
+			return
+		}
+
+		cfg, err := deps.Config.LoadVPNConfig()
+		if err != nil {
+			jsonError(w, http.StatusInternalServerError, "failed to load configuration")
+			return
+		}
+
+		client, ok := resolveSelfClient(cfg, callerIP)
+		if !ok {
+			se := notAllowedErr(callerIP)
+			writeSelfError(w, se.status, se.code, se.message, se.ip, se.service)
+			return
+		}
+
+		forceRefresh := r.URL.Query().Get("refresh") == "1"
+		extendWriteDeadline(w, statusDeadline)
+		info, platErr := selfPlatformCache(deps).Get(forceRefresh, deps.VPN.Platform)
+		degraded := platErr != nil
+
+		stopped := isGloballyStopped(deps)
+		jsonOK(w, selfStatusResponse{
+			Service:         selfServiceName,
+			IP:              callerIP,
+			Active:          !client.paused && !stopped,
+			Paused:          client.paused,
+			Stopped:         stopped,
+			Route:           client.route,
+			EffectiveRoute:  client.effectiveRoute,
+			Failover:        client.failover,
+			Routes:          buildSelfRoutes(cfg, client, info, degraded),
+			TunnelsDegraded: degraded,
+		})
+	}
+}
+
+func precheckSelfMutation(w http.ResponseWriter, r *http.Request, deps *Deps, requireJSON bool) (string, bool) {
+	if !checkSelfCSRF(w, r, requireJSON) {
+		return "", false
+	}
+	callerIP, callerErr := extractCallerIPv4(r, deps.DevMode)
+	if callerErr != nil {
+		writeSelfError(w, callerErr.status, callerErr.code, callerErr.message, callerErr.ip, callerErr.service)
+		return "", false
+	}
+	cfg, err := deps.Config.LoadVPNConfig()
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "failed to load configuration")
+		return "", false
+	}
+	if _, ok := resolveSelfClient(cfg, callerIP); !ok {
+		se := notAllowedErr(callerIP)
+		writeSelfError(w, se.status, se.code, se.message, se.ip, se.service)
+		return "", false
+	}
+	if !selfLimiter(deps).allow(callerIP) {
+		writeSelfError(w, http.StatusTooManyRequests, "rate_limited", "too many requests, try again shortly", "", true)
+		return "", false
+	}
+	if isGloballyStopped(deps) {
+		se := stoppedErr()
+		writeSelfError(w, se.status, se.code, se.message, se.ip, se.service)
+		return "", false
+	}
+	return callerIP, true
+}
+
+func handleSelfPause(deps *Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		callerIP, ok := precheckSelfMutation(w, r, deps, false)
+		if !ok {
+			return
+		}
+
+		unlock, ok := lockLongOp(w, r, deps, applyDeadline)
+		if !ok {
+			return
+		}
+		defer unlock()
+
+		err := updateAndApply(deps, func(cfg *vpnconfig.VPNDirectorConfig) error {
+			if isGloballyStopped(deps) {
+				return stoppedErr()
+			}
+			client, allowed := resolveSelfClient(cfg, callerIP)
+			if !allowed {
+				return notAllowedErr(callerIP)
+			}
+			// Idempotent when every stored spelling is already paused.
+			pausedSet := make(map[string]bool, len(cfg.PausedClients))
+			for _, p := range cfg.PausedClients {
+				pausedSet[p] = true
+			}
+			allPaused := true
+			for _, s := range client.stored {
+				if !pausedSet[s] {
+					allPaused = false
+					break
+				}
+			}
+			if allPaused {
+				return errSelfNoChange
+			}
+			cfg.PausedClients = append(removeAddr(cfg.PausedClients, callerIP), client.stored...)
+			return nil
+		})
+		writeSelfResult(w, err)
+	}
+}
+
+func handleSelfResume(deps *Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		callerIP, ok := precheckSelfMutation(w, r, deps, false)
+		if !ok {
+			return
+		}
+
+		unlock, ok := lockLongOp(w, r, deps, applyDeadline)
+		if !ok {
+			return
+		}
+		defer unlock()
+
+		err := updateAndApply(deps, func(cfg *vpnconfig.VPNDirectorConfig) error {
+			if isGloballyStopped(deps) {
+				return stoppedErr()
+			}
+			if _, allowed := resolveSelfClient(cfg, callerIP); !allowed {
+				return notAllowedErr(callerIP)
+			}
+			if !containsAddr(cfg.PausedClients, callerIP) {
+				return errSelfNoChange
+			}
+			cfg.PausedClients = removeAddr(cfg.PausedClients, callerIP)
+			return nil
+		})
+		writeSelfResult(w, err)
+	}
+}
+
+func handleSelfRoute(deps *Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		callerIP, ok := precheckSelfMutation(w, r, deps, true)
+		if !ok {
+			return
+		}
+
+		var req selfRouteRequest
+		if err := decodeJSON(r, &req); err != nil {
+			jsonError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		req.Route = strings.TrimSpace(req.Route)
+		if req.Route == "" || req.Route == "main" {
+			jsonError(w, http.StatusBadRequest, "invalid route: must be xray or a VPN tunnel")
+			return
+		}
+		if !checkClientRoute(w, deps, callerIP, req.Route) {
+			return
+		}
+
+		unlock, ok := lockLongOp(w, r, deps, applyDeadline)
+		if !ok {
+			return
+		}
+		defer unlock()
+
+		skipApply := false
+		err := deps.Config.UpdateVPNConfig(func(cfg *vpnconfig.VPNDirectorConfig) error {
+			if isGloballyStopped(deps) {
+				return stoppedErr()
+			}
+			client, allowed := resolveSelfClient(cfg, callerIP)
+			if !allowed {
+				return notAllowedErr(callerIP)
+			}
+			if client.committedFailover {
+				if req.Route == "xray" {
+					return errSelfNoChange
+				}
+				if req.Route == client.effectiveRoute {
+					vpnconfig.DetachFailoverClient(cfg, callerIP)
+					skipApply = true
+					return nil
+				}
+			}
+			switch vpnconfig.MoveClient(cfg, callerIP, req.Route) {
+			case vpnconfig.ClientNotFound:
+				return notAllowedErr(callerIP)
+			case vpnconfig.ClientAlreadyThere:
+				return errSelfNoChange
+			}
+			return nil
+		})
+		if err != nil {
+			writeSelfResult(w, err)
+			return
+		}
+		if !skipApply {
+			if err := deps.VPN.Apply(); err != nil {
+				writeSelfResult(w, &errSavedNotApplied{cause: err})
+				return
+			}
+		}
+		writeSelfResult(w, nil)
+	}
+}

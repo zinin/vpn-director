@@ -21,12 +21,14 @@ import (
 
 // mockVPN implements service.VPNDirector for testing.
 type mockVPN struct {
-	statusOutput string
-	err          error
-	applyCalls   int // number of Apply() calls, to assert auto-apply
-	updateCalls  int // number of Update() calls
-	platform     vpnconfig.PlatformInfo
-	platformErr  error
+	mu            sync.Mutex
+	statusOutput  string
+	err           error
+	applyCalls    int // number of Apply() calls, to assert auto-apply
+	updateCalls   int // number of Update() calls
+	platform      vpnconfig.PlatformInfo
+	platformErr   error
+	platformCalls int
 }
 
 func (m *mockVPN) Status() (string, error) { return m.statusOutput, m.err }
@@ -36,7 +38,15 @@ func (m *mockVPN) RestartXray() error      { return m.err }
 func (m *mockVPN) Stop() error             { return m.err }
 func (m *mockVPN) Update() error           { m.updateCalls++; return m.err }
 func (m *mockVPN) Platform() (vpnconfig.PlatformInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.platformCalls++
 	return m.platform, m.platformErr
+}
+func (m *mockVPN) platformCallCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.platformCalls
 }
 
 // mockNetwork implements service.NetworkInfo for testing.
