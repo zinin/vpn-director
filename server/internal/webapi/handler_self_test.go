@@ -218,6 +218,8 @@ func TestSelf_StatusFailoverDegradedAndStopped(t *testing.T) {
 		},
 	}
 	deps, _, mv := newSelfTestDeps(t, cfg)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	selfPlatformCache(deps).now = func() time.Time { return now }
 	router := NewRouter(deps, nil)
 
 	// Normal active state + cache check.
@@ -237,12 +239,13 @@ func TestSelf_StatusFailoverDegradedAndStopped(t *testing.T) {
 		t.Errorf("unexpected routes: %+v", st.Routes)
 	}
 
-	// Second call hits cache; ?refresh=1 bypasses cache.
+	// Second call hits cache; ?refresh=1 bypasses cache once platformMinFetchInterval elapses.
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("GET", "/api/self", "192.168.50.10:54321", ""))
 	if mv.platformCallCount() != 1 {
 		t.Fatalf("expected 1 platform call (cached), got %d", mv.platformCallCount())
 	}
+	now = now.Add(platformMinFetchInterval)
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("GET", "/api/self?refresh=1", "192.168.50.10:54321", ""))
 	if mv.platformCallCount() != 2 {
@@ -271,6 +274,7 @@ func TestSelf_StatusFailoverDegradedAndStopped(t *testing.T) {
 
 	// Degraded platform still returns 200 with tunnels_degraded=true and configured tunnels.
 	mv.platformErr = errors.New("rci down")
+	now = now.Add(platformMinFetchInterval)
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("GET", "/api/self?refresh=1", "192.168.50.10:54321", ""))
 	if rec.Code != http.StatusOK {
@@ -859,6 +863,8 @@ func TestSelf_RouteDevModeLocalhostAndRefreshesPlatformCache(t *testing.T) {
 	}
 	deps, _, mv := newSelfTestDeps(t, cfg)
 	deps.DevMode = true
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	selfPlatformCache(deps).now = func() time.Time { return now }
 	mv.platform = vpnconfig.PlatformInfo{
 		Platform: "merlin",
 		Tunnels:  []vpnconfig.PlatformTunnel{{ID: "wgc1", Type: "wireguard", Connected: false}},
@@ -872,10 +878,11 @@ func TestSelf_RouteDevModeLocalhostAndRefreshesPlatformCache(t *testing.T) {
 		t.Fatalf("initial GET /api/self: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Flip platform tunnel to Connected=true, then move 127.0.0.1 -> wgc1.
+	// Flip platform tunnel to Connected=true, advance past min fetch interval, then move 127.0.0.1 -> wgc1.
 	mv.mu.Lock()
 	mv.platform.Tunnels[0].Connected = true
 	mv.mu.Unlock()
+	now = now.Add(platformMinFetchInterval)
 
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/route", "127.0.0.1:54321", `{"route":"wgc1"}`))

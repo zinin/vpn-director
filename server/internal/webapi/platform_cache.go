@@ -8,29 +8,35 @@ import (
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
 )
 
-const defaultPlatformCacheTTL = 20 * time.Second
+const (
+	defaultPlatformCacheTTL  = 20 * time.Second
+	platformMinFetchInterval = 5 * time.Second
+)
 
 type platformInflight struct {
-	gen  uint64
 	done chan struct{}
 	info vpnconfig.PlatformInfo
 	err  error
 }
 
 // platformCache caches `vpn-director.sh platform` responses for a short TTL
-// with singleflight deduplication, preventing periodic /api/self polling from
-// multiple LAN PCs from repeatedly spawning shell commands on the router.
+// with singleflight deduplication and a minimum fetch interval, guaranteeing
+// at most one fetch runs at a time and at most one fetch starts per
+// platformMinFetchInterval — even across concurrent `?refresh=1` calls or
+// repeated failures.
 type platformCache struct {
 	ttl time.Duration
 	now func() time.Time
 
 	mu        sync.Mutex
 	cached    vpnconfig.PlatformInfo
-	cachedGen uint64
-	nextGen   uint64
 	expiresAt time.Time
 	valid     bool
 	inflight  *platformInflight
+	lastStart time.Time
+	lastInfo  vpnconfig.PlatformInfo
+	lastErr   error
+	hasLast   bool
 }
 
 func newPlatformCache(ttl time.Duration) *platformCache {
@@ -43,28 +49,37 @@ func newPlatformCache(ttl time.Duration) *platformCache {
 	}
 }
 
-// Get returns cached PlatformInfo when valid and !force; otherwise runs fetch
-// (coalescing concurrent callers onto one execution). Errors are never cached.
+// Get returns cached PlatformInfo when valid and !force. Any call (forced or
+// not) arriving while a fetch is in flight joins that fetch and returns its
+// result. Otherwise, if the last fetch started less than
+// platformMinFetchInterval ago, Get returns the last completed fetch's result
+// (data or error) without fetching, even past the TTL. A failed fetch is
+// therefore remembered for up to platformMinFetchInterval, and at most one
+// fetch runs at a time and one starts per interval.
 func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, error)) (vpnconfig.PlatformInfo, error) {
 	c.mu.Lock()
-	if !force && c.valid && c.now().Before(c.expiresAt) {
+	now := c.now()
+	if !force && c.valid && now.Before(c.expiresAt) {
 		info := clonePlatformInfo(c.cached)
 		c.mu.Unlock()
 		return info, nil
 	}
-	if !force && c.inflight != nil {
+	if c.inflight != nil {
 		call := c.inflight
 		c.mu.Unlock()
 		<-call.done
 		return clonePlatformInfo(call.info), call.err
 	}
-
-	c.nextGen++
-	call := &platformInflight{
-		gen:  c.nextGen,
-		done: make(chan struct{}),
+	if c.hasLast && !c.lastStart.IsZero() && now.Sub(c.lastStart) < platformMinFetchInterval {
+		info := clonePlatformInfo(c.lastInfo)
+		err := c.lastErr
+		c.mu.Unlock()
+		return info, err
 	}
+
+	call := &platformInflight{done: make(chan struct{})}
 	c.inflight = call
+	c.lastStart = now
 	c.mu.Unlock()
 
 	completed := false
@@ -72,8 +87,12 @@ func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, er
 		if completed {
 			return
 		}
+		panicErr := errors.New("platform fetch panicked")
 		c.mu.Lock()
-		call.err = errors.New("platform fetch panicked")
+		call.err = panicErr
+		c.lastInfo = vpnconfig.PlatformInfo{}
+		c.lastErr = panicErr
+		c.hasLast = true
 		if c.inflight == call {
 			c.inflight = nil
 		}
@@ -86,9 +105,11 @@ func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, er
 	c.mu.Lock()
 	call.info = info
 	call.err = err
-	if err == nil && call.gen > c.cachedGen {
+	c.lastInfo = clonePlatformInfo(info)
+	c.lastErr = err
+	c.hasLast = true
+	if err == nil {
 		c.cached = clonePlatformInfo(info)
-		c.cachedGen = call.gen
 		c.expiresAt = c.now().Add(c.ttl)
 		c.valid = true
 	}
