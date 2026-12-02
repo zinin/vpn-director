@@ -290,9 +290,46 @@ func handleDeleteClient(deps *Deps) http.HandlerFunc {
 				cfg.TunnelDirector.Tunnels[name] = tunnel
 			}
 			cfg.PausedClients = removeAddr(cfg.PausedClients, ip)
+			vpnconfig.RemoveSelfControl(cfg, ip)
 			// Gone is gone: the restore must not bring it back, and an
 			// address added again later is a new client, not the snapshot.
 			vpnconfig.DetachFailoverClient(cfg, ip)
+			return nil
+		}))
+	}
+}
+
+// setSelfControlRequest is the expected JSON body for POST /api/clients/self-control.
+type setSelfControlRequest struct {
+	IP      string `json:"ip"`
+	Enabled bool   `json:"enabled"`
+}
+
+// handleSetClientSelfControl toggles whether an individual LAN IPv4 VPN client
+// may pause, resume, or move its own route via the passwordless /api/self API.
+// Changing this permission does not touch firewall or routing rules, so it
+// updates vpn-director.json directly without OpMutex or vpn-director.sh apply.
+func handleSetClientSelfControl(deps *Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req setSelfControlRequest
+		if err := decodeJSON(r, &req); err != nil {
+			jsonError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		norm, ok := vpnconfig.IsSingleHostIPv4(req.IP)
+		if !ok {
+			jsonError(w, http.StatusBadRequest, "self-control is only supported for individual LAN IPv4 clients")
+			return
+		}
+
+		writeSaveApplyResult(w, deps.Config.UpdateVPNConfig(func(cfg *vpnconfig.VPNDirectorConfig) error {
+			if _, found := findClient(cfg, norm); !found {
+				return &httpError{status: http.StatusNotFound, msg: "client not found"}
+			}
+			if req.Enabled && !vpnconfig.ClientHasNonMainRoute(cfg, norm) {
+				return &httpError{status: http.StatusBadRequest, msg: "self-control is not supported for clients on main"}
+			}
+			vpnconfig.SetSelfControl(cfg, norm, req.Enabled)
 			return nil
 		}))
 	}
