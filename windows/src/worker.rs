@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::api::{ApiError, RouterClient, StatusOutcome};
 use crate::config::{
-    load_machine_config, load_user_config, parse_router_addr, resolve_effective,
-    save_user_config_atomic, MachineConfig, RouterTarget, UserConfig,
+    load_user_config, parse_router_addr, resolve_effective, save_user_config_atomic, MachineConfig,
+    RouterTarget, UserConfig,
 };
 use crate::i18n::{resolve_lang, strings, Lang, LanguagePref};
 use crate::platform::Logger;
@@ -98,7 +98,7 @@ pub struct WorkerSnapshot {
 }
 
 pub struct WorkerConfig {
-    pub machine_config_path: PathBuf,
+    pub machine_config: Arc<dyn Fn() -> MachineConfig + Send + Sync>,
     pub user_config_path: PathBuf,
     pub os_lang: Lang,
     pub poll_interval: Duration,
@@ -202,7 +202,7 @@ impl<B: Backend> WorkerRuntime<B> {
     }
 
     fn poll(&mut self, force_refresh: bool, clear_busy: bool) {
-        let machine = load_machine_config(&self.cfg.machine_config_path);
+        let machine = (self.cfg.machine_config)();
         let gw = (self.cfg.gateway_fn)();
         let eff = resolve_effective(&machine, &self.user, gw);
 
@@ -265,7 +265,7 @@ impl<B: Backend> WorkerRuntime<B> {
     where
         F: FnOnce(&B, &RouterTarget, Option<&str>) -> Result<(), ApiError>,
     {
-        let machine = load_machine_config(&self.cfg.machine_config_path);
+        let machine = (self.cfg.machine_config)();
         let gw = (self.cfg.gateway_fn)();
         let eff = resolve_effective(&machine, &self.user, gw);
 
@@ -308,7 +308,7 @@ impl<B: Backend> WorkerRuntime<B> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             self.user.router = None;
-            let machine = load_machine_config(&self.cfg.machine_config_path);
+            let machine = (self.cfg.machine_config)();
             let gw = (self.cfg.gateway_fn)();
             let new_auth = resolve_effective(&machine, &self.user, gw)
                 .target
@@ -367,7 +367,7 @@ impl<B: Backend> WorkerRuntime<B> {
     fn handle_set_language(&mut self, pref: LanguagePref) {
         self.user.language = pref;
         self.persist_user_config();
-        let machine = load_machine_config(&self.cfg.machine_config_path);
+        let machine = (self.cfg.machine_config)();
         let gw = (self.cfg.gateway_fn)();
         let busy = self.busy.load(Ordering::Acquire);
         self.publish_snapshot(&machine, gw, busy);
@@ -376,7 +376,7 @@ impl<B: Backend> WorkerRuntime<B> {
 
 impl WorkerHandle {
     pub fn spawn<B: Backend>(backend: Arc<B>, cfg: WorkerConfig) -> Self {
-        let machine = load_machine_config(&cfg.machine_config_path);
+        let machine = (cfg.machine_config)();
         let user = load_user_config(&cfg.user_config_path);
         let gw = (cfg.gateway_fn)();
         let lang = resolve_lang(user.language, cfg.os_lang);
@@ -522,7 +522,9 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::api::{RouteInfo, SelfStatus};
-    use crate::config::{load_user_config, save_user_config_atomic, MachineConfig, UserConfig};
+    use crate::config::{
+        load_machine_config, load_user_config, save_user_config_atomic, MachineConfig, UserConfig,
+    };
     use crate::tofu::CertMismatch;
 
     fn sample_status(paused: bool, route: &str) -> SelfStatus {
@@ -709,10 +711,11 @@ mod tests {
         let backend1 = Arc::new(MockBackend::new(vec![Err(ApiError::UnexpectedServer(
             "not vpn-director".into(),
         ))]));
+        let mp1 = machine_path.clone();
         let handle1 = WorkerHandle::spawn(
             backend1,
             WorkerConfig {
-                machine_config_path: machine_path.clone(),
+                machine_config: Arc::new(move || load_machine_config(&mp1)),
                 user_config_path: user_path.clone(),
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -733,10 +736,11 @@ mod tests {
             ip: "192.168.50.10".into(),
             observed_cert_sha256: Some(fp_a.clone()),
         })]));
+        let mp2 = machine_path.clone();
         let handle2 = WorkerHandle::spawn(
             backend2,
             WorkerConfig {
-                machine_config_path: machine_path.clone(),
+                machine_config: Arc::new(move || load_machine_config(&mp2)),
                 user_config_path: user_path.clone(),
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -763,7 +767,7 @@ mod tests {
         let handle3 = WorkerHandle::spawn(
             backend3,
             WorkerConfig {
-                machine_config_path: machine_path,
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
                 user_config_path: user_path3.clone(),
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -816,7 +820,7 @@ mod tests {
         let handle = WorkerHandle::spawn(
             backend.clone(),
             WorkerConfig {
-                machine_config_path: machine_path,
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
                 user_config_path: user_path.clone(),
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -894,7 +898,7 @@ mod tests {
         let handle = WorkerHandle::spawn(
             backend.clone(),
             WorkerConfig {
-                machine_config_path: machine_path,
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
                 user_config_path: user_path.clone(),
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -954,7 +958,7 @@ mod tests {
         let handle = WorkerHandle::spawn(
             backend.clone(),
             WorkerConfig {
-                machine_config_path: machine_path,
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
                 user_config_path: user_path,
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -1016,7 +1020,7 @@ mod tests {
         let handle = WorkerHandle::spawn(
             backend,
             WorkerConfig {
-                machine_config_path: machine_path,
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
                 user_config_path: user_path.clone(),
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -1088,7 +1092,7 @@ mod tests {
         let handle = WorkerHandle::spawn(
             backend,
             WorkerConfig {
-                machine_config_path: machine_path,
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
                 user_config_path: user_path.clone(),
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -1163,7 +1167,7 @@ mod tests {
         let handle = WorkerHandle::spawn(
             backend.clone(),
             WorkerConfig {
-                machine_config_path: machine_path,
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
                 user_config_path: user_path,
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -1227,10 +1231,11 @@ mod tests {
                 observed_cert_sha256: None,
             }),
         ]));
+        let mp1 = machine_path.clone();
         let handle = WorkerHandle::spawn(
             backend,
             WorkerConfig {
-                machine_config_path: machine_path.clone(),
+                machine_config: Arc::new(move || load_machine_config(&mp1)),
                 user_config_path: user_path.clone(),
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -1259,7 +1264,7 @@ mod tests {
         let handle2 = WorkerHandle::spawn(
             Arc::new(MockBackend::new(vec![])),
             WorkerConfig {
-                machine_config_path: machine_path,
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
                 user_config_path: user_path,
                 os_lang: Lang::En,
                 poll_interval: Duration::from_secs(60),
@@ -1351,7 +1356,7 @@ mod tests {
         let handle = WorkerHandle::spawn(
             Arc::new(MockBackend::new(vec![])),
             WorkerConfig {
-                machine_config_path: machine_path,
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
                 user_config_path: user_path,
                 os_lang: Lang::Ru,
                 poll_interval: Duration::from_secs(60),

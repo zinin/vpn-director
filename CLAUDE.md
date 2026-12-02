@@ -109,7 +109,7 @@ cd server && go run ./cmd/watchd --dev
 | `server/internal/auth/` | Password check against the platform password file, JWT issue and validation |
 | `web/` | Vue 3 SPA, embedded into the webui binary with `go:embed` |
 | `windows/` | Rust Windows tray client: cross-platform core in `src/*.rs`, Win32 shell in `src/win/` |
-| `windows/installer/vpn-director-tray.iss` | Per-machine Inno Setup installer for the Windows tray client |
+| `windows/installer/vpn-director-tray.iss` | Per-machine Inno Setup installer for the Windows tray client (writes machine defaults to `HKLM\SOFTWARE\VPN Director Tray`) |
 | `router/opt/vpn-director/setup_telegram_bot.sh` | Bot configuration script |
 
 ## Key Concepts

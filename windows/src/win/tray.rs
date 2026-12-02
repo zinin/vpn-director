@@ -37,7 +37,7 @@ use crate::win::dialogs::{
 use crate::win::icons::TrayIcons;
 use crate::win::locale::detect_os_lang;
 use crate::win::net::{default_ipv4_gateway, RouteWatcher};
-use crate::win::paths::resolve_app_paths;
+use crate::win::paths::{load_machine_config_registry, resolve_app_paths};
 use crate::worker::{
     HttpBackend, WorkerCommand, WorkerConfig, WorkerEvent, WorkerHandle, DEFAULT_POLL_INTERVAL,
 };
@@ -587,7 +587,7 @@ pub fn run() {
     let worker = WorkerHandle::spawn(
         Arc::new(HttpBackend),
         WorkerConfig {
-            machine_config_path: paths.machine_config,
+            machine_config: Arc::new(load_machine_config_registry),
             user_config_path: paths.user_config,
             os_lang: detect_os_lang(),
             poll_interval: DEFAULT_POLL_INTERVAL,

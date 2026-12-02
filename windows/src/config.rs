@@ -474,27 +474,4 @@ mod tests {
         assert_eq!(load_user_config(&path), UserConfig::default());
         assert_eq!(load_machine_config(&path), MachineConfig::default());
     }
-
-    #[test]
-    fn load_machine_config_parses_installer_format() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("config.json");
-
-        // Exact bytes produced by CurStepChanged in vpn-director-tray.iss with router only.
-        let router_only = b"{\r\n  \"router\": \"192.168.50.1:8444\"\r\n}\r\n";
-        fs::write(&path, router_only).unwrap();
-        let cfg = load_machine_config(&path);
-        assert_eq!(cfg.router.as_deref(), Some("192.168.50.1:8444"));
-        assert_eq!(cfg.cert_sha256, None);
-
-        // Exact bytes produced by CurStepChanged with router and 64-hex cert_sha256.
-        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let with_cert = format!(
-            "{{\r\n  \"router\": \"192.168.50.1:8444\",\r\n  \"cert_sha256\": \"{pin}\"\r\n}}\r\n"
-        );
-        fs::write(&path, with_cert.as_bytes()).unwrap();
-        let cfg = load_machine_config(&path);
-        assert_eq!(cfg.router.as_deref(), Some("192.168.50.1:8444"));
-        assert_eq!(cfg.cert_sha256.as_deref(), Some(pin));
-    }
 }

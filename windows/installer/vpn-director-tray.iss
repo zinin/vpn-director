@@ -47,88 +47,14 @@ Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\vpn-director-tray.exe"; Description: "{cm:LaunchProgram,VPN Director Tray}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
-[UninstallDelete]
-Type: files; Name: "{commonappdata}\VPN Director Tray\config.json"
-Type: dirifempty; Name: "{commonappdata}\VPN Director Tray"
-
 [Code]
+const
+  MachineRegSubkey = 'SOFTWARE\VPN Director Tray';
+
 var
   RouterPage: TInputQueryWizardPage;
   ExistingRouter: String;
   ExistingCertSha256: String;
-
-function MachineConfigDir(): String;
-begin
-  Result := ExpandConstant('{commonappdata}\VPN Director Tray');
-end;
-
-function MachineConfigPath(): String;
-begin
-  Result := MachineConfigDir() + '\config.json';
-end;
-
-function EscapeJsonString(const S: String): String;
-var
-  I: Integer;
-  Ch: Char;
-begin
-  Result := '';
-  for I := 1 to Length(S) do
-  begin
-    Ch := S[I];
-    if Ch = '\' then
-      Result := Result + '\\'
-    else if Ch = '"' then
-      Result := Result + '\"'
-    else if Ord(Ch) >= 32 then
-      Result := Result + Ch;
-  end;
-end;
-
-function ExtractJsonStringValue(const Json, Key: String): String;
-var
-  Needle: String;
-  StartPos, I, Len: Integer;
-  Escaped: Boolean;
-  Ch: Char;
-begin
-  Result := '';
-  Needle := '"' + Key + '"';
-  StartPos := Pos(Needle, Json);
-  if StartPos = 0 then
-    Exit;
-
-  I := StartPos + Length(Needle);
-  Len := Length(Json);
-  while (I <= Len) and ((Json[I] = ' ') or (Json[I] = #9) or (Json[I] = #10) or (Json[I] = #13)) do
-    I := I + 1;
-  if (I > Len) or (Json[I] <> ':') then
-    Exit;
-  I := I + 1;
-  while (I <= Len) and ((Json[I] = ' ') or (Json[I] = #9) or (Json[I] = #10) or (Json[I] = #13)) do
-    I := I + 1;
-  if (I > Len) or (Json[I] <> '"') then
-    Exit;
-
-  I := I + 1;
-  Escaped := False;
-  while I <= Len do
-  begin
-    Ch := Json[I];
-    if Escaped then
-    begin
-      Result := Result + Ch;
-      Escaped := False;
-    end
-    else if Ch = '\' then
-      Escaped := True
-    else if Ch = '"' then
-      Exit
-    else
-      Result := Result + Ch;
-    I := I + 1;
-  end;
-end;
 
 procedure StopRunningInstances();
 var
@@ -145,21 +71,17 @@ end;
 
 procedure InitializeWizard;
 var
-  RawAnsi: AnsiString;
-  JsonText, ParamRouter: String;
+  RawVal, ParamRouter: String;
 begin
   ExistingRouter := '';
   ExistingCertSha256 := '';
 
-  if FileExists(MachineConfigPath()) then
-  begin
-    if LoadStringFromFile(MachineConfigPath(), RawAnsi) then
-    begin
-      JsonText := String(RawAnsi);
-      ExistingRouter := Trim(ExtractJsonStringValue(JsonText, 'router'));
-      ExistingCertSha256 := Trim(ExtractJsonStringValue(JsonText, 'cert_sha256'));
-    end;
-  end;
+  RawVal := '';
+  if RegQueryStringValue(HKLM64, MachineRegSubkey, 'Router', RawVal) then
+    ExistingRouter := Trim(RawVal);
+  RawVal := '';
+  if RegQueryStringValue(HKLM64, MachineRegSubkey, 'CertSha256', RawVal) then
+    ExistingCertSha256 := Trim(RawVal);
 
   RouterPage := CreateInputQueryPage(
     wpSelectDir,
@@ -185,12 +107,14 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    StopRunningInstances();
+    StopRunningInstances()
+  else if CurUninstallStep = usPostUninstall then
+    RegDeleteKeyIncludingSubkeys(HKLM64, MachineRegSubkey);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  RouterVal, CertVal, JsonOut, CfgPath: String;
+  RouterVal, CertVal: String;
   HasRouter, HasCert: Boolean;
 begin
   if CurStep <> ssPostInstall then
@@ -204,27 +128,20 @@ begin
 
   HasRouter := RouterVal <> '';
   HasCert := CertVal <> '';
-  CfgPath := MachineConfigPath();
 
   if (not HasRouter) and (not HasCert) then
   begin
-    if FileExists(CfgPath) then
-      DeleteFile(CfgPath);
+    RegDeleteKeyIncludingSubkeys(HKLM64, MachineRegSubkey);
     Exit;
   end;
 
-  ForceDirectories(MachineConfigDir());
-  JsonOut := '{' + #13#10;
   if HasRouter then
-  begin
-    JsonOut := JsonOut + '  "router": "' + EscapeJsonString(RouterVal) + '"';
-    if HasCert then
-      JsonOut := JsonOut + ',';
-    JsonOut := JsonOut + #13#10;
-  end;
-  if HasCert then
-    JsonOut := JsonOut + '  "cert_sha256": "' + EscapeJsonString(CertVal) + '"' + #13#10;
-  JsonOut := JsonOut + '}' + #13#10;
+    RegWriteStringValue(HKLM64, MachineRegSubkey, 'Router', RouterVal)
+  else
+    RegDeleteValue(HKLM64, MachineRegSubkey, 'Router');
 
-  SaveStringToFile(CfgPath, Utf8Encode(JsonOut), False);
+  if HasCert then
+    RegWriteStringValue(HKLM64, MachineRegSubkey, 'CertSha256', CertVal)
+  else
+    RegDeleteValue(HKLM64, MachineRegSubkey, 'CertSha256');
 end;
