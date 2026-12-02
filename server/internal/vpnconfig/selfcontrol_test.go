@@ -202,6 +202,59 @@ func TestCoveringEntry(t *testing.T) {
 	})
 }
 
+func TestPruneSelfControl(t *testing.T) {
+	// nil config is a no-op.
+	PruneSelfControl(nil)
+
+	cfg := &VPNDirectorConfig{
+		SelfControlClients: []string{
+			"192.168.50.10",    // kept: single-host on xray (bare)
+			"192.168.50.11/32", // kept: single-host on tunnel, original spelling preserved
+			"192.168.50.12",    // kept: bare permission matching legacy /32 client on xray
+			"192.168.50.99",    // dropped: no client entry
+			"192.168.50.30",    // dropped: only on main
+			"192.168.60.20",    // dropped: covered only by subnet entry
+			"not-an-ip",        // dropped: unparsable
+			"192.168.60.10",    // kept: single-host on xray even though also covered by /24
+		},
+		Xray: XrayConfig{
+			Clients: []string{
+				"192.168.50.10",
+				"192.168.50.12/32",
+				"192.168.60.0/24",
+				"192.168.60.10",
+			},
+		},
+		TunnelDirector: TunnelDirectorConfig{
+			Tunnels: map[string]TunnelConfig{
+				"wgc1": {Clients: []string{"192.168.50.11"}},
+				"main": {Clients: []string{"192.168.50.30"}},
+			},
+		},
+	}
+
+	PruneSelfControl(cfg)
+
+	want := []string{
+		"192.168.50.10",
+		"192.168.50.11/32",
+		"192.168.50.12",
+		"192.168.60.10",
+	}
+	if !reflect.DeepEqual(cfg.SelfControlClients, want) {
+		t.Fatalf("SelfControlClients = %v, want %v", cfg.SelfControlClients, want)
+	}
+
+	// Leaves SelfControlClients nil when nothing remains.
+	allStale := &VPNDirectorConfig{
+		SelfControlClients: []string{"192.168.50.99", "not-an-ip"},
+	}
+	PruneSelfControl(allStale)
+	if allStale.SelfControlClients != nil {
+		t.Fatalf("expected nil SelfControlClients when nothing remains, got %#v", allStale.SelfControlClients)
+	}
+}
+
 func TestMoveClient_SelfControlPreservedOnTunnelRevokedOnMain(t *testing.T) {
 	cfg := movable()
 	cfg.SelfControlClients = []string{"192.168.50.10"}

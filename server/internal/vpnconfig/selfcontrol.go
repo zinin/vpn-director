@@ -68,6 +68,26 @@ func RemoveSelfControl(cfg *VPNDirectorConfig, addr string) {
 	SetSelfControl(cfg, addr, false)
 }
 
+// PruneSelfControl drops entries from cfg.SelfControlClients whose address is
+// not a single-host RFC1918 IPv4 client with at least one non-"main" route,
+// preserving the original order and spelling of surviving entries. Covering
+// network entries are not considered here: CoveringEntry only hides a
+// permission while the stored entry stays.
+func PruneSelfControl(cfg *VPNDirectorConfig) {
+	if cfg == nil {
+		return
+	}
+	var kept []string
+	for _, entry := range cfg.SelfControlClients {
+		norm, ok := IsSingleHostIPv4(entry)
+		if !ok || !ClientHasNonMainRoute(cfg, norm) {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	cfg.SelfControlClients = kept
+}
+
 // CoveringEntry returns the first network entry (a CIDR with prefix below 32)
 // in xray.clients or tunnel_director.tunnels (including "main" and paused
 // entries, walked in sorted tunnel-name order) that covers addr. Such an entry
