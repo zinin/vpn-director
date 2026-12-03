@@ -27,9 +27,10 @@ type mockVPNDirector struct {
 	vpnOnlyStatusErr error
 }
 
-func (m *mockVPNDirector) Status() (string, error) { return m.statusOutput, m.statusErr }
-func (m *mockVPNDirector) Apply() error            { return nil }
-func (m *mockVPNDirector) ApplyVPNOnly() error     { return nil }
+func (m *mockVPNDirector) Status() (string, error)   { return m.statusOutput, m.statusErr }
+func (m *mockVPNDirector) Apply() error              { return nil }
+func (m *mockVPNDirector) ApplyUnlessStopped() error { return nil }
+func (m *mockVPNDirector) ApplyVPNOnly() error       { return nil }
 func (m *mockVPNDirector) VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error) {
 	return m.vpnOnlyStatus, m.vpnOnlyStatusErr
 }

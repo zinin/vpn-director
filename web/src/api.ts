@@ -127,6 +127,8 @@ export default {
   // only once the new one carries it.
   moveClient: (ip: string, route: string) =>
     api.post<OkResponse>('/api/clients/route', { ip, route }),
+  setClientSelfControl: (ip: string, enabled: boolean) =>
+    api.post<OkResponse>('/api/clients/self-control', { ip, enabled }),
   deleteClient: (ip: string) =>
     api.delete<OkResponse>('/api/clients', { params: { ip } }),
 

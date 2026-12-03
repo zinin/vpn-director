@@ -107,9 +107,17 @@ func (s *ConfigService) UpdateVPNConfig(fn func(cfg *vpnconfig.VPNDirectorConfig
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrConfigLoad, err)
 	}
+	// The daemons own self_control_clients, while the wizards (configure.sh,
+	// the bot's /configure) replace the client lists without touching it;
+	// pruning before the change drops a permission whose client an earlier
+	// write (configure.sh included) removed, so a client re-added by this
+	// write starts without self-control; pruning after drops one this write's
+	// change removed.
+	vpnconfig.PruneSelfControl(cfg)
 	if err := fn(cfg); err != nil {
 		return err
 	}
+	vpnconfig.PruneSelfControl(cfg)
 	if err := s.saveVPNConfig(cfg); err != nil {
 		return fmt.Errorf("save config: %w", err)
 	}

@@ -81,16 +81,18 @@ func (m *mockConfigClients) SaveSubscription(vpnconfig.Subscription) error      
 func (m *mockConfigClients) DeleteSubscription(string) error                      { return nil }
 
 type mockVPNClients struct {
-	applyErr      error
-	applyCalls    int
-	platform      vpnconfig.PlatformInfo
-	platformErr   error
-	platformCalls int
+	applyErr                error
+	applyCalls              int
+	applyUnlessStoppedCalls int
+	platform                vpnconfig.PlatformInfo
+	platformErr             error
+	platformCalls           int
 }
 
-func (m *mockVPNClients) Status() (string, error) { return "", nil }
-func (m *mockVPNClients) Apply() error            { m.applyCalls++; return m.applyErr }
-func (m *mockVPNClients) ApplyVPNOnly() error     { return nil }
+func (m *mockVPNClients) Status() (string, error)   { return "", nil }
+func (m *mockVPNClients) Apply() error              { m.applyCalls++; return m.applyErr }
+func (m *mockVPNClients) ApplyUnlessStopped() error { m.applyUnlessStoppedCalls++; return m.applyErr }
+func (m *mockVPNClients) ApplyVPNOnly() error       { return nil }
 func (m *mockVPNClients) VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error) {
 	return vpnconfig.VPNOnlyRuntimeStatus{}, nil
 }
@@ -287,6 +289,31 @@ func TestClientsHandler_HandleRemoveYes_Tunnel(t *testing.T) {
 	wgc1 := config.savedConfig.TunnelDirector.Tunnels["wgc1"]
 	if len(wgc1.Clients) != 1 || wgc1.Clients[0] != "192.168.50.40/32" {
 		t.Errorf("expected wgc1.clients=[192.168.50.40/32], got %v", wgc1.Clients)
+	}
+}
+
+func TestClientsHandler_HandleRemove_ClearsSelfControl(t *testing.T) {
+	sender := &mockSenderClients{}
+	cfg := &vpnconfig.VPNDirectorConfig{
+		SelfControlClients: []string{"192.168.50.10", "192.168.50.20"},
+		Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.10/32", "192.168.50.20"}},
+	}
+	config := &mockConfigClients{vpnConfig: cfg}
+	vpn := &mockVPNClients{}
+	deps := &Deps{Sender: sender, Config: config, VPN: vpn}
+	h := NewClientsHandler(deps)
+
+	cb := &tgbotapi.CallbackQuery{
+		Data:    "clients:rm_yes:192.168.50.10/32",
+		Message: &tgbotapi.Message{MessageID: 42, Chat: &tgbotapi.Chat{ID: 100}},
+	}
+	h.HandleCallback(cb)
+
+	if config.savedConfig == nil {
+		t.Fatal("expected config to be saved")
+	}
+	if len(config.savedConfig.SelfControlClients) != 1 || config.savedConfig.SelfControlClients[0] != "192.168.50.20" {
+		t.Errorf("expected self_control_clients=[192.168.50.20], got %v", config.savedConfig.SelfControlClients)
 	}
 }
 

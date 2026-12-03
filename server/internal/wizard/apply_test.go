@@ -15,17 +15,22 @@ import (
 
 // mockVPNDirector for testing
 type mockVPNDirector struct {
-	applyCalled       bool
-	restartXrayCalled bool
-	applyErr          error
-	restartXrayErr    error
-	platform          vpnconfig.PlatformInfo
-	platformErr       error
+	applyCalled              bool
+	applyUnlessStoppedCalled bool
+	restartXrayCalled        bool
+	applyErr                 error
+	restartXrayErr           error
+	platform                 vpnconfig.PlatformInfo
+	platformErr              error
 }
 
 func (m *mockVPNDirector) Status() (string, error) { return "", nil }
 func (m *mockVPNDirector) Apply() error {
 	m.applyCalled = true
+	return m.applyErr
+}
+func (m *mockVPNDirector) ApplyUnlessStopped() error {
+	m.applyUnlessStoppedCalled = true
 	return m.applyErr
 }
 func (m *mockVPNDirector) ApplyVPNOnly() error { return nil }

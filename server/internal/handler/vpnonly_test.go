@@ -109,6 +109,7 @@ func (m *vpnOnlyTestDirector) Apply() error {
 	m.applyCalls++
 	return m.applyErr
 }
+func (m *vpnOnlyTestDirector) ApplyUnlessStopped() error { return nil }
 func (m *vpnOnlyTestDirector) ApplyVPNOnly() error {
 	m.applyVPNOnlyCalls++
 	return m.applyVPNOnlyErr

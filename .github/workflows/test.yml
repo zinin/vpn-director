@@ -55,10 +55,82 @@ jobs:
         run: npm ci
         working-directory: web
 
+      - name: Test
+        run: npm test
+        working-directory: web
+
       # npm run build is `vue-tsc -b && vite build`: this is the type check too.
       - name: Build
         run: npm run build
         working-directory: web
+
+  rust-linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Format check
+        run: cargo fmt --check
+        working-directory: windows
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+        working-directory: windows
+
+      - name: Test
+        run: cargo test
+        working-directory: windows
+
+  rust-windows:
+    name: Rust & Installer (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+        working-directory: windows
+
+      - name: Test
+        run: cargo test
+        working-directory: windows
+
+      - name: Build release
+        run: cargo build --release
+        working-directory: windows
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($iscc) {
+            & $iscc.Source /DAppVersion=0.0.0-ci windows/installer/vpn-director-tray.iss
+          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=0.0.0-ci windows/installer/vpn-director-tray.iss
+          } else {
+            throw "Inno Setup compiler (ISCC.exe) not found"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path windows/dist/vpn-director-tray-setup.exe)) {
+            throw "Installer output missing"
+          }
 
   bats:
     name: Bats

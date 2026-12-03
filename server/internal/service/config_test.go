@@ -324,3 +324,68 @@ func TestConfigService_NoSubscriptionListsNoServer(t *testing.T) {
 		t.Fatalf("servers %+v, err %v", servers, err)
 	}
 }
+
+func TestConfigService_UpdateVPNConfig_PrunesSelfControl(t *testing.T) {
+	t.Run("drops_stale_permission_before_fn_readds_client", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestConfig(t, dir, `{"data_dir": "/d", "self_control_clients": ["192.168.50.10"], "xray": {"clients": []}}`)
+		svc := NewConfigService(dir, filepath.Join(dir, "data"))
+
+		if err := svc.UpdateVPNConfig(func(cfg *vpnconfig.VPNDirectorConfig) error {
+			cfg.Xray.Clients = append(cfg.Xray.Clients, "192.168.50.10")
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateVPNConfig: %v", err)
+		}
+
+		cfg, err := svc.LoadVPNConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.SelfControlClients) != 0 {
+			t.Fatalf("expected stale permission pruned before re-add, got %v", cfg.SelfControlClients)
+		}
+	})
+
+	t.Run("drops_permission_after_fn_removes_client", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestConfig(t, dir, `{"data_dir": "/d", "self_control_clients": ["192.168.50.10"], "xray": {"clients": ["192.168.50.10"]}}`)
+		svc := NewConfigService(dir, filepath.Join(dir, "data"))
+
+		if err := svc.UpdateVPNConfig(func(cfg *vpnconfig.VPNDirectorConfig) error {
+			cfg.Xray.Clients = nil
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateVPNConfig: %v", err)
+		}
+
+		cfg, err := svc.LoadVPNConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.SelfControlClients) != 0 {
+			t.Fatalf("expected permission pruned after client removal, got %v", cfg.SelfControlClients)
+		}
+	})
+
+	t.Run("keeps_permission_for_configured_client_across_unrelated_update", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestConfig(t, dir, `{"data_dir": "/d", "self_control_clients": ["192.168.50.10"], "xray": {"clients": ["192.168.50.10"]}}`)
+		svc := NewConfigService(dir, filepath.Join(dir, "data"))
+
+		if err := svc.UpdateVPNConfig(func(cfg *vpnconfig.VPNDirectorConfig) error {
+			cfg.Xray.ExcludeIPs = append(cfg.Xray.ExcludeIPs, "1.1.1.1")
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateVPNConfig: %v", err)
+		}
+
+		cfg, err := svc.LoadVPNConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.SelfControlClients) != 1 || cfg.SelfControlClients[0] != "192.168.50.10" {
+			t.Fatalf("expected permission kept, got %v", cfg.SelfControlClients)
+		}
+	})
+}

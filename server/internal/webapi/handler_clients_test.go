@@ -1386,3 +1386,190 @@ func TestHandleMoveClient_TunnelRouteRefusesAnAddressTunnelDirectorCannotCarry(t
 		t.Errorf("saved %v, applies %d: nothing may happen", mc.savedCfg, vpn.applyCalls)
 	}
 }
+
+func TestHandleSetClientSelfControl_EnableAndDisable(t *testing.T) {
+	mc := &mockConfig{
+		cfg: &vpnconfig.VPNDirectorConfig{
+			Xray: vpnconfig.XrayConfig{Clients: []string{"192.168.50.10/32"}},
+		},
+	}
+	mv := &mockVPN{}
+	deps := newTestDeps(t)
+	deps.Config = mc
+	deps.VPN = mv
+
+	handler := handleSetClientSelfControl(deps)
+
+	// Enable via /32 spelling -> stored normalized without calling Apply.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.10/32","enabled":true}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if mv.applyCalls != 0 {
+		t.Errorf("enable: expected 0 apply calls, got %d", mv.applyCalls)
+	}
+	if len(mc.savedCfg.SelfControlClients) != 1 || mc.savedCfg.SelfControlClients[0] != "192.168.50.10" {
+		t.Fatalf("enable: SelfControlClients = %v, want [192.168.50.10]", mc.savedCfg.SelfControlClients)
+	}
+
+	// Disable -> list cleared, still 0 apply calls.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.10","enabled":false}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if mv.applyCalls != 0 {
+		t.Errorf("disable: expected 0 apply calls, got %d", mv.applyCalls)
+	}
+	if len(mc.savedCfg.SelfControlClients) != 0 {
+		t.Fatalf("disable: expected empty SelfControlClients, got %v", mc.savedCfg.SelfControlClients)
+	}
+}
+
+func TestHandleSetClientSelfControl_RejectsSubnetAndNonPrivate(t *testing.T) {
+	for _, ip := range []string{"192.168.50.0/24", "8.8.8.8", "127.0.0.1", "", "invalid"} {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			Xray: vpnconfig.XrayConfig{Clients: []string{"192.168.50.0/24", "8.8.8.8"}},
+		}}
+		deps := newTestDeps(t)
+		deps.Config = mc
+
+		rec := httptest.NewRecorder()
+		handleSetClientSelfControl(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+			strings.NewReader(`{"ip":"`+ip+`","enabled":true}`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("ip=%q: expected 400, got %d: %s", ip, rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg != nil {
+			t.Errorf("ip=%q: expected no save, got %+v", ip, mc.savedCfg)
+		}
+	}
+}
+
+func TestHandleSetClientSelfControl_RejectsMainOnlyClientOnEnable(t *testing.T) {
+	mc := &mockConfig{
+		cfg: &vpnconfig.VPNDirectorConfig{
+			SelfControlClients: []string{"192.168.50.30"},
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{
+					"main": {Clients: []string{"192.168.50.30"}},
+				},
+			},
+		},
+	}
+	deps := newTestDeps(t)
+	deps.Config = mc
+
+	// Enabling fails with 400.
+	rec := httptest.NewRecorder()
+	handleSetClientSelfControl(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.30","enabled":true}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("enable on main: expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Disabling succeeds to clean up stale entry.
+	rec = httptest.NewRecorder()
+	handleSetClientSelfControl(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.30","enabled":false}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable on main: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(mc.savedCfg.SelfControlClients) != 0 {
+		t.Errorf("expected stale self-control entry cleared, got %v", mc.savedCfg.SelfControlClients)
+	}
+}
+
+func TestHandleSetClientSelfControl_RejectsCoveredClientOnEnable(t *testing.T) {
+	mc := &mockConfig{
+		cfg: &vpnconfig.VPNDirectorConfig{
+			SelfControlClients: []string{"192.168.50.10"},
+			Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.0/24"}},
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{
+					"wgc1": {Clients: []string{"192.168.50.10"}},
+				},
+			},
+		},
+	}
+	deps := newTestDeps(t)
+	deps.Config = mc
+
+	// Enabling fails with 400 naming the covering entry and route.
+	rec := httptest.NewRecorder()
+	handleSetClientSelfControl(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.10","enabled":true}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("enable covered: expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	wantErr := "self-control is not supported for 192.168.50.10: 192.168.50.0/24 on xray covers it"
+	var resp map[string]string
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp["error"] != wantErr {
+		t.Errorf("error = %q, want %q", resp["error"], wantErr)
+	}
+	if mc.savedCfg != nil {
+		t.Errorf("expected no save on 400, got %+v", mc.savedCfg)
+	}
+
+	// Disabling stays allowed so an admin can remove an existing entry.
+	rec = httptest.NewRecorder()
+	handleSetClientSelfControl(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.10","enabled":false}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable covered: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(mc.savedCfg.SelfControlClients) != 0 {
+		t.Errorf("expected self_control_clients cleared, got %v", mc.savedCfg.SelfControlClients)
+	}
+}
+
+func TestHandleSetClientSelfControl_NotFound(t *testing.T) {
+	mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+	deps := newTestDeps(t)
+	deps.Config = mc
+
+	rec := httptest.NewRecorder()
+	handleSetClientSelfControl(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.99","enabled":true}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleSetClientSelfControl_RequiresAuth(t *testing.T) {
+	deps := newTestDeps(t)
+	router := NewRouter(deps, nil)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest("POST", "/api/clients/self-control",
+		strings.NewReader(`{"ip":"192.168.50.10","enabled":true}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleDeleteClient_ClearsSelfControl(t *testing.T) {
+	mc := &mockConfig{
+		cfg: &vpnconfig.VPNDirectorConfig{
+			SelfControlClients: []string{"192.168.50.10", "192.168.50.20"},
+			Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.10/32", "192.168.50.20"}},
+		},
+	}
+	deps := newTestDeps(t)
+	deps.Config = mc
+
+	rec := httptest.NewRecorder()
+	handleDeleteClient(deps).ServeHTTP(rec, httptest.NewRequest("DELETE", "/api/clients?ip=192.168.50.10", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(mc.savedCfg.SelfControlClients) != 1 || mc.savedCfg.SelfControlClients[0] != "192.168.50.20" {
+		t.Errorf("expected SelfControlClients=[192.168.50.20], got %v", mc.savedCfg.SelfControlClients)
+	}
+}
