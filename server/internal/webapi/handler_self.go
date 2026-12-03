@@ -26,8 +26,9 @@ const (
 	selfMutationWindow = time.Minute
 )
 
-// errSelfNoChange signals an idempotent /api/self mutation that needed neither
-// a config write nor vpn-director.sh apply.
+// errSelfNoChange signals an idempotent /api/self mutation whose state is
+// already in vpn-director.json: the config write is skipped while the apply
+// still runs so repeating an action after a failed apply reconciles the router.
 var errSelfNoChange = errors.New("self state unchanged")
 
 type selfRouteInfo struct {
@@ -84,7 +85,7 @@ func writeSelfError(w http.ResponseWriter, status int, code, message, ip string,
 }
 
 func writeSelfResult(w http.ResponseWriter, err error) {
-	if err == nil || errors.Is(err, errSelfNoChange) {
+	if err == nil {
 		jsonOK(w, map[string]bool{"ok": true})
 		return
 	}
@@ -457,10 +458,12 @@ func precheckSelfMutation(w http.ResponseWriter, r *http.Request, deps *Deps, re
 
 // updateAndApplySelf is updateAndApply for /api/self mutations: it runs
 // ApplyUnlessStopped so a concurrent stop from SSH or Telegram is not undone.
-// If the script skipped the apply because a stop took the lock first, the saved
-// config change stays on disk and the caller gets 409 vpn_stopped.
+// An errSelfNoChange from mutate skips the config write while still running
+// the apply so repeating an action after a failed apply reconciles the router.
+// If the script skipped the apply because a stop took the lock first, the
+// saved config change stays on disk and the caller gets 409 vpn_stopped.
 func updateAndApplySelf(deps *Deps, mutate func(cfg *vpnconfig.VPNDirectorConfig) error) error {
-	if err := deps.Config.UpdateVPNConfig(mutate); err != nil {
+	if err := deps.Config.UpdateVPNConfig(mutate); err != nil && !errors.Is(err, errSelfNoChange) {
 		return err
 	}
 	if err := deps.VPN.ApplyUnlessStopped(); err != nil {
@@ -606,7 +609,7 @@ func handleSelfRoute(deps *Deps) http.HandlerFunc {
 			}
 			return nil
 		})
-		if err != nil {
+		if err != nil && !errors.Is(err, errSelfNoChange) {
 			writeSelfResult(w, err)
 			return
 		}

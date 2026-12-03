@@ -384,31 +384,31 @@ func TestSelf_PauseResumeIdempotentAndStopFence(t *testing.T) {
 		SelfControlClients: []string{"192.168.50.10"},
 		Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.10"}},
 	}
-	deps, _, mv := newSelfTestDeps(t, cfg)
+	deps, mc, mv := newSelfTestDeps(t, cfg)
 	router := NewRouter(deps, nil)
 
-	// First pause applies once; second pause is idempotent no-op.
+	// First pause saves and applies; second pause writes nothing but still applies.
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/pause", "192.168.50.10:54321", ""))
-	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
-		t.Fatalf("pause 1: code=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls)
+	if rec.Code != http.StatusOK || mc.saveCalls != 1 || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
+		t.Fatalf("pause 1: code=%d saveCalls=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mc.saveCalls, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/pause", "192.168.50.10:54321", ""))
-	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
-		t.Fatalf("pause 2 (idempotent): code=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls)
+	if rec.Code != http.StatusOK || mc.saveCalls != 1 || mv.applyUnlessStoppedCalls != 2 || mv.applyCalls != 0 {
+		t.Fatalf("pause 2 (idempotent): code=%d saveCalls=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mc.saveCalls, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 
-	// First resume applies; second resume is idempotent no-op.
+	// First resume saves and applies; second resume writes nothing but still applies.
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/resume", "192.168.50.10:54321", ""))
-	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 2 || mv.applyCalls != 0 {
-		t.Fatalf("resume 1: code=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls)
+	if rec.Code != http.StatusOK || mc.saveCalls != 2 || mv.applyUnlessStoppedCalls != 3 || mv.applyCalls != 0 {
+		t.Fatalf("resume 1: code=%d saveCalls=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mc.saveCalls, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/resume", "192.168.50.10:54321", ""))
-	if rec.Code != http.StatusOK || mv.applyUnlessStoppedCalls != 2 || mv.applyCalls != 0 {
-		t.Fatalf("resume 2 (idempotent): code=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mv.applyUnlessStoppedCalls, mv.applyCalls)
+	if rec.Code != http.StatusOK || mc.saveCalls != 2 || mv.applyUnlessStoppedCalls != 4 || mv.applyCalls != 0 {
+		t.Fatalf("resume 2 (idempotent): code=%d saveCalls=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mc.saveCalls, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 
 	// Queued mutations must re-check StoppedMarker and SelfControlClients AFTER
@@ -630,7 +630,7 @@ func TestSelf_RouteMoveAndCommittedFailover(t *testing.T) {
 		t.Errorf("paused state lost on move: %v", mc.savedCfg.PausedClients)
 	}
 
-	// Committed failover: route="xray" is no-op; route=fo.Tunnel detaches failover with NO Apply.
+	// Committed failover: route="xray" writes nothing but still applies; route=fo.Tunnel detaches failover with NO Apply.
 	cfg.PausedClients = nil
 	cfg.Xray.Clients = nil
 	cfg.Xray.Failover = &vpnconfig.XrayFailover{
@@ -644,17 +644,93 @@ func TestSelf_RouteMoveAndCommittedFailover(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/route", "192.168.50.10:54321", `{"route":"xray"}`))
-	if rec.Code != http.StatusOK || mc.savedCfg != nil || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
-		t.Fatalf("failover route=xray: code=%d saved=%v applyUnlessStopped=%d applyCalls=%d", rec.Code, mc.savedCfg != nil, mv.applyUnlessStoppedCalls, mv.applyCalls)
+	if rec.Code != http.StatusOK || mc.savedCfg != nil || mc.saveCalls != 1 || mv.applyUnlessStoppedCalls != 2 || mv.applyCalls != 0 {
+		t.Fatalf("failover route=xray: code=%d saved=%v saveCalls=%d applyUnlessStopped=%d applyCalls=%d", rec.Code, mc.savedCfg != nil, mc.saveCalls, mv.applyUnlessStoppedCalls, mv.applyCalls)
 	}
 
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, selfReq("POST", "/api/self/route", "192.168.50.10:54321", `{"route":"wgc1"}`))
-	if rec.Code != http.StatusOK || mc.savedCfg == nil || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
-		t.Fatalf("failover route=wgc1: code=%d saved=%v applyUnlessStopped=%d applyCalls=%d body=%s", rec.Code, mc.savedCfg != nil, mv.applyUnlessStoppedCalls, mv.applyCalls, rec.Body.String())
+	if rec.Code != http.StatusOK || mc.savedCfg == nil || mc.saveCalls != 2 || mv.applyUnlessStoppedCalls != 2 || mv.applyCalls != 0 {
+		t.Fatalf("failover route=wgc1: code=%d saved=%v saveCalls=%d applyUnlessStopped=%d applyCalls=%d body=%s", rec.Code, mc.savedCfg != nil, mc.saveCalls, mv.applyUnlessStoppedCalls, mv.applyCalls, rec.Body.String())
 	}
 	if len(mc.savedCfg.Xray.Failover.Clients) != 0 {
 		t.Errorf("expected failover detached, got %+v", mc.savedCfg.Xray.Failover)
+	}
+}
+
+func TestSelf_RepeatAfterFailedApplyReconcilesRouter(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		path          string
+		body          string
+		initialPaused []string
+	}{
+		{
+			name: "pause",
+			path: "/api/self/pause",
+		},
+		{
+			name:          "resume",
+			path:          "/api/self/resume",
+			initialPaused: []string{"192.168.50.10"},
+		},
+		{
+			name: "route",
+			path: "/api/self/route",
+			body: `{"route":"wgc1"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &vpnconfig.VPNDirectorConfig{
+				PausedClients:      tc.initialPaused,
+				SelfControlClients: []string{"192.168.50.10"},
+				Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.10"}},
+				TunnelDirector: vpnconfig.TunnelDirectorConfig{
+					Tunnels: map[string]vpnconfig.TunnelConfig{
+						"wgc1": {},
+					},
+				},
+			}
+			deps, mc, mv := newSelfTestDeps(t, cfg)
+			mv.onApplyUnlessStopped = func() error {
+				if mv.applyUnlessStoppedCalls == 1 {
+					return errors.New("apply failed")
+				}
+				return nil
+			}
+			router := NewRouter(deps, nil)
+
+			// First attempt saves the config change and fails on apply -> 500 with saved: true.
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, selfReq("POST", tc.path, "192.168.50.10:54321", tc.body))
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("%s 1st attempt: expected 500, got %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+			var errResp map[string]any
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+				t.Fatalf("%s decode: %v", tc.name, err)
+			}
+			if errResp["saved"] != true {
+				t.Fatalf("%s 1st attempt: expected saved=true, got %v", tc.name, errResp)
+			}
+			if mc.saveCalls != 1 || mv.applyUnlessStoppedCalls != 1 || mv.applyCalls != 0 {
+				t.Fatalf("%s 1st attempt: saveCalls=%d applyUnlessStopped=%d applyCalls=%d", tc.name, mc.saveCalls, mv.applyUnlessStoppedCalls, mv.applyCalls)
+			}
+			firstSaved := mc.savedCfg
+
+			// Repeated identical request writes nothing (saveCalls unchanged) but runs ApplyUnlessStopped again -> 200.
+			rec = httptest.NewRecorder()
+			router.ServeHTTP(rec, selfReq("POST", tc.path, "192.168.50.10:54321", tc.body))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s repeat: expected 200, got %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+			if mc.saveCalls != 1 || mc.savedCfg != firstSaved {
+				t.Fatalf("%s repeat: expected no extra config write (saveCalls=%d)", tc.name, mc.saveCalls)
+			}
+			if mv.applyUnlessStoppedCalls != 2 || mv.applyCalls != 0 {
+				t.Fatalf("%s repeat: applyUnlessStopped=%d applyCalls=%d, want 2 and 0", tc.name, mv.applyUnlessStoppedCalls, mv.applyCalls)
+			}
+		})
 	}
 }
 
