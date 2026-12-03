@@ -98,6 +98,9 @@ func MoveClient(cfg *VPNDirectorConfig, addr, route string) MoveResult {
 		}
 		cfg.PausedClients = paused
 	}
+	if route == "main" {
+		RemoveSelfControl(cfg, addr)
+	}
 	DetachFailoverClient(cfg, addr)
 	return ClientMoved
 }

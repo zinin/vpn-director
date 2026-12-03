@@ -62,6 +62,7 @@ type ConfigStore interface {
 type VPNDirector interface {
 	Status() (string, error)
 	Apply() error
+	ApplyUnlessStopped() error
 	Restart() error
 	RestartXray() error
 	Stop() error

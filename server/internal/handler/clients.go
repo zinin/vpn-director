@@ -256,6 +256,7 @@ func (h *ClientsHandler) handleRemove(chatID int64, msgID int, ip string) {
 			c.TunnelDirector.Tunnels[route] = tunnel
 		}
 		c.PausedClients = removeString(c.PausedClients, ip)
+		vpnconfig.RemoveSelfControl(c, ip)
 		// Gone is gone: a failover restore must not bring it back.
 		vpnconfig.DetachFailoverClient(c, ip)
 		cfg = c

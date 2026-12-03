@@ -92,6 +92,20 @@ function isMovable(client: ClientInfo): boolean {
   return prefix === undefined || (/^\d+$/.test(prefix) && Number(prefix) <= 32)
 }
 
+// Self-control applies only to individual RFC1918 IPv4 hosts (bare IP or /32)
+// on a VPN route (not subnets and not "main").
+function isSelfControlEligible(client: ClientInfo): boolean {
+  if (client.route === 'main') return false
+  const [addr, prefix, ...rest] = client.ip.trim().split('/')
+  if (rest.length > 0) return false
+  if (prefix !== undefined && prefix !== '32') return false
+  const octets = addr.split('.')
+  if (octets.length !== 4) return false
+  if (!octets.every((o) => /^(0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255)) return false
+  const [a, b] = octets.map(Number)
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+}
+
 function confirmDown(route: string, verb: string): boolean {
   return confirm(
     `${route} is down: until it is up, Tunnel Director blocks the traffic this client would send through it (excluded destinations still go direct). ${verb} anyway?`,
@@ -275,6 +289,21 @@ async function resumeClient(ip: string) {
   }
 }
 
+async function toggleSelfControl(client: ClientInfo, event: Event) {
+  const input = event.target as HTMLInputElement
+  const enabled = input.checked
+  actionLoading.value = 'self:' + client.ip
+  try {
+    await api.setClientSelfControl(client.ip, enabled)
+    await loadClients()
+  } catch (e: any) {
+    input.checked = !!client.self_control
+    await reportError(e)
+  } finally {
+    actionLoading.value = ''
+  }
+}
+
 async function removeClient(ip: string) {
   if (!confirm('Remove client ' + ip + '?')) return
   actionLoading.value = 'remove:' + ip
@@ -339,6 +368,7 @@ onMounted(async () => {
             <th>IP</th>
             <th>Route</th>
             <th>Status</th>
+            <th>Self-Control</th>
             <th>Actions</th>
           </tr>
         </thead>
@@ -363,6 +393,20 @@ onMounted(async () => {
             <td>
               <span v-if="!client.paused" class="badge badge-green">Active</span>
               <span v-else class="badge badge-grey">Paused</span>
+            </td>
+            <td>
+              <input
+                v-if="isSelfControlEligible(client)"
+                type="checkbox"
+                :aria-label="'Self-control for ' + client.ip"
+                :checked="!!client.self_control"
+                :disabled="!!actionLoading"
+                @change="toggleSelfControl(client, $event)"
+              />
+              <span
+                v-else
+                title="Self-control is only available for individual LAN IPv4 VPN clients"
+              >—</span>
             </td>
             <td style="display: flex; gap: 0.35rem;">
               <button

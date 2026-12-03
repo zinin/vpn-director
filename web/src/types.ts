@@ -78,6 +78,7 @@ export interface ClientInfo {
   ip: string
   route: string
   paused: boolean
+  self_control: boolean
 }
 
 export interface StatusResponse {

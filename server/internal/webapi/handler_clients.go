@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/zinin/vpn-director/server/internal/service"
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
 )
 
@@ -112,10 +113,14 @@ func handleAddClient(deps *Deps) http.HandlerFunc {
 // client would be on no route at all. It writes the error response itself and
 // returns false when the handler must stop.
 func checkClientRoute(w http.ResponseWriter, deps *Deps, ip, route string) bool {
+	return checkClientRouteOpts(w, deps, ip, route, false)
+}
+
+func checkClientRouteOpts(w http.ResponseWriter, deps *Deps, ip, route string, allowDevLoopback bool) bool {
 	if route == "xray" {
 		return true
 	}
-	if !vpnconfig.TDCarries(ip) {
+	if !vpnconfig.TDCarries(ip) && !(allowDevLoopback && ip == "127.0.0.1") {
 		jsonError(w, http.StatusBadRequest,
 			"invalid route: Tunnel Director routes private IPv4 addresses and networks only (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16); this client can go on xray")
 		return false
@@ -290,9 +295,55 @@ func handleDeleteClient(deps *Deps) http.HandlerFunc {
 				cfg.TunnelDirector.Tunnels[name] = tunnel
 			}
 			cfg.PausedClients = removeAddr(cfg.PausedClients, ip)
+			vpnconfig.RemoveSelfControl(cfg, ip)
 			// Gone is gone: the restore must not bring it back, and an
 			// address added again later is a new client, not the snapshot.
 			vpnconfig.DetachFailoverClient(cfg, ip)
+			return nil
+		}))
+	}
+}
+
+// setSelfControlRequest is the expected JSON body for POST /api/clients/self-control.
+type setSelfControlRequest struct {
+	IP      string `json:"ip"`
+	Enabled bool   `json:"enabled"`
+}
+
+// handleSetClientSelfControl toggles whether an individual LAN IPv4 VPN client
+// may pause, resume, or move its own route via the passwordless /api/self API.
+// Changing this permission does not touch firewall or routing rules, so it
+// updates vpn-director.json directly without OpMutex or vpn-director.sh apply.
+func handleSetClientSelfControl(deps *Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		extendWriteDeadline(w, service.ConfigLockTimeout+deadlineSlack)
+		var req setSelfControlRequest
+		if err := decodeJSON(r, &req); err != nil {
+			jsonError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		norm, ok := vpnconfig.IsSingleHostIPv4(req.IP)
+		if !ok {
+			jsonError(w, http.StatusBadRequest, "self-control is only supported for individual LAN IPv4 clients")
+			return
+		}
+
+		writeSaveApplyResult(w, deps.Config.UpdateVPNConfig(func(cfg *vpnconfig.VPNDirectorConfig) error {
+			if _, found := findClient(cfg, norm); !found {
+				return &httpError{status: http.StatusNotFound, msg: "client not found"}
+			}
+			if req.Enabled {
+				if !vpnconfig.ClientHasNonMainRoute(cfg, norm) {
+					return &httpError{status: http.StatusBadRequest, msg: "self-control is not supported for clients on main"}
+				}
+				if route, entry, covered := vpnconfig.CoveringEntry(cfg, norm); covered {
+					return &httpError{
+						status: http.StatusBadRequest,
+						msg:    fmt.Sprintf("self-control is not supported for %s: %s on %s covers it", norm, entry, route),
+					}
+				}
+			}
+			vpnconfig.SetSelfControl(cfg, norm, req.Enabled)
 			return nil
 		}))
 	}

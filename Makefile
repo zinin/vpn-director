@@ -1,4 +1,4 @@
-.PHONY: web web-embed build-webui build-webui-arm64 build-webui-arm build-webui-mipsle build-bot build-bot-arm64 build-bot-arm build-bot-mipsle build-watchd build-watchd-arm64 build-watchd-arm build-watchd-mipsle build-all clean
+.PHONY: web web-embed build-webui build-webui-arm64 build-webui-arm build-webui-mipsle build-bot build-bot-arm64 build-bot-arm build-bot-mipsle build-watchd build-watchd-arm64 build-watchd-arm build-watchd-mipsle build-all test-windows clean
 
 # Build Vue SPA
 web:
@@ -51,6 +51,10 @@ build-watchd-mipsle:
 
 # Build all
 build-all: build-webui-arm64 build-webui-arm build-webui-mipsle build-bot-arm64 build-bot-arm build-bot-mipsle build-watchd-arm64 build-watchd-arm build-watchd-mipsle
+
+# Test Windows tray client (cross-platform Rust unit tests)
+test-windows:
+	cd windows && cargo test
 
 clean:
 	rm -rf web/dist server/cmd/webui/web/dist

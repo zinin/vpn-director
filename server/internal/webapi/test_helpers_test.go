@@ -21,22 +21,47 @@ import (
 
 // mockVPN implements service.VPNDirector for testing.
 type mockVPN struct {
-	statusOutput string
-	err          error
-	applyCalls   int // number of Apply() calls, to assert auto-apply
-	updateCalls  int // number of Update() calls
-	platform     vpnconfig.PlatformInfo
-	platformErr  error
+	mu                      sync.Mutex
+	statusOutput            string
+	err                     error
+	applyCalls              int // number of Apply() calls, to assert auto-apply
+	applyUnlessStoppedCalls int // number of ApplyUnlessStopped() calls
+	onApplyUnlessStopped    func() error
+	updateCalls             int // number of Update() calls
+	platform                vpnconfig.PlatformInfo
+	platformErr             error
+	platformCalls           int
+	onPlatform              func() (vpnconfig.PlatformInfo, error)
 }
 
 func (m *mockVPN) Status() (string, error) { return m.statusOutput, m.err }
 func (m *mockVPN) Apply() error            { m.applyCalls++; return m.err }
-func (m *mockVPN) Restart() error          { return m.err }
-func (m *mockVPN) RestartXray() error      { return m.err }
-func (m *mockVPN) Stop() error             { return m.err }
-func (m *mockVPN) Update() error           { m.updateCalls++; return m.err }
+func (m *mockVPN) ApplyUnlessStopped() error {
+	m.applyUnlessStoppedCalls++
+	if m.onApplyUnlessStopped != nil {
+		return m.onApplyUnlessStopped()
+	}
+	return m.err
+}
+func (m *mockVPN) Restart() error     { return m.err }
+func (m *mockVPN) RestartXray() error { return m.err }
+func (m *mockVPN) Stop() error        { return m.err }
+func (m *mockVPN) Update() error      { m.updateCalls++; return m.err }
 func (m *mockVPN) Platform() (vpnconfig.PlatformInfo, error) {
-	return m.platform, m.platformErr
+	m.mu.Lock()
+	m.platformCalls++
+	fn := m.onPlatform
+	info, err := m.platform, m.platformErr
+	m.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return info, err
+}
+func (m *mockVPN) platformCallCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.platformCalls
 }
 
 // mockNetwork implements service.NetworkInfo for testing.
@@ -66,6 +91,7 @@ type mockConfig struct {
 	err           error
 	saveVPNCfgErr error                        // independent error for the save step of UpdateVPNConfig
 	savedCfg      *vpnconfig.VPNDirectorConfig // captured by UpdateVPNConfig
+	saveCalls     int                          // number of saves committed by UpdateVPNConfig
 	updateErr     error                        // returned by UpdateVPNConfig before fn runs, e.g. service.ErrConfigLockTimeout
 	// subs are the subscription files. UpdateVPNConfig serializes on upd as
 	// the flock does, and subsMu guards subs: RefreshAll runs one refresh per
@@ -142,6 +168,7 @@ func (m *mockConfig) UpdateVPNConfig(fn func(*vpnconfig.VPNDirectorConfig) error
 		return err
 	}
 	m.savedCfg = m.cfg
+	m.saveCalls++
 	return m.saveVPNCfgErr
 }
 

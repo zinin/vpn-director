@@ -42,3 +42,7 @@ server/cmd/webui/web/
 # Playwright MCP browser-session artefacts
 .playwright-mcp/
 playwright-mcp.config.json
+
+# Windows Rust tray client build artifacts
+windows/target/
+windows/dist/
