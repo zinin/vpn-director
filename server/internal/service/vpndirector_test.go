@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zinin/vpn-director/server/internal/shell"
+	"github.com/zinin/vpn-director/server/internal/vpnconfig"
 )
 
 type mockExecutor struct {
@@ -251,6 +252,7 @@ func TestVPNDirectorService_Timeouts(t *testing.T) {
 	}{
 		{"status", func(s *VPNDirectorService) error { _, err := s.Status(); return err }, StatusTimeout},
 		{"apply", (*VPNDirectorService).Apply, ApplyTimeout},
+		{"apply vpn-only", (*VPNDirectorService).ApplyVPNOnly, ApplyTimeout},
 		{"restart", (*VPNDirectorService).Restart, ApplyTimeout},
 		{"restart xray", (*VPNDirectorService).RestartXray, ApplyTimeout},
 		{"restart xray-process", (*VPNDirectorService).RestartXrayProcessUnlessStopped, ApplyTimeout},
@@ -311,6 +313,95 @@ func TestVPNDirectorService_PlatformErrors(t *testing.T) {
 	}
 	mock = &mockExecutor{err: errors.New("command timed out after 30s")}
 	if _, err := NewVPNDirectorService("/opt/vpn-director", mock).Platform(); err == nil {
+		t.Error("executor error: want it back")
+	}
+}
+
+func TestVPNDirectorService_ApplyVPNOnly(t *testing.T) {
+	mock := &mockExecutor{result: &shell.Result{Output: "applied", ExitCode: 0}}
+	svc := NewVPNDirectorService("/opt/vpn-director", mock)
+
+	if err := svc.ApplyVPNOnly(); err != nil {
+		t.Fatalf("ApplyVPNOnly() unexpected error: %v", err)
+	}
+	if len(mock.calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(mock.calls))
+	}
+	if mock.calls[0][0] != "/opt/vpn-director/vpn-director.sh" {
+		t.Errorf("wrong script path: %v", mock.calls[0])
+	}
+	assertCall(t, mock.calls[0], "--wait", "apply", "vpn-only")
+	assertTimeout(t, mock.timeouts[0], ApplyTimeout)
+}
+
+func TestVPNDirectorService_ApplyVPNOnlyErrors(t *testing.T) {
+	mock := &mockExecutor{result: &shell.Result{Output: "ipset create failed", ExitCode: 1}}
+	err := NewVPNDirectorService("/opt/vpn-director", mock).ApplyVPNOnly()
+	if err == nil {
+		t.Fatal("expected error for non-zero exit, got nil")
+	}
+	if !strings.Contains(err.Error(), "ipset create failed") {
+		t.Errorf("error should carry script output, got %q", err.Error())
+	}
+
+	mock = &mockExecutor{err: errors.New("exec failed")}
+	if err := NewVPNDirectorService("/opt/vpn-director", mock).ApplyVPNOnly(); err == nil {
+		t.Error("expected executor error, got nil")
+	}
+}
+
+func TestVPNDirectorService_VPNOnlyStatus(t *testing.T) {
+	out := "2026-12-03T01:00:00 WARN  [vpn-director] - Router IPv6 is enabled; VPN-only direct block protects IPv4 only\n" +
+		`{"active":true,"services":["anthropic"],"prefixes":["153.61.0.0/16","160.79.104.0/21","216.73.216.0/22"],"layer1_ok":true,"layer2_active":true,"layer2_routes":3,"ipv6_enabled":true,"last_error":""}` + "\n\n"
+	mock := &mockExecutor{result: &shell.Result{Output: out, ExitCode: 0}}
+	svc := NewVPNDirectorService("/opt/vpn-director", mock)
+
+	st, err := svc.VPNOnlyStatus()
+	if err != nil {
+		t.Fatalf("VPNOnlyStatus() error: %v", err)
+	}
+	want := vpnconfig.VPNOnlyRuntimeStatus{
+		Active:       true,
+		Services:     []string{"anthropic"},
+		Prefixes:     []string{"153.61.0.0/16", "160.79.104.0/21", "216.73.216.0/22"},
+		Layer1OK:     true,
+		Layer2Active: true,
+		Layer2Routes: 3,
+		IPv6Enabled:  true,
+		LastError:    "",
+	}
+	if !reflect.DeepEqual(st, want) {
+		t.Errorf("VPNOnlyStatus() = %+v, want %+v", st, want)
+	}
+	if len(mock.calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(mock.calls))
+	}
+	if mock.calls[0][0] != "/opt/vpn-director/vpn-director.sh" {
+		t.Errorf("wrong script path: %v", mock.calls[0])
+	}
+	// No --wait: status takes no lock.
+	assertCall(t, mock.calls[0], "status", "vpn-only", "--json")
+	assertTimeout(t, mock.timeouts[0], StatusTimeout)
+}
+
+func TestVPNDirectorService_VPNOnlyStatusErrors(t *testing.T) {
+	mock := &mockExecutor{result: &shell.Result{Output: "vpnonly.sh missing", ExitCode: 1}}
+	if _, err := NewVPNDirectorService("/opt/vpn-director", mock).VPNOnlyStatus(); err == nil || !strings.Contains(err.Error(), "vpnonly.sh missing") {
+		t.Errorf("non-zero exit: err = %v, want script output", err)
+	}
+
+	mock = &mockExecutor{result: &shell.Result{Output: "not json\n", ExitCode: 0}}
+	if _, err := NewVPNDirectorService("/opt/vpn-director", mock).VPNOnlyStatus(); err == nil {
+		t.Error("invalid JSON: want decode error")
+	}
+
+	mock = &mockExecutor{result: &shell.Result{Output: "", ExitCode: 0}}
+	if _, err := NewVPNDirectorService("/opt/vpn-director", mock).VPNOnlyStatus(); err == nil {
+		t.Error("empty output: want decode error")
+	}
+
+	mock = &mockExecutor{err: errors.New("command timed out after 30s")}
+	if _, err := NewVPNDirectorService("/opt/vpn-director", mock).VPNOnlyStatus(); err == nil {
 		t.Error("executor error: want it back")
 	}
 }

@@ -9,6 +9,7 @@ Selective traffic routing through Xray TPROXY and OpenVPN/WireGuard tunnels.
 - **Xray TPROXY**: Transparent proxy for selected LAN clients via VLESS, VMess, Trojan, Shadowsocks or Hysteria2
 - **Tunnel Director**: Route traffic through OpenVPN/WireGuard by destination
 - **Country-based routing**: Route traffic directly or through VPN based on destination geography
+- **VPN-Only Services**: Block direct ISP WAN IPv4 egress to selected services (e.g. Anthropic) from all LAN devices and the router itself
 - **Web UI**: HTTPS web interface for managing VPN Director from the browser
 - **Telegram Bot**: Remote management via Telegram (status, config, restart)
 - **Easy installation**: One-command setup with interactive configuration
@@ -106,16 +107,19 @@ After installation, configs are located at:
 # VPN Director CLI
 /opt/vpn-director/vpn-director.sh status              # Show all status
 /opt/vpn-director/vpn-director.sh apply               # Apply configuration
-/opt/vpn-director/vpn-director.sh stop                # Stop all components
+/opt/vpn-director/vpn-director.sh stop                # Stop Xray and Tunnel Director (preserves active VPN-only direct-WAN block)
 /opt/vpn-director/vpn-director.sh restart             # Restart Xray, rebuild all in place without a stop
 /opt/vpn-director/vpn-director.sh update              # Download fresh country lists + reapply (--force: accept a list that shrank)
 /opt/vpn-director/vpn-director.sh update --accept CC=FP  # Take the refused list of CC the Telegram bot asked about (FP: pending[].fingerprint in data/ipsets/freshness.json)
-/opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route a tunnel lost, or the fuse a WAN event blew (cron, every minute)
+/opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route a tunnel lost, the fuse a WAN event blew, or drifted vpn-only rules (cron, every minute)
 /opt/vpn-director/vpn-director.sh hooks               # Merlin: put the VPN Director line back into the /jffs/scripts hooks (install and update do it)
 
 # Component-specific
 /opt/vpn-director/vpn-director.sh status tunnel       # Tunnel Director status only
 /opt/vpn-director/vpn-director.sh status ipset        # IPSet status only
+/opt/vpn-director/vpn-director.sh status vpn-only     # VPN-only direct-WAN block status (--json for JSON)
+/opt/vpn-director/vpn-director.sh apply vpn-only      # Apply VPN-only direct-WAN block alone
+/opt/vpn-director/vpn-director.sh stop vpn-only       # Disable and tear down VPN-only direct-WAN block
 /opt/vpn-director/vpn-director.sh restart xray        # Restart Xray, TPROXY applied again in place
 
 # Options (can be used with any command)
@@ -151,7 +155,7 @@ A self-signed TLS certificate is generated automatically during installation. Yo
 | **Clients** | LAN client routing: add, change the route in place, pause/resume, delete |
 | **Exclusions** | Country and IP/CIDR exclusion lists |
 | **Logs** | Log viewer (bot, vpn, xray, webui, watchd) |
-| **Settings** | Version, self-update, configuration |
+| **Settings** | VPN-Only Services, version, self-update, configuration |
 
 ### Configuration
 
@@ -191,11 +195,13 @@ Updates are authenticated by TLS to github.com and nothing else — there is no 
 
 > **Upgrading from v0.11.x or earlier.** The updater built into those releases downloads a fixed file list without `lib/platform.sh`, so pressing «Update» installs this release incompletely: the shell CLI, the firewall hooks and the daily update stop working (the Xray TPROXY and Tunnel Director rules are no longer re-applied after a firewall restart) until you re-run the [Quick Install](#quick-install) command once. The Web UI and the bot themselves keep running. Every later update reads the release manifest and needs no such step.
 
+> **Downgrading or removing VPN Director with VPN-Only Services enabled.** Full `vpn-director.sh stop` intentionally keeps VPN-only direct-WAN blocking active. Before downgrading to a release without VPN-Only Services or uninstalling VPN Director by hand, run both `/opt/vpn-director/vpn-director.sh stop` and `/opt/vpn-director/vpn-director.sh stop vpn-only` so the `VPD_VPN_ONLY` filter rules and `proto 199` `table main` routes do not remain active until reboot.
+
 > **Upgrading from v0.24.0 or earlier on Asuswrt-Merlin.** The firmware flushes its ip rule list when a WAN comes up - the cable plugged back in, the backup WAN taking over or handing back, an Apply on the WAN page - and the routing rules of every earlier release went with it: devices on a tunnel or on Xray left through the WAN until an apply put the rules back. This release keeps them off the WAN through it ([What remains](#changing-a-clients-route)), and the update applies the configuration as it ends.
 >
 > - OpenVPN and WireGuard tunnels route through tables of Tunnel Director's own (2000 and up), no longer through the firmware's `ovpnc1`-`ovpnc5` and `wgc1`-`wgc5`, which the firmware refills with a route to the WAN whenever a client starts. A device on a tunnel reaches the networks behind the WAN - the upstream router, the modem - only through its tunnel's `exclude`, as on KeeneticOS already, and so do guest networks, the clients of the router's own VPN server and static routes: add such networks to `exclude` if your devices need them directly.
 > - The update adds our line to `/jffs/scripts/openvpn-event` and `/jffs/scripts/wgclient-start`: a tunnel that comes back gets its route back at once ([Startup Scripts](#startup-scripts)).
-> - Going back to v0.24.0 or earlier: run `vpn-director.sh stop` with this release first. It removes the rules at preferences 0 and 1; an older release knows neither, and after the next WAN event they would refuse its devices on a tunnel or on Xray for good. A reboot clears them too. The same goes for removing VPN Director by hand: `stop` first.
+> - Going back to v0.24.0 or earlier: run `vpn-director.sh stop` (and `vpn-director.sh stop vpn-only` if VPN-Only Services are enabled) with this release first. It removes the rules at preferences 0 and 1; an older release knows neither, and after the next WAN event they would refuse its devices on a tunnel or on Xray for good. A reboot clears them too. The same goes for removing VPN Director by hand: `stop` and `stop vpn-only` first.
 
 > **Upgrading from v0.23.0 or earlier on Asuswrt-Merlin.** The firmware runs everything under umask 0, and earlier releases left `/opt/vpn-director` writable by every process on the router, `telegram-bot.json` with the bot token included. The update:
 >
@@ -238,9 +244,10 @@ Remote management via Telegram with username-based authorization.
 | `/subs` | Subscriptions: refresh, rename, delete |
 | `/exclude` | Manage excluded IPs/CIDRs |
 | `/clients` | Manage VPN clients: move between routes, pause, remove |
+| `/vpnonly [<service> on\|off]` | Block direct WAN to VPN-only services (status, inline buttons, or direct toggle) |
 | `/configure` | Configuration wizard |
 | `/restart` | Restart VPN Director |
-| `/stop` | Stop VPN Director |
+| `/stop` | Stop VPN Director (leaves active VPN-only direct-WAN block intact) |
 | `/logs [bot\|vpn\|xray\|webui\|watchd\|all] [N]` | Recent logs (default: all, 20 lines) |
 | `/ip` | External IP |
 | `/update` | Update to latest release |
@@ -348,6 +355,35 @@ What remains:
 - Only a full `apply`, `restart` or `update` moves a client between Xray and a tunnel. The Web UI and the bot move clients with a full apply (a server switch, which changes no client's route, runs `restart xray`). After moving a client by hand in `vpn-director.json`, run a full `vpn-director.sh apply`: `apply xray` and `restart xray` keep a client moved from Xray to a tunnel proxied until then, but `apply tunnel` and `restart tunnel`, which move a client between tunnels in place, add nothing to Xray, so a client moved from a tunnel to Xray goes out through the WAN until the full apply.
 - `/opt/etc/init.d/S99vpn-director restart` stops the service and starts it again, and the clients go out through the WAN in between; `vpn-director.sh restart` rebuilds in place.
 - IPv6 is routed by neither module: where the LAN has IPv6, a client's IPv6 traffic bypasses Xray and Tunnel Director.
+
+### VPN-Only Services (Anthropic)
+
+Opt-in direct-WAN IPv4 block for selected services, shipping with **Anthropic** (`AS399358` / ARIN `AP-2440`: `153.61.0.0/16`, `160.79.104.0/21`, `216.73.216.0/22`). When enabled, direct ISP WAN IPv4 traffic to those subnets is rejected from every LAN device (including unlisted, paused, `main`-routed, or excluded clients) and from processes running on the router itself, while clients routed through Xray TPROXY or a VPN tunnel (`wgc+`/`tun1+` on Merlin, `ovpn_br+`/`nwg+` on KeeneticOS, plus `tunnel_director.interfaces`) continue reaching the service normally.
+
+How to toggle it:
+
+- **Web UI**: open **Settings** → **VPN-Only Services (Block Direct WAN)** and click **Enable** / **Disable**.
+- **Telegram bot**: run `/vpnonly` for live status and inline toggle buttons, or `/vpnonly anthropic on` / `/vpnonly anthropic off`.
+- **CLI / `vpn-director.json`**:
+  ```json
+  {
+    "vpn_only": {
+      "services": ["anthropic"]
+    }
+  }
+  ```
+  Then run `/opt/vpn-director/vpn-director.sh apply vpn-only`. To disable via config, set `"services": []` and run `apply vpn-only`, or run `/opt/vpn-director/vpn-director.sh stop vpn-only` directly (config-independent). Optional `advanced.vpn_only.route_max` (default `64`, `0` disables Layer 2 `prohibit` routes in `table main` while keeping firewall blocking).
+
+Enforcement uses the built-in static IPv4 list (zero network calls during `apply` or firewall hooks) and combines a `filter` chain (`VPD_VPN_ONLY` at position 1 of `FORWARD` and `OUTPUT`, restored from snapshot across firmware firewall rebuilds) with guarded `prohibit` routes (`proto 199`) in `table main`. It stays active across `vpn-director.sh stop`, `S99vpn-director restart`, and firewall rebuilds, and is turned off only by an explicit disable or `stop vpn-only`. While a service is enabled, `vpn-director-watchd` runs a read-only daily check against ARIN RDAP (`AP-2440`) and RIPEstat (`AS399358`) and alerts in Telegram if new IPv4 prefixes appear outside the built-in list.
+
+Known limitations:
+
+- **IPv4 only**: VPN Director neither routes nor blocks IPv6. If IPv6 is enabled on your router, hosts with AAAA records (such as `claude.ai`) can still connect over ISP IPv6; `status`, Web UI, and `/vpnonly` display a warning whenever router IPv6 is enabled.
+- **Already-established connections**: existing direct connections opened before enabling (including flows on hardware/software fast path: `fcache` on Merlin, `fastnat` on KeeneticOS) can persist until apps reconnect or conntrack expires. Reconnect or restart apps after enabling.
+- **Domains outside Anthropic's IP ranges**: third-party cloud asset/updater hosts (such as `a-cdn.anthropic.com` and `downloads.claude.ai` on GCP) and AWS Bedrock / GCP Vertex AI endpoints are outside Anthropic's official IPv4 subnets.
+- **Pre-Entware boot window**: after a router reboot, rules are installed once Entware mounts and `S99vpn-director start` runs.
+- **Firewall rebuilds outside `table main`**: on routing tables that bypass `table main` (Keenetic LTE backup / user policies, Merlin Dual-WAN), there is a brief window during a firmware firewall rebuild before the hook restores the `filter` snapshot.
+- **Downgrade or manual uninstall**: run `/opt/vpn-director/vpn-director.sh stop vpn-only` (in addition to `vpn-director.sh stop`) before downgrading to a release without VPN-Only Services or removing VPN Director by hand, so `VPD_VPN_ONLY` rules and `proto 199` routes do not remain active until reboot.
 
 ### Country IPSets
 

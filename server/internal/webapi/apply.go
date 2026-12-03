@@ -29,19 +29,27 @@ type httpError struct {
 
 func (e *httpError) Error() string { return e.msg }
 
+// updateAndApplyWith mutates vpn-director.json under the config lock and then
+// runs applyFn so the config on disk matches the kernel state. Errors from
+// UpdateVPNConfig (load, lock, mutate, save) are returned as is; an applyFn
+// failure is wrapped in *errSavedNotApplied.
+func updateAndApplyWith(deps *Deps, applyFn func() error, mutate func(cfg *vpnconfig.VPNDirectorConfig) error) error {
+	if err := deps.Config.UpdateVPNConfig(mutate); err != nil {
+		return err
+	}
+	if err := applyFn(); err != nil {
+		return &errSavedNotApplied{cause: err}
+	}
+	return nil
+}
+
 // updateAndApply mutates vpn-director.json under the config lock and then
 // runs `vpn-director.sh apply`, mirroring the bot, so the config on disk
 // always matches the kernel state. Errors from UpdateVPNConfig (load, lock,
 // mutate, save) are returned as is; an apply failure is wrapped in
 // *errSavedNotApplied.
 func updateAndApply(deps *Deps, mutate func(cfg *vpnconfig.VPNDirectorConfig) error) error {
-	if err := deps.Config.UpdateVPNConfig(mutate); err != nil {
-		return err
-	}
-	if err := deps.VPN.Apply(); err != nil {
-		return &errSavedNotApplied{cause: err}
-	}
-	return nil
+	return updateAndApplyWith(deps, deps.VPN.Apply, mutate)
 }
 
 // writeSaveApplyResult maps an updateAndApply result to the HTTP response:

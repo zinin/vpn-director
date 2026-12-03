@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import api from '../api'
-import type { VersionResponse, UpdateCheckResponse } from '../types'
+import type {
+  VersionResponse,
+  UpdateCheckResponse,
+  VPNOnlyResponse,
+  VPNOnlyServiceItem,
+} from '../types'
 import {
   claimPolling,
   releasePolling,
@@ -19,6 +24,111 @@ const showChangelog = ref(false)
 const loading = ref(false)
 const checking = ref(false)
 const error = ref('')
+
+const vpnOnly = ref<VPNOnlyResponse | null>(null)
+const vpnOnlyLoading = ref(false)
+const vpnOnlyBusy = ref('')
+const vpnOnlyError = ref('')
+const showReconnectHint = ref(false)
+let unmounted = false
+let vpnOnlyRequest = 0
+
+const vpnOnlyServices = computed(() => vpnOnly.value?.services ?? [])
+const vpnOnlyAnyActiveOrConfigured = computed(() =>
+  vpnOnlyServices.value.some((s) => s.configured || s.active),
+)
+const vpnOnlyFilterState = computed<'ok' | 'error' | 'off'>(() => {
+  const data = vpnOnly.value
+  if (!data || !data.runtime_known) return 'error'
+  if (data.layer1_ok) return 'ok'
+  if (
+    vpnOnlyAnyActiveOrConfigured.value ||
+    data.layer2_active ||
+    data.layer2_routes > 0 ||
+    !!data.last_error
+  ) {
+    return 'error'
+  }
+  return 'off'
+})
+
+function vpnOnlyBadge(svc: VPNOnlyServiceItem): { label: string; cls: string } {
+  const data = vpnOnly.value
+  if (!data || !data.runtime_known) {
+    return { label: 'Status unknown', cls: 'badge badge-warn' }
+  }
+  if (svc.active) {
+    return { label: 'Active', cls: 'badge badge-green' }
+  }
+  if (svc.configured) {
+    return { label: 'Degraded', cls: 'badge badge-red' }
+  }
+  return { label: 'Off', cls: 'badge badge-grey' }
+}
+
+async function loadVPNOnly(clearError = true) {
+  if (unmounted) return
+  const request = ++vpnOnlyRequest
+  vpnOnlyLoading.value = true
+  if (clearError) {
+    vpnOnlyError.value = ''
+  }
+  try {
+    const resp = await api.getVPNOnly()
+    if (unmounted || request !== vpnOnlyRequest) return
+    vpnOnly.value = resp.data
+  } catch (e: any) {
+    if (unmounted || request !== vpnOnlyRequest) return
+    if (clearError || !vpnOnlyError.value) {
+      vpnOnlyError.value = e.response?.data?.error || e.message
+    }
+  } finally {
+    if (!unmounted && request === vpnOnlyRequest) {
+      vpnOnlyLoading.value = false
+    }
+  }
+}
+
+async function setVPNOnlyService(id: string, enabled: boolean) {
+  if (unmounted || vpnOnlyBusy.value) return
+  // Fence any in-flight GET /api/vpn-only started before this mutation and
+  // clear its loading flag immediately: its finally block skips clearing
+  // vpnOnlyLoading once fenced, so a failed POST without saved: true would
+  // otherwise leave Refresh permanently stuck on "...".
+  vpnOnlyRequest++
+  vpnOnlyLoading.value = false
+  vpnOnlyBusy.value = `${id}:${enabled ? 'on' : 'off'}`
+  vpnOnlyError.value = ''
+  try {
+    await api.setVPNOnly(id, enabled)
+    if (unmounted) return
+    if (enabled) {
+      showReconnectHint.value = true
+    }
+    await loadVPNOnly()
+    if (unmounted) return
+    if (!enabled && !vpnOnlyAnyActiveOrConfigured.value) {
+      showReconnectHint.value = false
+    }
+    if (showConfig.value) {
+      await loadConfig()
+    }
+  } catch (e: any) {
+    if (unmounted) return
+    vpnOnlyError.value = e.response?.data?.error || e.message
+    if (e.response?.data?.saved) {
+      await loadVPNOnly(false)
+      if (unmounted) return
+      if (showConfig.value) {
+        await loadConfig()
+      }
+    }
+  } finally {
+    if (!unmounted) {
+      vpnOnlyBusy.value = ''
+    }
+  }
+}
 
 // checking is part of the guard: during a forced check updateInfo still holds
 // the previous answer, so the button would offer to install a version the
@@ -239,13 +349,141 @@ onMounted(async () => {
     }
     return
   }
-  await loadVersion()
-  await loadUpdate()
-  await resumeFromServer()
+  await Promise.all([
+    loadVPNOnly(),
+    (async () => {
+      await loadVersion()
+      await loadUpdate()
+      await resumeFromServer()
+    })(),
+  ])
+})
+
+onUnmounted(() => {
+  unmounted = true
+  vpnOnlyRequest++
 })
 </script>
 
 <template>
+  <div class="card">
+    <div class="vpnonly-header">
+      <div class="card-title vpnonly-title">VPN-Only Services (Block Direct WAN)</div>
+      <button
+        class="btn btn-blue vpnonly-refresh"
+        :disabled="vpnOnlyLoading || !!vpnOnlyBusy"
+        @click="loadVPNOnly()"
+      >
+        {{ vpnOnlyLoading ? '...' : '⟳ Refresh' }}
+      </button>
+    </div>
+
+    <p v-if="vpnOnlyError" class="error-msg vpnonly-error">{{ vpnOnlyError }}</p>
+
+    <div
+      v-if="vpnOnly && vpnOnly.runtime_known && vpnOnly.ipv6_enabled"
+      class="vpnonly-banner vpnonly-banner-warn"
+      role="alert"
+    >
+      ⚠ Router IPv6 is enabled and is not blocked by VPN-only rules (IPv4 only).
+    </div>
+
+    <div
+      v-if="vpnOnly && !vpnOnly.runtime_known"
+      class="vpnonly-banner vpnonly-banner-error"
+      role="alert"
+    >
+      ⚠ Live kernel status unavailable{{ vpnOnly.runtime_error ? `: ${vpnOnly.runtime_error}` : '' }}.
+    </div>
+
+    <div
+      v-if="vpnOnly && vpnOnly.runtime_known && vpnOnly.last_error"
+      class="vpnonly-banner vpnonly-banner-error"
+      role="alert"
+    >
+      ⚠ Enforcement error: {{ vpnOnly.last_error }}
+    </div>
+
+    <div
+      v-if="showReconnectHint"
+      class="vpnonly-banner vpnonly-banner-info"
+      role="status"
+    >
+      ℹ Existing direct connections may persist until apps reconnect.
+    </div>
+
+    <div v-if="vpnOnly">
+      <div v-for="svc in vpnOnlyServices" :key="svc.id" class="vpnonly-row">
+        <div class="vpnonly-row-top">
+          <div class="vpnonly-service-heading">
+            <span class="vpnonly-service-name">{{ svc.name }}</span>
+            <span v-if="svc.asn" class="vpnonly-asn">({{ svc.asn }})</span>
+            <span :class="vpnOnlyBadge(svc).cls">{{ vpnOnlyBadge(svc).label }}</span>
+          </div>
+          <div class="vpnonly-row-actions">
+            <button
+              v-if="vpnOnly.runtime_known && svc.configured && !svc.active"
+              class="btn btn-yellow"
+              :disabled="!!vpnOnlyBusy"
+              @click="setVPNOnlyService(svc.id, true)"
+            >
+              {{ vpnOnlyBusy === `${svc.id}:on` ? '...' : 'Re-apply' }}
+            </button>
+            <button
+              :class="svc.configured || svc.active ? 'btn btn-red' : 'btn btn-green'"
+              :disabled="!!vpnOnlyBusy"
+              @click="setVPNOnlyService(svc.id, !(svc.configured || svc.active))"
+            >
+              {{
+                vpnOnlyBusy === `${svc.id}:${svc.configured || svc.active ? 'off' : 'on'}`
+                  ? '...'
+                  : svc.configured || svc.active
+                    ? 'Disable'
+                    : 'Enable'
+              }}
+            </button>
+          </div>
+        </div>
+
+        <p v-if="svc.description" class="vpnonly-meta">{{ svc.description }}</p>
+
+        <p v-if="!vpnOnly.runtime_known" class="vpnonly-meta">
+          Configured in vpn-director.json: {{ svc.configured ? 'yes' : 'no' }}
+        </p>
+
+        <p v-if="vpnOnly.runtime_known && svc.active && !svc.configured" class="vpnonly-note-warn">
+          Active in kernel, but absent from config — click Disable to disarm.
+        </p>
+
+        <div v-if="(svc.cidrs ?? []).length > 0" class="vpnonly-cidrs">
+          {{ (svc.cidrs ?? []).join(', ') }}
+        </div>
+      </div>
+
+      <p v-if="vpnOnlyServices.length === 0" class="vpnonly-meta">
+        No VPN-only services in catalog.
+      </p>
+
+      <div v-if="vpnOnly.runtime_known" class="vpnonly-layers">
+        Filter:
+        <strong
+          :class="
+            vpnOnlyFilterState === 'ok'
+              ? 'vpnonly-ok'
+              : vpnOnlyFilterState === 'error'
+                ? 'vpnonly-err'
+                : ''
+          "
+        >{{ vpnOnlyFilterState }}</strong>
+        · Main routes: {{ vpnOnly.layer2_routes }} · IPv4 only
+      </div>
+      <div v-else class="vpnonly-layers">
+        IPv4 only
+      </div>
+    </div>
+    <p v-else-if="vpnOnlyLoading" style="color: #999; font-size: 0.875rem;">Loading...</p>
+  </div>
+
   <div class="card">
     <div class="card-title">Version</div>
     <p v-if="error" class="error-msg">{{ error }}</p>
@@ -307,3 +545,141 @@ onMounted(async () => {
     >{{ config || 'Loading...' }}</pre>
   </div>
 </template>
+
+<style scoped>
+.vpnonly-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid #333;
+}
+
+.vpnonly-title {
+  margin-bottom: 0;
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.vpnonly-refresh {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.8rem;
+}
+
+.vpnonly-error {
+  margin-top: 0;
+  margin-bottom: 0.75rem;
+}
+
+.vpnonly-banner {
+  padding: 0.6rem 0.75rem;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  margin-bottom: 0.75rem;
+}
+
+.vpnonly-banner-warn {
+  background: rgba(240, 160, 32, 0.14);
+  border: 1px solid #f0a020;
+  color: #fc0;
+}
+
+.vpnonly-banner-error {
+  background: rgba(255, 107, 107, 0.12);
+  border: 1px solid #ff6b6b;
+  color: #ff6b6b;
+}
+
+.vpnonly-banner-info {
+  background: rgba(116, 192, 252, 0.12);
+  border: 1px solid #74c0fc;
+  color: #74c0fc;
+}
+
+.vpnonly-row {
+  padding: 0.65rem 0;
+  border-bottom: 1px solid #2a2a3a;
+}
+
+.vpnonly-row:first-child {
+  padding-top: 0;
+}
+
+.vpnonly-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.vpnonly-service-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.vpnonly-service-name {
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.vpnonly-asn {
+  color: #999;
+  font-size: 0.85rem;
+  font-family: monospace;
+}
+
+.vpnonly-row-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.vpnonly-meta {
+  color: #999;
+  font-size: 0.825rem;
+  margin-top: 0.35rem;
+  line-height: 1.4;
+}
+
+.vpnonly-note-warn {
+  color: #f0a020;
+  font-size: 0.825rem;
+  margin-top: 0.35rem;
+}
+
+.vpnonly-cidrs {
+  font-family: monospace;
+  font-size: 0.8rem;
+  color: #ccc;
+  background: #1a1a2e;
+  border: 1px solid #333;
+  border-radius: 4px;
+  padding: 0.4rem 0.6rem;
+  margin-top: 0.45rem;
+  overflow-wrap: anywhere;
+}
+
+.vpnonly-layers {
+  color: #999;
+  font-size: 0.825rem;
+  margin-top: 0.65rem;
+}
+
+.vpnonly-ok {
+  color: #51cf66;
+}
+
+.vpnonly-err {
+  color: #ff6b6b;
+}
+
+.badge-warn {
+  background: #5c4d00;
+  color: #fc0;
+}
+</style>

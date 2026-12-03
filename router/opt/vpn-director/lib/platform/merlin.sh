@@ -360,6 +360,13 @@ platform_vpn_endpoints() {
     done
 }
 
+# iptables -o interface patterns for firmware VPN client tunnels: WireGuard
+# clients (wgc1..N) and OpenVPN clients (tun11..15; never OpenVPN servers
+# tun21..22). Pure static patterns, zero nvram calls.
+platform_vpn_iface_patterns() {
+    printf 'wgc+\ntun1+\n'
+}
+
 platform_load_module() {
     local name="${1:-}"
     [[ -n $name ]] || return 1

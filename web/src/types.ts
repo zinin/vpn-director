@@ -232,3 +232,26 @@ export interface PlatformInfo {
   wan_if: string
   tunnels: PlatformTunnel[] | null
 }
+
+/** One cataloged service entry returned by GET /api/vpn-only. */
+export interface VPNOnlyServiceItem {
+  id: string
+  name: string
+  description: string
+  asn: string
+  cidrs: string[] | null
+  configured: boolean
+  active: boolean
+}
+
+/** GET /api/vpn-only — configured VPN-only services and live kernel enforcement state. */
+export interface VPNOnlyResponse {
+  runtime_known: boolean
+  runtime_error: string
+  ipv6_enabled: boolean
+  layer1_ok: boolean
+  layer2_active: boolean
+  layer2_routes: number
+  last_error: string
+  services: VPNOnlyServiceItem[] | null
+}

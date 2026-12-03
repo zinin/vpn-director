@@ -409,6 +409,21 @@ with_mock() {
     refute_output
 }
 
+@test "platform_vpn_iface_patterns: ovpn_br+ and nwg+ even with no RCI server" {
+    load_platform
+    run platform_vpn_iface_patterns
+    assert_success
+    assert_output $'ovpn_br+\nnwg+'
+    [ "${#lines[@]}" -eq 2 ]
+
+    : > /tmp/bats_curl_calls.log
+    BATS_RCI_DOWN=1 run platform_vpn_iface_patterns
+    assert_success
+    assert_output $'ovpn_br+\nnwg+'
+    [ "${#lines[@]}" -eq 2 ]
+    [ ! -s /tmp/bats_curl_calls.log ]
+}
+
 # ------------------------------------------------------------ modules / cron
 
 @test "platform_load_module: a module /proc/modules lists needs no insmod" {

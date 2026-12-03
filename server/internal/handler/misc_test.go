@@ -3,6 +3,7 @@ package handler
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -122,6 +123,11 @@ func TestMiscHandler_HandleStart(t *testing.T) {
 	if sender.lastText == "" {
 		t.Error("expected non-empty start message")
 	}
+	wantLine := `/vpnonly \- block direct WAN to VPN\-only services`
+	if !strings.Contains(sender.lastText, wantLine) {
+		t.Errorf("expected /start help to contain %q, got:\n%s", wantLine, sender.lastText)
+	}
+	assertValidMarkdownV2(t, sender.lastText)
 }
 
 func TestMiscHandler_HandleIP_Success(t *testing.T) {

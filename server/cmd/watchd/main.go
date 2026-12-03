@@ -169,9 +169,11 @@ func run() int {
 		}
 		// The country lists' verdict, which the daily update writes under the data directory.
 		countryLists := countryListsReader(configSvc.DataDir, p.StoppedMarker, readUptime, time.Now)
+		vpnOnlyDrift := vpnOnlyDriftForMode(*devFlag, configSvc, vpnSvc, p.TunnelTables)
 		return runtimeDeps{
 			Monitor: m, Watch: watch, Queue: queue,
 			HealthSubscriptions: healthSubscriptions, CountryLists: countryLists,
+			VPNOnlyDrift: vpnOnlyDrift,
 		}, storageErr
 	}); err != nil {
 		slog.Error("the monitor's socket stopped", "path", p.WatchdSocket, "error", err)

@@ -21,20 +21,37 @@ import (
 
 // mockVPN implements service.VPNDirector for testing.
 type mockVPN struct {
-	statusOutput string
-	err          error
-	applyCalls   int // number of Apply() calls, to assert auto-apply
-	updateCalls  int // number of Update() calls
-	platform     vpnconfig.PlatformInfo
-	platformErr  error
+	statusOutput      string
+	err               error
+	applyCalls        int // number of Apply() calls, to assert auto-apply
+	applyVPNOnlyCalls int // number of ApplyVPNOnly() calls
+	applyVPNOnlyErr   error
+	vpnOnlyStatus     vpnconfig.VPNOnlyRuntimeStatus
+	vpnOnlyStatusErr  error
+	updateCalls       int // number of Update() calls
+	platform          vpnconfig.PlatformInfo
+	platformErr       error
 }
 
 func (m *mockVPN) Status() (string, error) { return m.statusOutput, m.err }
 func (m *mockVPN) Apply() error            { m.applyCalls++; return m.err }
-func (m *mockVPN) Restart() error          { return m.err }
-func (m *mockVPN) RestartXray() error      { return m.err }
-func (m *mockVPN) Stop() error             { return m.err }
-func (m *mockVPN) Update() error           { m.updateCalls++; return m.err }
+func (m *mockVPN) ApplyVPNOnly() error {
+	m.applyVPNOnlyCalls++
+	if m.applyVPNOnlyErr != nil {
+		return m.applyVPNOnlyErr
+	}
+	return m.err
+}
+func (m *mockVPN) VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error) {
+	if m.vpnOnlyStatusErr != nil {
+		return vpnconfig.VPNOnlyRuntimeStatus{}, m.vpnOnlyStatusErr
+	}
+	return m.vpnOnlyStatus, m.err
+}
+func (m *mockVPN) Restart() error     { return m.err }
+func (m *mockVPN) RestartXray() error { return m.err }
+func (m *mockVPN) Stop() error        { return m.err }
+func (m *mockVPN) Update() error      { m.updateCalls++; return m.err }
 func (m *mockVPN) Platform() (vpnconfig.PlatformInfo, error) {
 	return m.platform, m.platformErr
 }

@@ -18,19 +18,25 @@ import (
 )
 
 type mockVPNDirector struct {
-	statusOutput  string
-	statusErr     error
-	restartErr    error
-	stopErr       error
-	restartCalled bool
+	statusOutput     string
+	statusErr        error
+	restartErr       error
+	stopErr          error
+	restartCalled    bool
+	vpnOnlyStatus    vpnconfig.VPNOnlyRuntimeStatus
+	vpnOnlyStatusErr error
 }
 
 func (m *mockVPNDirector) Status() (string, error) { return m.statusOutput, m.statusErr }
 func (m *mockVPNDirector) Apply() error            { return nil }
-func (m *mockVPNDirector) Restart() error          { return m.restartErr }
-func (m *mockVPNDirector) RestartXray() error      { m.restartCalled = true; return nil }
-func (m *mockVPNDirector) Stop() error             { return m.stopErr }
-func (m *mockVPNDirector) Update() error           { return nil }
+func (m *mockVPNDirector) ApplyVPNOnly() error     { return nil }
+func (m *mockVPNDirector) VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error) {
+	return m.vpnOnlyStatus, m.vpnOnlyStatusErr
+}
+func (m *mockVPNDirector) Restart() error     { return m.restartErr }
+func (m *mockVPNDirector) RestartXray() error { m.restartCalled = true; return nil }
+func (m *mockVPNDirector) Stop() error        { return m.stopErr }
+func (m *mockVPNDirector) Update() error      { return nil }
 func (m *mockVPNDirector) Platform() (vpnconfig.PlatformInfo, error) {
 	return vpnconfig.PlatformInfo{}, nil
 }
@@ -150,6 +156,87 @@ func TestStatusHandler_HandleStop_Error(t *testing.T) {
 	if !strings.Contains(sender.lastText, "stop failed") {
 		t.Errorf("expected error message to contain 'stop failed', got %q", sender.lastText)
 	}
+}
+
+func TestStatusHandler_HandleStop_VPNOnlyEnabledNotice(t *testing.T) {
+	sender := &mockSender{}
+	vpn := &mockVPNDirector{}
+	cfg := &vpnOnlyTestConfig{
+		vpnConfig: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+		},
+	}
+
+	deps := &Deps{Sender: sender, VPN: vpn, Config: cfg}
+	h := NewStatusHandler(deps)
+
+	h.HandleStop(&tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 333}})
+
+	want := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only direct block remains active; use /vpnonly to disable.")
+	if sender.lastText != want {
+		t.Errorf("got %q, want %q", sender.lastText, want)
+	}
+	assertValidMarkdownV2(t, sender.lastText)
+}
+
+func TestStatusHandler_HandleStop_VPNOnlyDisabledNoNotice(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *vpnOnlyTestConfig
+	}{
+		{
+			name: "vpn_only omitted",
+			cfg:  &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}},
+		},
+		{
+			name: "vpn_only explicitly empty",
+			cfg: &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{}},
+			}},
+		},
+		{
+			name: "config load error",
+			cfg:  &vpnOnlyTestConfig{loadErr: errors.New("unreadable")},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &mockSender{}
+			vpn := &mockVPNDirector{}
+			deps := &Deps{Sender: sender, VPN: vpn, Config: tc.cfg}
+			h := NewStatusHandler(deps)
+
+			h.HandleStop(&tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 334}})
+
+			if sender.lastText != "⏹ VPN Director stopped" {
+				t.Errorf("got %q, want standard stop message without VPN-only notice", sender.lastText)
+			}
+		})
+	}
+}
+
+func TestStatusHandler_HandleStop_VPNOnlyRuntimeActiveWithoutConfig(t *testing.T) {
+	sender := &mockSender{}
+	vpn := &mockVPNDirector{
+		vpnOnlyStatus: vpnconfig.VPNOnlyRuntimeStatus{
+			Active:   true,
+			Layer1OK: true,
+			Services: []string{"anthropic"},
+		},
+	}
+	cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+
+	deps := &Deps{Sender: sender, VPN: vpn, Config: cfg}
+	h := NewStatusHandler(deps)
+
+	h.HandleStop(&tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 335}})
+
+	want := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only direct block remains active; use /vpnonly to disable.")
+	if sender.lastText != want {
+		t.Errorf("got %q, want %q", sender.lastText, want)
+	}
+	assertValidMarkdownV2(t, sender.lastText)
 }
 
 type statusMessageAPI struct {

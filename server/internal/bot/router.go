@@ -84,6 +84,12 @@ type ListsRouterHandler interface {
 	HandleCallback(cb *tgbotapi.CallbackQuery)
 }
 
+// VPNOnlyRouterHandler defines methods for /vpnonly command and callbacks.
+type VPNOnlyRouterHandler interface {
+	HandleVPNOnly(msg *tgbotapi.Message)
+	HandleCallback(cb *tgbotapi.CallbackQuery)
+}
+
 // Router routes messages and callbacks to appropriate handlers
 type Router struct {
 	status  StatusRouterHandler
@@ -97,6 +103,7 @@ type Router struct {
 	clients ClientsRouterHandler
 	subs    SubsRouterHandler
 	lists   ListsRouterHandler
+	vpnonly VPNOnlyRouterHandler
 }
 
 // NewRouter creates a new Router with all handlers
@@ -112,6 +119,7 @@ func NewRouter(
 	clients ClientsRouterHandler,
 	subs SubsRouterHandler,
 	lists ListsRouterHandler,
+	vpnonly VPNOnlyRouterHandler,
 ) *Router {
 	return &Router{
 		status:  status,
@@ -125,6 +133,7 @@ func NewRouter(
 		clients: clients,
 		subs:    subs,
 		lists:   lists,
+		vpnonly: vpnonly,
 	}
 }
 
@@ -170,6 +179,19 @@ func (r *Router) RouteMessage(msg *tgbotapi.Message) {
 		r.exclude.ClearState(msg.Chat.ID)
 		r.wizard.ClearState(msg.Chat.ID)
 		r.clients.HandleClients(msg)
+	case "vpnonly":
+		if r.wizard != nil {
+			r.wizard.ClearState(msg.Chat.ID)
+		}
+		if r.clients != nil {
+			r.clients.ClearState(msg.Chat.ID)
+		}
+		if r.exclude != nil {
+			r.exclude.ClearState(msg.Chat.ID)
+		}
+		if r.vpnonly != nil {
+			r.vpnonly.HandleVPNOnly(msg)
+		}
 	case "subs":
 		r.subs.HandleSubs(msg)
 	case "cancel":
@@ -223,6 +245,12 @@ func (r *Router) RouteCallback(cb *tgbotapi.CallbackQuery) {
 	}
 	if strings.HasPrefix(cb.Data, "lists:") && r.lists != nil {
 		r.lists.HandleCallback(cb)
+		return
+	}
+	if strings.HasPrefix(cb.Data, "vpnonly:") {
+		if r.vpnonly != nil {
+			r.vpnonly.HandleCallback(cb)
+		}
 		return
 	}
 	r.wizard.HandleCallback(cb)

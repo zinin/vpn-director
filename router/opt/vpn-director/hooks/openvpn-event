@@ -28,6 +28,9 @@ case "${1:-}" in
 esac
 
 if [ -x "$VPD_SCRIPT" ]; then
+    # Flush any VPN-only prohibit routes (proto 199) the firmware copied from table main
+    # into ovpncN so non-Tunnel-Director OpenVPN clients can still reach VPN-only services.
+    ip route flush proto 199 table "ovpnc${1#tun1}" 2>/dev/null || true
     # The apply waits for the shell running the shared hook - VPD_HOOK_SHELL,
     # which our line there passes - a minute at most, as the other hooks do.
     # VPD_FUSE_RECHECK: the apply checks the fuse's anchor once more after its

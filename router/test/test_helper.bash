@@ -41,10 +41,12 @@ setup() {
     export XRAY_TPROXY_READY="$BATS_TEST_TMPDIR/xray_tproxy_ready"
 
     # guard.sh records where its rules went in, under /tmp/vpn-director/guards
-    # unless told otherwise: each test keeps a record of its own. So does
-    # fwsnap.sh its snapshot of the rules, under /tmp/vpn-director/fwsnap.
+    # unless told otherwise: each test keeps a record of its own. So do
+    # fwsnap.sh (snapshot under /tmp/vpn-director/fwsnap) and vpnonly.sh
+    # (state file under /tmp/vpn-director/vpn_only.state).
     export GUARD_STATE_DIR="$BATS_TEST_TMPDIR/guards"
     export FWSNAP_DIR="$BATS_TEST_TMPDIR/fwsnap"
+    export VPN_ONLY_STATE_FILE="$BATS_TEST_TMPDIR/vpn_only.state"
 
     # platform_hooks_install (Asuswrt-Merlin) writes the firmware's shared
     # hooks under /jffs/scripts unless told otherwise, and the line it puts in
@@ -122,7 +124,7 @@ use_stateful_iptables() {
 }
 
 # use_stateful_ipset - for the rest of the test, an ipset that remembers the
-# members of XRAY_CLIENTS, TPROXY_BYPASS and their _NEW shadows under
+# members of XRAY_CLIENTS, TPROXY_BYPASS, VPD_VPN_ONLY and their _NEW shadows under
 # $BATS_IPSET_DIR (mocks/stateful-ipset/ipset): "swap" exchanges them, "test"
 # looks a member up, so a test reads what the sets hold after an apply. Every
 # other set - the country sets - stays with the stateless mock. The sets start
@@ -176,6 +178,19 @@ load_tproxy_module() {
     source "$LIB_DIR/ipset.sh" --source-only
     source "$LIB_DIR/firewall.sh"
     source "$LIB_DIR/tproxy.sh" --source-only
+}
+
+# Helper to source vpnonly.sh module (optional arg: config file path, or --no-config)
+load_vpnonly_module() {
+    load_common
+    case "${1:-}" in
+        "")          load_config ;;
+        --no-config) ;;
+        *)           export VPD_CONFIG_FILE="$1"; source "$LIB_DIR/config.sh" ;;
+    esac
+    source "$LIB_DIR/firewall.sh"
+    source "$LIB_DIR/fwsnap.sh"
+    source "$LIB_DIR/vpnonly.sh" --source-only
 }
 
 # Helper to source import_server_list.sh without running main

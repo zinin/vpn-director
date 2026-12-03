@@ -906,3 +906,379 @@ EOF
     run grep -nE '^[^#]*\b(command|local)\b' "$script"
     assert_failure
 }
+
+# ============================================================================
+# filter.rules: VPN-only direct-WAN block snapshot and restore
+# ============================================================================
+
+# vpn_only_applied - VPD_VPN_ONLY chain and its pos-1 FORWARD/OUTPUT jumps in
+# filter, as lib/vpnonly.sh leaves them on Merlin.
+vpn_only_applied() {
+    iptables -t filter -N VPD_VPN_ONLY
+    iptables -t filter -A VPD_VPN_ONLY -m set ! --match-set VPD_VPN_ONLY dst -j RETURN
+    iptables -t filter -A VPD_VPN_ONLY -o wgc+ -j RETURN
+    iptables -t filter -A VPD_VPN_ONLY -o tun1+ -j RETURN
+    iptables -t filter -A VPD_VPN_ONLY -j REJECT --reject-with icmp-admin-prohibited
+    iptables -t filter -I FORWARD 1 -j VPD_VPN_ONLY
+    iptables -t filter -I OUTPUT 1 -j VPD_VPN_ONLY
+}
+
+@test "fwsnap_save: writes filter.rules when VPD_VPN_ONLY exists and ignores VPD_VPN_ONLY_NEW" {
+    load_fwsnap
+    tun_dir_applied
+    vpn_only_applied
+    iptables -t filter -N VPD_VPN_ONLY_NEW
+    iptables -t filter -A VPD_VPN_ONLY_NEW -j DROP
+
+    run fwsnap_save
+    assert_success
+    refute_output
+
+    local want
+    want="$(cat <<'EOF'
+*filter
+:VPD_VPN_ONLY - [0:0]
+-A VPD_VPN_ONLY -m set ! --match-set VPD_VPN_ONLY dst -j RETURN
+-A VPD_VPN_ONLY -o wgc+ -j RETURN
+-A VPD_VPN_ONLY -o tun1+ -j RETURN
+-A VPD_VPN_ONLY -j REJECT --reject-with icmp-admin-prohibited
+-I FORWARD 1 -j VPD_VPN_ONLY
+-I OUTPUT 1 -j VPD_VPN_ONLY
+COMMIT
+EOF
+)"
+    assert_equal "$(cat "$FWSNAP_DIR/filter.rules")" "$want"
+    [ "$(tail -c 1 "$FWSNAP_DIR/filter.rules" | wc -l)" -eq 1 ]
+    [ -f "$FWSNAP_DIR/mangle.rules" ]
+}
+
+@test "fwsnap_remove: deletes mangle.rules and nat.rules while keeping filter.rules; fwsnap_remove_filter deletes filter.rules" {
+    load_fwsnap
+    export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
+    printf 'awg1 2000\n' > "$IFTUNNEL_STATE_FILE"
+    tun_dir_applied
+    iptables -t nat -A POSTROUTING -o awg1 -j MASQUERADE
+    vpn_only_applied
+    fwsnap_save
+    [ -f "$FWSNAP_DIR/mangle.rules" ]
+    [ -f "$FWSNAP_DIR/nat.rules" ]
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+
+    run fwsnap_remove
+    assert_success
+    refute_output
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+    [ ! -e "$FWSNAP_DIR/nat.rules" ]
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+
+    run fwsnap_remove_filter
+    assert_success
+    refute_output
+    [ ! -e "$FWSNAP_DIR/filter.rules" ]
+}
+
+@test "fwsnap_save_filter: updates only filter.rules without touching mangle.rules or nat.rules" {
+    load_fwsnap
+    mkdir -p "$FWSNAP_DIR"
+    printf 'sentinel-mangle\n' > "$FWSNAP_DIR/mangle.rules"
+    printf 'sentinel-nat\n' > "$FWSNAP_DIR/nat.rules"
+    vpn_only_applied
+
+    run fwsnap_save_filter
+    assert_success
+    refute_output
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    assert_equal "$(cat "$FWSNAP_DIR/mangle.rules")" "sentinel-mangle"
+    assert_equal "$(cat "$FWSNAP_DIR/nat.rules")" "sentinel-nat"
+
+    iptables -t filter -D FORWARD -j VPD_VPN_ONLY
+    iptables -t filter -D OUTPUT -j VPD_VPN_ONLY
+    iptables -t filter -F VPD_VPN_ONLY
+    iptables -t filter -X VPD_VPN_ONLY
+
+    run fwsnap_save_filter
+    assert_success
+    refute_output
+    [ ! -e "$FWSNAP_DIR/filter.rules" ]
+    assert_equal "$(cat "$FWSNAP_DIR/mangle.rules")" "sentinel-mangle"
+    assert_equal "$(cat "$FWSNAP_DIR/nat.rules")" "sentinel-nat"
+}
+
+@test "fwsnap-restore: filter restores VPD_VPN_ONLY and pos-1 jumps even when stopped, while mangle and nat skip" {
+    applied
+    export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
+    printf 'awg1 2000\n' > "$IFTUNNEL_STATE_FILE"
+    iptables -t nat -A POSTROUTING -o awg1 -j MASQUERADE
+    vpn_only_applied
+    local want_chain
+    want_chain="$(iptables -t filter -S VPD_VPN_ONLY)"
+    fwsnap_save
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+
+    # Simulate full NDM rebuild of all three tables after stop left its marker.
+    ndm_rebuild
+    iptables -t nat -D POSTROUTING -o awg1 -j MASQUERADE
+    iptables -t filter -D FORWARD -j VPD_VPN_ONLY
+    iptables -t filter -D OUTPUT -j VPD_VPN_ONLY
+    iptables -t filter -F VPD_VPN_ONLY
+    iptables -t filter -X VPD_VPN_ONLY
+    iptables -t filter -A FORWARD -i br0 -j ACCEPT
+    iptables -t filter -A OUTPUT -o lo -j ACCEPT
+    printf '1\n' > "$BATS_TEST_TMPDIR/stopped"
+    : > /tmp/bats_iptables_calls.log
+    : > /tmp/bats_logger_calls.log
+
+    restore mangle
+    assert_success
+    restore nat
+    assert_success
+    [ ! -s /tmp/bats_iptables_calls.log ]
+
+    restore filter
+    assert_success
+    refute_output
+    assert_equal "$(iptables -t filter -S VPD_VPN_ONLY)" "$want_chain"
+    run iptables -t filter -S FORWARD
+    assert_output $'-P FORWARD ACCEPT\n-A FORWARD -j VPD_VPN_ONLY\n-A FORWARD -i br0 -j ACCEPT'
+    run iptables -t filter -S OUTPUT
+    assert_output $'-P OUTPUT ACCEPT\n-A OUTPUT -j VPD_VPN_ONLY\n-A OUTPUT -o lo -j ACCEPT'
+    # Restoring filter must not touch Tunnel Director's mangle state.
+    [ -f "$TUN_DIR_HASH" ]
+    [ ! -e "$TUN_DIR_RESTORED" ]
+    run cat /tmp/bats_logger_calls.log
+    assert_output 'logger -t vpn-director Restored the filter rules from the snapshot'
+}
+
+@test "fwsnap-restore: filter is no-op when intact, restores displaced FORWARD pos-1 jump and Merlin filter -F" {
+    load_fwsnap
+    vpn_only_applied
+    local want_chain
+    want_chain="$(iptables -t filter -S VPD_VPN_ONLY)"
+    fwsnap_save
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+
+    # Healthy: FORWARD #1 and OUTPUT #1 equal -j VPD_VPN_ONLY and chain is non-empty -> no-op.
+    : > /tmp/bats_iptables_calls.log
+    restore filter
+    assert_success
+    refute_output
+    refute grep -q '^iptables-restore' /tmp/bats_iptables_calls.log
+
+    # Foreign rule inserted at FORWARD pos 1, displacing -j VPD_VPN_ONLY to pos 2.
+    iptables -t filter -I FORWARD 1 -i br0 -j ACCEPT
+    : > /tmp/bats_iptables_calls.log
+    restore filter
+    assert_success
+    refute_output
+    run grep -c '^iptables-restore' /tmp/bats_iptables_calls.log
+    assert_output 1
+    run iptables -t filter -S FORWARD
+    assert_output $'-P FORWARD ACCEPT\n-A FORWARD -j VPD_VPN_ONLY\n-A FORWARD -i br0 -j ACCEPT'
+    run iptables -t filter -S OUTPUT
+    assert_output $'-P OUTPUT ACCEPT\n-A OUTPUT -j VPD_VPN_ONLY'
+
+    # Second restore after fix is a no-op again.
+    : > /tmp/bats_iptables_calls.log
+    restore filter
+    assert_success
+    refute grep -q '^iptables-restore' /tmp/bats_iptables_calls.log
+
+    # Merlin iptables -t filter -F empties VPD_VPN_ONLY, FORWARD, and OUTPUT while keeping chain.
+    iptables -t filter -F
+    iptables -t filter -A FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT
+    : > /tmp/bats_iptables_calls.log
+    restore filter
+    assert_success
+    refute_output
+    assert_equal "$(iptables -t filter -S VPD_VPN_ONLY)" "$want_chain"
+    run iptables -t filter -S FORWARD
+    assert_output $'-P FORWARD ACCEPT\n-A FORWARD -j VPD_VPN_ONLY\n-A FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT'
+    run iptables -t filter -S OUTPUT
+    assert_output $'-P OUTPUT ACCEPT\n-A OUTPUT -j VPD_VPN_ONLY'
+
+    # Emptying only VPD_VPN_ONLY while pos-1 jumps remain refills chain without doubling jumps.
+    iptables -t filter -F VPD_VPN_ONLY
+    restore filter
+    assert_success
+    assert_equal "$(iptables -t filter -S VPD_VPN_ONLY)" "$want_chain"
+    run grep -c -- '^-A FORWARD -j VPD_VPN_ONLY$' <<< "$(iptables -t filter -S FORWARD)"
+    assert_output 1
+    run grep -c -- '^-A OUTPUT -j VPD_VPN_ONLY$' <<< "$(iptables -t filter -S OUTPUT)"
+    assert_output 1
+}
+
+@test "fwsnap-restore: filter refuses untrusted directory, writable file, or symlink" {
+    load_fwsnap
+    vpn_only_applied
+    fwsnap_save
+    iptables -t filter -D FORWARD -j VPD_VPN_ONLY
+    iptables -t filter -D OUTPUT -j VPD_VPN_ONLY
+    iptables -t filter -F VPD_VPN_ONLY
+    iptables -t filter -X VPD_VPN_ONLY
+
+    # Group/other writable file or directory refused.
+    local path mode
+    for path in "$FWSNAP_DIR/filter.rules" "$FWSNAP_DIR" "$BATS_TEST_TMPDIR"; do
+        for mode in g+w o+w; do
+            chmod "$mode" "$path"
+            : > /tmp/bats_iptables_calls.log
+            : > /tmp/bats_logger_calls.log
+            restore filter
+            assert_success
+            refute_output
+            [ ! -s /tmp/bats_iptables_calls.log ]
+            grep -q "not restored: the file or its directory is not root's alone" /tmp/bats_logger_calls.log
+            chmod go-w "$path"
+        done
+    done
+
+    # Symlink file refused.
+    mkdir "$BATS_TEST_TMPDIR/real_filter"
+    mv "$FWSNAP_DIR/filter.rules" "$BATS_TEST_TMPDIR/real_filter/filter.rules"
+    ln -s "$BATS_TEST_TMPDIR/real_filter/filter.rules" "$FWSNAP_DIR/filter.rules"
+    : > /tmp/bats_iptables_calls.log
+    : > /tmp/bats_logger_calls.log
+    restore filter
+    assert_success
+    [ ! -s /tmp/bats_iptables_calls.log ]
+    grep -q "not restored: the file or its directory is not root's alone" /tmp/bats_logger_calls.log
+    rm "$FWSNAP_DIR/filter.rules"
+    mv "$BATS_TEST_TMPDIR/real_filter/filter.rules" "$FWSNAP_DIR/filter.rules"
+
+    # Symlink directory refused.
+    mv "$FWSNAP_DIR" "$BATS_TEST_TMPDIR/real_fwsnap"
+    ln -s "$BATS_TEST_TMPDIR/real_fwsnap" "$FWSNAP_DIR"
+    : > /tmp/bats_iptables_calls.log
+    : > /tmp/bats_logger_calls.log
+    restore filter
+    assert_success
+    [ ! -s /tmp/bats_iptables_calls.log ]
+    grep -q "not restored: the file or its directory is not root's alone" /tmp/bats_logger_calls.log
+}
+
+@test "fwsnap-restore: filter skips cleanly on busy xtables lock" {
+    load_fwsnap
+    vpn_only_applied
+    fwsnap_save
+    iptables -t filter -I FORWARD 1 -i br0 -j ACCEPT
+
+    mkdir "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/iptables" <<EOF
+#!/bin/bash
+[[ \$* == "-t filter -S FORWARD" ]] && exit 4
+exec "$TEST_ROOT/mocks/stateful/iptables" "\$@"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/bin/iptables"
+    RESTORE_PATH="$BATS_TEST_TMPDIR/bin:$RESTORE_PATH"
+    : > /tmp/bats_iptables_calls.log
+
+    restore filter
+    assert_success
+    refute grep -q '^iptables-restore' /tmp/bats_iptables_calls.log
+}
+
+@test "fwsnap_save: a mangle listing that fails still saves filter.rules" {
+    load_fwsnap
+    mkdir -p "$FWSNAP_DIR"
+    printf '*mangle\n:TUN_DIR - [0:0]\nCOMMIT\n' > "$FWSNAP_DIR/mangle.rules"
+    vpn_only_applied
+    iptables() {
+        [[ ${1:-} == -t && ${2:-} == mangle && ${3:-} == -S ]] && return 4
+        command iptables "$@"
+    }
+
+    run fwsnap_save
+    assert_success
+    assert_output --partial "WARN"
+    assert_output --partial "Firewall snapshot: cannot list mangle"
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    run cat "$FWSNAP_DIR/filter.rules"
+    assert_line ':VPD_VPN_ONLY - [0:0]'
+    assert_line '-I FORWARD 1 -j VPD_VPN_ONLY'
+    assert_line '-I OUTPUT 1 -j VPD_VPN_ONLY'
+}
+
+@test "fwsnap-restore: filter skips cleanly during VPD_VPN_ONLY_NEW cutover window" {
+    load_fwsnap
+    vpn_only_applied
+    fwsnap_save
+
+    # Simulate _vpnonly_chain_cutover mid-swap: VPD_VPN_ONLY_NEW at FORWARD #1 (and old VPD_VPN_ONLY deleted).
+    iptables -t filter -N VPD_VPN_ONLY_NEW
+    iptables -t filter -A VPD_VPN_ONLY_NEW -j DROP
+    iptables -t filter -I FORWARD 1 -j VPD_VPN_ONLY_NEW
+    iptables -t filter -I OUTPUT 1 -j VPD_VPN_ONLY_NEW
+    iptables -t filter -D FORWARD -j VPD_VPN_ONLY
+    iptables -t filter -D OUTPUT -j VPD_VPN_ONLY
+    iptables -t filter -F VPD_VPN_ONLY
+    iptables -t filter -X VPD_VPN_ONLY
+    : > /tmp/bats_iptables_calls.log
+
+    restore filter
+    assert_success
+    refute_output
+    refute grep -q '^iptables-restore' /tmp/bats_iptables_calls.log
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_failure
+
+    # Also verify early return when ONLY OUTPUT #1 holds VPD_VPN_ONLY_NEW (mid-cutover between hooks).
+    iptables -t filter -D FORWARD -j VPD_VPN_ONLY_NEW
+    : > /tmp/bats_iptables_calls.log
+    restore filter
+    assert_success
+    refute_output
+    refute grep -q '^iptables-restore' /tmp/bats_iptables_calls.log
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_failure
+}
+
+@test "fwsnap-restore: filter installs pos-1 jump before pruning displaced duplicates and preserves displaced jump on restore failure" {
+    load_fwsnap
+    vpn_only_applied
+    fwsnap_save
+
+    # Displace VPD_VPN_ONLY on FORWARD (with a duplicate copy at pos 3) and on OUTPUT.
+    iptables -t filter -I FORWARD 1 -i br0 -j ACCEPT
+    iptables -t filter -A FORWARD -j VPD_VPN_ONLY
+    iptables -t filter -I OUTPUT 1 -o lo -j ACCEPT
+    local fwd_before out_before
+    fwd_before="$(iptables -t filter -S FORWARD)"
+    out_before="$(iptables -t filter -S OUTPUT)"
+
+    # (a) Failed iptables-restore (e.g. exit 4 on busy xtables lock) must leave displaced jumps intact.
+    mkdir -p "$BATS_TEST_TMPDIR/fail_restore"
+    printf '#!/bin/sh\necho "iptables-restore $*" >> /tmp/bats_iptables_calls.log\nexit 4\n' \
+        > "$BATS_TEST_TMPDIR/fail_restore/iptables-restore"
+    chmod +x "$BATS_TEST_TMPDIR/fail_restore/iptables-restore"
+    local orig_path="$RESTORE_PATH"
+    RESTORE_PATH="$BATS_TEST_TMPDIR/fail_restore:$RESTORE_PATH"
+    : > /tmp/bats_iptables_calls.log
+
+    restore filter
+    assert_success
+    refute_output
+    assert_equal "$(iptables -t filter -S FORWARD)" "$fwd_before"
+    assert_equal "$(iptables -t filter -S OUTPUT)" "$out_before"
+    refute grep -q '^iptables -t filter -D' /tmp/bats_iptables_calls.log
+
+    # (b) Successful restore puts -j VPD_VPN_ONLY at pos 1 FIRST, then prunes displaced duplicates at pos 2+.
+    RESTORE_PATH="$orig_path"
+    : > /tmp/bats_iptables_calls.log
+
+    restore filter
+    assert_success
+    refute_output
+    run iptables -t filter -S FORWARD
+    assert_output $'-P FORWARD ACCEPT\n-A FORWARD -j VPD_VPN_ONLY\n-A FORWARD -i br0 -j ACCEPT'
+    run iptables -t filter -S OUTPUT
+    assert_output $'-P OUTPUT ACCEPT\n-A OUTPUT -j VPD_VPN_ONLY\n-A OUTPUT -o lo -j ACCEPT'
+
+    # Confirm make-before-break ordering: iptables-restore ran before any filter -D call.
+    local restore_line first_del_line
+    restore_line="$(grep -n '^iptables-restore --noflush$' /tmp/bats_iptables_calls.log | head -n1 | cut -d: -f1)"
+    first_del_line="$(grep -n '^iptables -t filter -D ' /tmp/bats_iptables_calls.log | head -n1 | cut -d: -f1)"
+    [ -n "$restore_line" ]
+    [ -n "$first_del_line" ]
+    (( restore_line < first_del_line ))
+}

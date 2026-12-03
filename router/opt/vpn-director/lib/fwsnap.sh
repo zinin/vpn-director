@@ -21,6 +21,9 @@
 #                   (iftunnel.sh), each at the head of its chain. None while neither chain exists.
 #     nat.rules     "-o <iface> -j MASQUERADE" for each interface tunnel whose rule nat POSTROUTING
 #                   lists, a line each for the restore to check and insert. None without one.
+#     filter.rules  VPD_VPN_ONLY (vpnonly.sh) when it exists and has rules, plus its position-1
+#                   FORWARD and OUTPUT jumps. Preserved across full stop; removed only by
+#                   fwsnap_remove_filter (vpnonly_stop) or when VPD_VPN_ONLY is absent.
 #   iptables-restore --noflush flushes a declared chain that exists and fills it in the same
 #   commit, which is what Merlin's emptied chains need, and creates one NDM deleted. The
 #   <chain>_NEW of an interrupted swap is not ours to bring back: the next apply finishes that
@@ -28,8 +31,9 @@
 #
 #   An apply that fails part-way ends before the snapshot, and the one of an earlier apply stays:
 #   the apply the hooks queue after restoring it reconciles whatever it holds that is stale. A
-#   full stop removes the snapshot. A component's stop removes it before its teardown too, then
-#   writes one of what keeps running: the stopped component's chain is gone by then.
+#   full stop removes mangle.rules and nat.rules (keeping filter.rules for VPN-only services). A
+#   component's stop removes mangle.rules and nat.rules before its teardown too, then writes one
+#   of what keeps running: the stopped component's chain is gone by then.
 #
 # Dependencies:
 #   - common.sh (log, ensure_owned_dir) and, through it, iftunnel.sh (IFTUNNEL_STATE_FILE)
@@ -42,13 +46,16 @@
 #     another user able to write there could hand root rules of their own.
 #
 # Public API:
-#   fwsnap_save    - snapshot the rules in place; rc 0 always
-#   fwsnap_remove  - remove the snapshot
+#   fwsnap_save          - snapshot mangle, nat, and filter rules in place; rc 0 always
+#   fwsnap_save_filter   - snapshot filter VPD_VPN_ONLY alone; rc 0 always
+#   fwsnap_remove        - remove mangle.rules and nat.rules (keeps filter.rules)
+#   fwsnap_remove_filter - remove filter.rules alone
 #
 # Internal functions (for testing):
 #   _fwsnap_ifaces - the interface tunnels the last apply recorded
 #   _fwsnap_mangle - mangle.rules for a listing of the mangle table
 #   _fwsnap_nat    - nat.rules for a listing of nat POSTROUTING
+#   _fwsnap_filter - filter.rules for a listing of the filter table
 #   _fwsnap_put    - write a file of the snapshot, or remove it
 ###################################################################################################
 
@@ -162,6 +169,29 @@ _fwsnap_nat() {
     done <<< "$2"
 }
 
+# _fwsnap_filter <listing> - filter.rules for <listing>, what "iptables -t filter -S" printed:
+# VPD_VPN_ONLY (never VPD_VPN_ONLY_NEW) and its position-1 FORWARD and OUTPUT jumps when the chain
+# exists and has rules. Prints nothing while absent or emptied (e.g. Merlin "iptables -t filter -F").
+_fwsnap_filter() {
+    local chain="${VPN_ONLY_CHAIN:-VPD_VPN_ONLY}" line
+    local -a lines=() rules=()
+    [[ $'\n'$1$'\n' == *$'\n'"-N $chain"$'\n'* ]] || return 0
+    mapfile -t lines <<< "$1"
+    for line in "${lines[@]}"; do
+        [[ $line != "-A $chain "* ]] || rules+=("$line")
+    done
+    [[ ${#rules[@]} -gt 0 ]] || return 0
+
+    printf '%s\n' '*filter'
+    printf ':%s - [0:0]\n' "$chain"
+    for line in "${rules[@]}"; do
+        printf '%s\n' "$line"
+    done
+    printf -- '-I FORWARD 1 -j %s\n' "$chain"
+    printf -- '-I OUTPUT 1 -j %s\n' "$chain"
+    printf '%s\n' COMMIT
+}
+
 # _fwsnap_put <name> <content> - make $FWSNAP_DIR/<name> hold <content>, through a file beside it
 # and a rename; no content removes it. The hooks hand the file to iptables-restore as root, so the
 # directory and its parent have to be root's alone (ensure_owned_dir): a missing one is made 0755
@@ -219,6 +249,7 @@ fwsnap_save() {
     if ! listing="$(iptables -t mangle -S 2>/dev/null)"; then
         fwsnap_remove
         log -l WARN "Firewall snapshot: cannot list mangle; the snapshot of an earlier apply removed, so a firewall rebuild restores nothing until an apply writes one"
+        [[ ${FWSNAP_SKIP_FILTER:-0} -eq 1 ]] || fwsnap_save_filter
         return 0
     fi
     _fwsnap_put mangle.rules "$(_fwsnap_mangle "$listing" "$ifaces")"
@@ -227,22 +258,47 @@ fwsnap_save() {
         if ! listing="$(iptables -t nat -S POSTROUTING 2>/dev/null)"; then
             rm -f "$FWSNAP_DIR/nat.rules" 2>/dev/null || true
             log -l WARN "Firewall snapshot: cannot list nat POSTROUTING; the nat snapshot of an earlier apply removed, so a rebuild of nat restores nothing until an apply writes one"
-            return 0
+        else
+            nat="$(_fwsnap_nat "$listing" "$ifaces")"
+            _fwsnap_put nat.rules "$nat"
         fi
-        nat="$(_fwsnap_nat "$listing" "$ifaces")"
+    else
+        _fwsnap_put nat.rules ""
     fi
-    _fwsnap_put nat.rules "$nat"
+
+    [[ ${FWSNAP_SKIP_FILTER:-0} -eq 1 ]] || fwsnap_save_filter
     return 0
 }
 
 # -------------------------------------------------------------------------------------------------
-# fwsnap_remove - remove the snapshot
+# fwsnap_save_filter - snapshot filter VPD_VPN_ONLY alone without touching mangle.rules/nat.rules
+# -------------------------------------------------------------------------------------------------
+fwsnap_save_filter() {
+    local listing
+    if ! listing="$(iptables -t filter -S 2>/dev/null)"; then
+        fwsnap_remove_filter
+        log -l WARN "Firewall snapshot: cannot list filter; the filter snapshot of an earlier apply removed, so a rebuild of filter restores nothing until an apply writes one"
+        return 0
+    fi
+    _fwsnap_put filter.rules "$(_fwsnap_filter "$listing")"
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# fwsnap_remove - remove mangle.rules and nat.rules (leaving filter.rules intact across full stop)
 # -------------------------------------------------------------------------------------------------
 # stop runs it, whichever component it stops, before it tears anything down: a firewall rebuild
-# during the teardown has nothing to bring back. After a full stop none is left until the next
-# apply writes one; a component's stop writes one of what keeps running once its teardown is done
-# (fwsnap_save).
+# during the teardown has nothing to bring back. After a full stop mangle.rules and nat.rules are
+# gone while filter.rules survives for VPN-only services; a component's stop writes one of what
+# keeps running once its teardown is done (fwsnap_save).
 # -------------------------------------------------------------------------------------------------
 fwsnap_remove() {
     rm -f "$FWSNAP_DIR/mangle.rules" "$FWSNAP_DIR/nat.rules" 2>/dev/null || true
+}
+
+# -------------------------------------------------------------------------------------------------
+# fwsnap_remove_filter - remove filter.rules alone (called by vpnonly_stop)
+# -------------------------------------------------------------------------------------------------
+fwsnap_remove_filter() {
+    rm -f "$FWSNAP_DIR/filter.rules" 2>/dev/null || true
 }

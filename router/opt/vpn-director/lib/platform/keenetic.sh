@@ -295,6 +295,13 @@ platform_vpn_endpoints() {
         else empty end' 2>/dev/null
 }
 
+# iptables -o interface patterns for firmware VPN client tunnels: OpenVPN
+# clients (ovpn_brN) and WireGuard clients (nwgN). Pure static patterns so
+# callers succeed even when NDM's RCI does not answer.
+platform_vpn_iface_patterns() {
+    printf 'ovpn_br+\nnwg+\n'
+}
+
 # -------------------------------------------------------------------------------------------------
 # Kernel modules, cron, TPROXY, PREROUTING position
 # -------------------------------------------------------------------------------------------------

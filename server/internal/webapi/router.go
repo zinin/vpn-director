@@ -119,6 +119,10 @@ func registerProtectedRoutes(mux *http.ServeMux, deps *Deps) {
 	mux.HandleFunc("POST /api/excludes/ips", handleAddExcludeIP(deps))
 	mux.HandleFunc("DELETE /api/excludes/ips", handleDeleteExcludeIP(deps))
 
+	// VPN-only services (block direct WAN)
+	mux.HandleFunc("GET /api/vpn-only", handleGetVPNOnly(deps))
+	mux.HandleFunc("POST /api/vpn-only", handleSetVPNOnly(deps))
+
 	// Logs & config
 	mux.HandleFunc("GET /api/logs", handleLogs(deps))
 	mux.HandleFunc("GET /api/config", handleConfig(deps))

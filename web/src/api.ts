@@ -20,6 +20,7 @@ import type {
   UpdateCheckResponse,
   UpdateStartResponse,
   UpdateStatusResponse,
+  VPNOnlyResponse,
   VersionResponse,
   WatchResponse,
 } from './types'
@@ -140,6 +141,12 @@ export default {
     api.post<OkResponse>('/api/excludes/ips', { ip }),
   deleteExcludeIP: (ip: string) =>
     api.delete<OkResponse>('/api/excludes/ips', { params: { ip } }),
+
+  // VPN-only services
+  getVPNOnly: () =>
+    api.get<VPNOnlyResponse>('/api/vpn-only'),
+  setVPNOnly: (service: string, enabled: boolean) =>
+    api.post<OkResponse>('/api/vpn-only', { service, enabled }),
 
   // Logs & Config
   // /api/logs answers with two different shapes, so it gets two methods: one

@@ -1,5 +1,5 @@
 ---
-paths: "server/cmd/watchd/**/*, server/internal/monitor/**/*, server/internal/watchdapi/**/*, server/internal/endpoint/**/*, server/internal/subwatch/**/*, server/internal/watchcompat/**/*, server/internal/notifications/**/*, router/opt/etc/init.d/S98vpn-director-watchd, install.sh"
+paths: "server/cmd/watchd/**/*, server/internal/monitor/**/*, server/internal/watchdapi/**/*, server/internal/endpoint/**/*, server/internal/subwatch/**/*, server/internal/watchcompat/**/*, server/internal/notifications/**/*, server/internal/vpnonlydrift/**/*, router/opt/etc/init.d/S98vpn-director-watchd, install.sh"
 ---
 
 # Monitoring and automation (vpn-director-watchd)
@@ -22,10 +22,12 @@ server/cmd/watchd/runtime.go       # socket ownership, monitor/watch/queue start
 server/cmd/watchd/watch.go         # shared netpath readiness, generation, compatibility gate
 server/cmd/watchd/health.go        # subscription-health and country-list event producers
 server/cmd/watchd/countrylists.go  # the reader of the country lists' verdict (update's freshness.json)
+server/cmd/watchd/vpnonly.go       # daily read-only VPN-only prefix drift runner (disabled in --dev)
 server/internal/subwatch/         # fast/legacy failover, walk, preferred return, pending restore, periodic refresh, keeper
 server/internal/watchcompat/      # read-only installed/running bot capability checks
 server/internal/notifications/    # sole-writer durable events and per-chat progress
 server/internal/countrylists/     # the country lists' verdict file: contract, the not-checked rule
+server/internal/vpnonlydrift/     # read-only ARIN RDAP + RIPEstat IPv4 drift checker and WAN/SOCKS/tunnel fetcher
 server/internal/endpoint/          # PerAddress, ServerForDial, DialKey, Key, Keys, WANControls
 server/internal/monitor/
 ├── settings.go                    # the monitor section, resolved (SettingsFrom)
@@ -442,6 +444,41 @@ are saved together; persisted all-dead state does not publish the same event on 
 Queue health is independent of watch state: `active` with `storage_error` is a degraded queue,
 not evidence that failover is stopped.
 
+VPN-only prefix drift (`cmd/watchd/vpnonly.go`, `internal/vpnonlydrift/`,
+`notifications/vpnonly_drift.go`): `runVPNOnlyDrift` runs in its own goroutine under `runRuntime`
+after a 2-minute startup delay (`vpnOnlyDriftInitialDelay`) and then every 24 hours
+(`vpnOnlyDriftInterval`), checking only enabled cataloged services (`vpnconfig.VPNOnlyEnabled`). It
+is strictly read-only — it never acquires the `vpn-director` shell lock and never mutates
+`vpn-director.json`, ipsets, firewall rules, or routes — and is disabled in `--dev`
+(`vpnOnlyDriftForMode` returns `nil`) so development sessions make no external network calls.
+
+For each enabled service, `vpnonlydrift.CheckService` queries **ARIN RDAP**
+(`https://rdap.arin.net/registry/entity/<ARINOrg>`, e.g. `AP-2440`: IPv4 `networks[]` via
+`cidr0_cidrs`, falling back to `startAddress`/`endAddress` CIDR conversion) and **RIPEstat**
+(`https://stat.ripe.net/data/announced-prefixes/data.json?resource=<ASN>`, e.g. `AS399358`:
+`data.prefixes[].prefix`). `vpnonlydrift.Fetcher` tries **WAN first** (`ssrf.NewClient`), then local
+**Xray SOCKS** (when listening), then the active **Tunnel Director** exit
+(`vpnconfig.FailoverTDExit` via `netpath.DialPath`), refusing redirects and private/reserved hosts
+or peers, with a 15-second per-attempt timeout (`SourceTimeout`), 45-second per-source budget, and
+1 MiB body limit (`MaxBodyBytes`). Returned IPv4 prefixes are normalized via `net/netip` (dropping
+malformed entries, bogons/private ranges, and prefixes broader than `/12`), checked for supernet
+containment against the service's static CIDRs (`s.Contains(p.Addr()) && s.Bits() <= p.Bits()`),
+and uncovered prefixes are sorted, deduplicated, and capped at 16.
+
+Partial-outage non-clear rule: if all sources fail (`CheckedSources == 0`), `CheckService` returns
+an error and watchd logs `WARN`, keeping prior drift state unchanged. If only some sources succeed
+(`CheckedSources < ConfiguredSources`) and report no uncovered prefixes (`len(Uncovered) == 0`),
+watchd logs `WARN` and skips `ObserveVPNOnlyDrift` so a partial upstream outage cannot falsely clear
+an existing drift alert (uncovered prefixes found by any surviving source still alert immediately).
+
+`Store.ObserveVPNOnlyDrift` persists per-service uncovered CIDR fingerprints in `vpn_only_drift`
+inside `<data_dir>/watchd-notifications.json` atomically with each event so restarts do not repeat
+alerts. First drift or a changed uncovered set publishes
+`VPN-only (<Name>): new IPv4 prefixes detected outside the built-in list: <cidrs>. Update VPN Director when a new release adds them.`;
+returning to empty uncovered (after all configured sources succeed) clears the entry and publishes
+`VPN-only (<Name>): prefix list is up to date again.`; an unchanged set or empty with no prior drift
+publishes nothing.
+
 ## Endpoints
 
 An endpoint is one address of one server as the walk dials it: `endpoint.PerAddress`, then
@@ -564,7 +601,8 @@ read at startup, and the first refresh takes the entries of keys still in the se
 from the first byte of each key: mostly alive, some dead, a few refused. Router bot attestation
 is bypassed in dev, and so is the socket directory's owner/mode check (`watchdapi.ListenDev`): a
 checkout follows its developer's umask, group writable under 0002. The watch and durable queue
-still run and write dev config/data. The Web UI and bot in `--dev` read that socket.
+still run and write dev config/data; the daily VPN-only prefix drift monitor is disabled in `--dev`
+so no external ARIN/RIPEstat calls are made. The Web UI and bot in `--dev` read that socket.
 Subscriptions go in `testdata/dev/data/subscriptions/`; `testdata/substore/` supplies synthetic
 examples.
 

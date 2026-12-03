@@ -16,10 +16,14 @@ LOCAL_DELETED="${BATS_IP_LOCAL_DELETED_FILE:-/tmp/bats_test_ip_local_deleted}"
 ROUTES_FILE="${BATS_IP_ROUTES_FILE:-/tmp/bats_test_ip_routes}"
 
 # _route_args <args...> - split "ip route add|replace|del ..." into the table
-# (_rt_table) and the route without it (_rt_spec); _rt_dst is the destination,
-# the route's first word.
+# (_rt_table), optional proto (_rt_proto), and the route without table (_rt_spec);
+# _rt_dst is the destination: the route's first word, or the first two words for
+# special route types (prohibit, blackhole, unreachable) so multiple special
+# routes coexist.
 _route_args() {
+    local _rt_w1 _rt_w2 _rt_rest
     _rt_table=""
+    _rt_proto=""
     _rt_spec=""
     while [[ $# -gt 0 ]]; do
         if [[ $1 == table ]]; then
@@ -27,18 +31,38 @@ _route_args() {
             shift 2
             continue
         fi
+        if [[ $1 == proto ]]; then
+            _rt_proto="${2:-}"
+        fi
         _rt_spec+="${_rt_spec:+ }$1"
         shift
     done
-    _rt_dst="${_rt_spec%% *}"
+    read -r _rt_w1 _rt_w2 _rt_rest <<< "$_rt_spec"
+    case "$_rt_w1" in
+        prohibit|blackhole|unreachable)
+            _rt_dst="${_rt_w1}${_rt_w2:+ $_rt_w2}"
+            ;;
+        *)
+            _rt_dst="$_rt_w1"
+            ;;
+    esac
 }
 
-# _routes_drop <table> [dst] - remove the routes of a table, or its route to dst
+# _routes_drop <table> [dst] [proto] - remove the routes of a table, optionally
+# narrowed to a destination and/or "proto <proto>"
 _routes_drop() {
     [[ -f $ROUTES_FILE ]] || return 0
-    awk -F'\t' -v t="$1" -v d="${2:-}" \
-        '!($1 == t && (d == "" || $2 == d || index($2, d " ") == 1))' \
-        "$ROUTES_FILE" > "$ROUTES_FILE.tmp" && mv "$ROUTES_FILE.tmp" "$ROUTES_FILE"
+    awk -F'\t' -v t="$1" -v d="${2:-}" -v p="${3:-}" '
+        {
+            if ($1 == t && (d == "" || $2 == d || index($2, d " ") == 1)) {
+                if (p == "") next
+                n = split($2, f, /[[:space:]]+/)
+                for (i = 1; i < n; i++) {
+                    if (f[i] == "proto" && f[i + 1] == p) next
+                }
+            }
+            print
+        }' "$ROUTES_FILE" > "$ROUTES_FILE.tmp" && mv "$ROUTES_FILE.tmp" "$ROUTES_FILE"
 }
 
 # Family and output options precede the object. The family decides which
@@ -226,14 +250,55 @@ case "$1" in
                     esac
                     [[ -n $v ]] && printf '%s\n' "$v"
                 elif [[ ${3:-} == table && -n ${4:-} ]]; then
-                    # The selectors after the table - dev, proto, scope - keep the routes that
-                    # carry them, as ip does; ip then leaves them out of what it prints, and the
-                    # callers read the destination alone.
-                    lines=$(awk -F'\t' -v t="$4" '$1 == t { print $2 }' "$ROUTES_FILE" 2>/dev/null || true)
-                    set -- "${@:5}"
+                    # The selectors after the table - default, dev, proto, scope - keep the routes
+                    # that carry them and omit matched "<key> <val>" pairs from the printed line,
+                    # as real iproute2 does. For "table main default", fall back to
+                    # BATS_IP_DEFAULT_ROUTE4 when no explicit default route is stored in main.
+                    _show_table="$4"
+                    shift 4
+                    _want_default=0
+                    _kv_args=()
+                    while [[ $# -gt 0 ]]; do
+                        if [[ $1 == default ]]; then
+                            _want_default=1
+                            shift
+                        elif [[ $# -ge 2 ]]; then
+                            _kv_args+=("$1" "$2")
+                            shift 2
+                        else
+                            shift
+                        fi
+                    done
+                    lines=$(awk -F'\t' -v t="$_show_table" '$1 == t { print $2 }' "$ROUTES_FILE" 2>/dev/null || true)
+                    if (( _want_default )); then
+                        lines=$(printf '%s\n' "$lines" | awk '$1 == "default"')
+                        if [[ -z $lines && $_show_table == main ]]; then
+                            case "$FAMILY" in
+                                -6) lines="${BATS_IP_DEFAULT_ROUTE6-}" ;;
+                                *)  lines="${BATS_IP_DEFAULT_ROUTE4-default via 192.168.100.1 dev eth2.4  metric 1000}" ;;
+                            esac
+                        fi
+                    fi
+                    if (( ${#_kv_args[@]} > 0 )); then
+                        set -- "${_kv_args[@]}"
+                    else
+                        set --
+                    fi
                     while [[ $# -ge 2 ]]; do
-                        lines=$(printf '%s\n' "$lines" | awk -v k="$1" -v v="$2" \
-                            '{ for (i = 1; i < NF; i++) if ($i == k && $(i + 1) == v) { print; next } }')
+                        lines=$(printf '%s\n' "$lines" | awk -v k="$1" -v v="$2" '
+                            {
+                                out = ""
+                                matched = 0
+                                for (i = 1; i <= NF; i++) {
+                                    if (!matched && i < NF && $i == k && $(i + 1) == v) {
+                                        matched = 1
+                                        i++
+                                        continue
+                                    }
+                                    out = (out == "" ? $i : out " " $i)
+                                }
+                                if (matched) print out
+                            }')
                         shift 2
                     done
                     [[ -z $lines ]] || printf '%s\n' "$lines"
@@ -251,11 +316,21 @@ case "$1" in
                 ;;
             del)
                 _route_args "${@:3}"
-                [[ -z $_rt_table ]] || _routes_drop "$_rt_table" "$_rt_dst"
+                [[ -z $_rt_table ]] || _routes_drop "$_rt_table" "$_rt_dst" "$_rt_proto"
                 exit 0
                 ;;
             flush)
-                [[ ${3:-} != table || -z ${4:-} ]] || _routes_drop "$4"
+                _fl_table=""
+                _fl_proto=""
+                shift 2
+                while [[ $# -ge 2 ]]; do
+                    case "$1" in
+                        table) _fl_table="$2"; shift 2 ;;
+                        proto) _fl_proto="$2"; shift 2 ;;
+                        *)     shift ;;
+                    esac
+                done
+                [[ -z $_fl_table ]] || _routes_drop "$_fl_table" "" "$_fl_proto"
                 exit 0
                 ;;
         esac

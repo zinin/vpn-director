@@ -41,6 +41,8 @@
 #                                          to refuse the protected clients after it; prints
 #                                          nothing
 #   platform_vpn_endpoints                 firmware VPN server hosts, one per line
+#   platform_vpn_iface_patterns            iptables -o interface patterns for firmware VPN
+#                                          client tunnels, one per line
 #   platform_load_module <name>            load a kernel module
 #   platform_cron_add <name> <schedule> <cmd> / platform_cron_del <name>
 #   platform_cron_requirements            what the user must install before cron runs the

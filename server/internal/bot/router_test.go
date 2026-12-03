@@ -585,3 +585,102 @@ func TestRouter_RouteCallback_Subs(t *testing.T) {
 		t.Error("expected subs.HandleCallback to be called")
 	}
 }
+
+type mockVPNOnlyHandler struct {
+	vpnOnlyCalled  bool
+	callbackCalled bool
+}
+
+func (m *mockVPNOnlyHandler) HandleVPNOnly(msg *tgbotapi.Message)       { m.vpnOnlyCalled = true }
+func (m *mockVPNOnlyHandler) HandleCallback(cb *tgbotapi.CallbackQuery) { m.callbackCalled = true }
+
+func TestRouter_RouteMessage_VPNOnly(t *testing.T) {
+	v := &mockVPNOnlyHandler{}
+	w := &mockWizardHandler{}
+	e := &mockExcludeHandler{}
+	c := &mockClientsHandler{}
+	s := &mockSubsHandler{}
+	router := &Router{vpnonly: v, wizard: w, exclude: e, clients: c, subs: s}
+
+	router.RouteMessage(msgWithCommand("/vpnonly"))
+
+	if !v.vpnOnlyCalled {
+		t.Error("expected HandleVPNOnly to be called")
+	}
+	if !w.clearStateCalled {
+		t.Error("expected wizard ClearState to be called")
+	}
+	if !e.clearStateCalled {
+		t.Error("expected exclude ClearState to be called")
+	}
+	if !c.clearStateCalled {
+		t.Error("expected clients ClearState to be called")
+	}
+	if s.cleared != 1 {
+		t.Errorf("expected subs ClearState called 1 time, got %d", s.cleared)
+	}
+}
+
+func TestRouter_RouteMessage_VPNOnlyWithArgs(t *testing.T) {
+	v := &mockVPNOnlyHandler{}
+	router := &Router{vpnonly: v}
+
+	router.RouteMessage(msgWithCommand("/vpnonly anthropic on"))
+
+	if !v.vpnOnlyCalled {
+		t.Error("expected HandleVPNOnly to be called for /vpnonly with args")
+	}
+}
+
+func TestRouter_RouteCallback_VPNOnly(t *testing.T) {
+	v := &mockVPNOnlyHandler{}
+	w := &mockWizardHandler{}
+	s := &mockSubsHandler{}
+	router := &Router{vpnonly: v, wizard: w, subs: s}
+
+	router.RouteCallback(&tgbotapi.CallbackQuery{
+		Data:    "vpnonly:set:anthropic:on",
+		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 123}},
+	})
+
+	if !v.callbackCalled {
+		t.Error("expected vpnonly.HandleCallback to be called")
+	}
+	if w.callbackCalled {
+		t.Error("expected wizard.HandleCallback NOT to be called for vpnonly: callback")
+	}
+	if s.cleared != 1 {
+		t.Errorf("expected subs ClearState called 1 time, got %d", s.cleared)
+	}
+}
+
+func TestNewRouter_WiresVPNOnly(t *testing.T) {
+	v := &mockVPNOnlyHandler{}
+	router := NewRouter(
+		&mockStatusHandler{},
+		&mockServersHandler{},
+		&mockImportHandler{},
+		&mockMiscHandler{},
+		nil,
+		&mockWizardHandler{},
+		&mockXrayHandler{},
+		&mockExcludeHandler{},
+		&mockClientsHandler{},
+		&mockSubsHandler{},
+		&mockListsHandler{},
+		v,
+	)
+
+	router.RouteMessage(msgWithCommand("/vpnonly"))
+	if !v.vpnOnlyCalled {
+		t.Error("expected NewRouter to wire HandleVPNOnly")
+	}
+
+	router.RouteCallback(&tgbotapi.CallbackQuery{
+		Data:    "vpnonly:set:anthropic:off",
+		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 123}},
+	})
+	if !v.callbackCalled {
+		t.Error("expected NewRouter to wire HandleCallback for vpnonly:")
+	}
+}
