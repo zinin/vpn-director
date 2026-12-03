@@ -13,6 +13,11 @@ const (
 	platformMinFetchInterval = 5 * time.Second
 )
 
+// errPlatformPending is returned by a bounded platformCache.Get call when the
+// wait budget expires while a fetch is still running and no previous successful
+// PlatformInfo is cached yet.
+var errPlatformPending = errors.New("platform information is still being fetched")
+
 type platformInflight struct {
 	done chan struct{}
 	info vpnconfig.PlatformInfo
@@ -50,13 +55,15 @@ func newPlatformCache(ttl time.Duration) *platformCache {
 }
 
 // Get returns cached PlatformInfo when valid and !force. Any call (forced or
-// not) arriving while a fetch is in flight joins that fetch and returns its
-// result. Otherwise, if the last fetch started less than
-// platformMinFetchInterval ago, Get returns the last completed fetch's result
-// (data or error) without fetching, even past the TTL. A failed fetch is
-// therefore remembered for up to platformMinFetchInterval, and at most one
-// fetch runs at a time and one starts per interval.
-func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, error)) (vpnconfig.PlatformInfo, error) {
+// not) arriving while a fetch is in flight joins that fetch. Otherwise, if the
+// last fetch started less than platformMinFetchInterval ago, Get returns the
+// last completed fetch's result (data or error) without fetching, even past the
+// TTL. A started fetch runs in its own goroutine (recovering panics); when
+// wait > 0 and the fetch does not finish within wait, Get returns the last
+// successful cached PlatformInfo (even past TTL) or errPlatformPending while
+// the fetch continues in the background. When wait <= 0, Get waits until the
+// fetch completes.
+func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, error), wait time.Duration) (vpnconfig.PlatformInfo, error) {
 	c.mu.Lock()
 	now := c.now()
 	if !force && c.valid && now.Before(c.expiresAt) {
@@ -64,63 +71,84 @@ func (c *platformCache) Get(force bool, fetch func() (vpnconfig.PlatformInfo, er
 		c.mu.Unlock()
 		return info, nil
 	}
+	var call *platformInflight
 	if c.inflight != nil {
-		call := c.inflight
+		call = c.inflight
 		c.mu.Unlock()
-		<-call.done
-		return clonePlatformInfo(call.info), call.err
-	}
-	if c.hasLast && !c.lastStart.IsZero() && now.Sub(c.lastStart) < platformMinFetchInterval {
+	} else if c.hasLast && !c.lastStart.IsZero() && now.Sub(c.lastStart) < platformMinFetchInterval {
 		info := clonePlatformInfo(c.lastInfo)
 		err := c.lastErr
 		c.mu.Unlock()
 		return info, err
-	}
-
-	call := &platformInflight{done: make(chan struct{})}
-	c.inflight = call
-	c.lastStart = now
-	c.mu.Unlock()
-
-	completed := false
-	defer func() {
-		if completed {
-			return
-		}
-		panicErr := errors.New("platform fetch panicked")
-		c.mu.Lock()
-		call.err = panicErr
-		c.lastInfo = vpnconfig.PlatformInfo{}
-		c.lastErr = panicErr
-		c.hasLast = true
-		if c.inflight == call {
-			c.inflight = nil
-		}
-		close(call.done)
+	} else {
+		call = &platformInflight{done: make(chan struct{})}
+		c.inflight = call
+		c.lastStart = now
 		c.mu.Unlock()
-	}()
 
-	info, err := fetch()
+		go func() {
+			var (
+				info vpnconfig.PlatformInfo
+				err  error
+			)
+			completed := false
+			func() {
+				defer func() {
+					if !completed {
+						_ = recover()
+						info = vpnconfig.PlatformInfo{}
+						err = errors.New("platform fetch panicked")
+					}
+				}()
+				info, err = fetch()
+				completed = true
+			}()
 
-	c.mu.Lock()
-	call.info = info
-	call.err = err
-	c.lastInfo = clonePlatformInfo(info)
-	c.lastErr = err
-	c.hasLast = true
-	if err == nil {
-		c.cached = clonePlatformInfo(info)
-		c.expiresAt = c.now().Add(c.ttl)
-		c.valid = true
+			c.mu.Lock()
+			call.info = info
+			call.err = err
+			c.lastInfo = clonePlatformInfo(info)
+			c.lastErr = err
+			c.hasLast = true
+			if err == nil {
+				c.cached = clonePlatformInfo(info)
+				c.expiresAt = c.now().Add(c.ttl)
+				c.valid = true
+			}
+			if c.inflight == call {
+				c.inflight = nil
+			}
+			close(call.done)
+			c.mu.Unlock()
+		}()
 	}
-	if c.inflight == call {
-		c.inflight = nil
-	}
-	completed = true
-	close(call.done)
-	c.mu.Unlock()
 
-	return clonePlatformInfo(info), err
+	if wait <= 0 {
+		<-call.done
+		return clonePlatformInfo(call.info), call.err
+	}
+
+	select {
+	case <-call.done:
+		return clonePlatformInfo(call.info), call.err
+	default:
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-call.done:
+		return clonePlatformInfo(call.info), call.err
+	case <-timer.C:
+		c.mu.Lock()
+		if c.valid {
+			info := clonePlatformInfo(c.cached)
+			c.mu.Unlock()
+			return info, nil
+		}
+		c.mu.Unlock()
+		return vpnconfig.PlatformInfo{}, errPlatformPending
+	}
 }
 
 func clonePlatformInfo(in vpnconfig.PlatformInfo) vpnconfig.PlatformInfo {

@@ -49,7 +49,7 @@ func TestPlatformCache_TTLSingleflightAndForce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			info, err := c.Get(false, fetchOK)
+			info, err := c.Get(false, fetchOK, 0)
 			if err != nil {
 				t.Errorf("concurrent Get: %v", err)
 			}
@@ -72,7 +72,7 @@ func TestPlatformCache_TTLSingleflightAndForce(t *testing.T) {
 	info, err := c.Get(true, func() (vpnconfig.PlatformInfo, error) {
 		calls.Add(1)
 		return vpnconfig.PlatformInfo{Platform: "unexpected"}, nil
-	})
+	}, 0)
 	if err != nil {
 		t.Fatalf("throttled force Get: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestPlatformCache_TTLSingleflightAndForce(t *testing.T) {
 	if _, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
 		calls.Add(1)
 		return vpnconfig.PlatformInfo{}, nil
-	}); err != nil {
+	}, 0); err != nil {
 		t.Fatalf("cached Get: %v", err)
 	}
 	if got := calls.Load(); got != 1 {
@@ -102,7 +102,7 @@ func TestPlatformCache_TTLSingleflightAndForce(t *testing.T) {
 			Platform: "merlin",
 			Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Connected: false}},
 		}, nil
-	})
+	}, 0)
 	if err != nil {
 		t.Fatalf("force Get: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestPlatformCache_TTLSingleflightAndForce(t *testing.T) {
 	info, err = c.Get(true, func() (vpnconfig.PlatformInfo, error) {
 		calls.Add(1)
 		return vpnconfig.PlatformInfo{}, nil
-	})
+	}, 0)
 	if err != nil || len(info.Tunnels) != 1 || info.Tunnels[0].ID != "ovpnc1" {
 		t.Fatalf("second throttled force Get: info=%+v err=%v", info, err)
 	}
@@ -132,7 +132,7 @@ func TestPlatformCache_TTLSingleflightAndForce(t *testing.T) {
 	if _, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
 		calls.Add(1)
 		return vpnconfig.PlatformInfo{}, wantErr
-	}); !errors.Is(err, wantErr) {
+	}, 0); !errors.Is(err, wantErr) {
 		t.Fatalf("expected error %v, got %v", wantErr, err)
 	}
 	if got := calls.Load(); got != 3 {
@@ -145,7 +145,7 @@ func TestPlatformCache_TTLSingleflightAndForce(t *testing.T) {
 		if _, err := c.Get(force, func() (vpnconfig.PlatformInfo, error) {
 			calls.Add(1)
 			return vpnconfig.PlatformInfo{Platform: "merlin"}, nil
-		}); !errors.Is(err, wantErr) {
+		}, 0); !errors.Is(err, wantErr) {
 			t.Fatalf("within min interval (force=%v): expected %v, got %v", force, wantErr, err)
 		}
 	}
@@ -158,7 +158,7 @@ func TestPlatformCache_TTLSingleflightAndForce(t *testing.T) {
 	if _, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
 		calls.Add(1)
 		return vpnconfig.PlatformInfo{Platform: "merlin"}, nil
-	}); err != nil {
+	}, 0); err != nil {
 		t.Fatalf("retry after min interval: %v", err)
 	}
 	if got := calls.Load(); got != 4 {
@@ -184,16 +184,14 @@ func TestPlatformCache_PanicInFetchDoesNotDeadlockWaiters(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 
-	leaderDone := make(chan any, 1)
+	leaderDone := make(chan error, 1)
 	go func() {
-		defer func() {
-			leaderDone <- recover()
-		}()
-		_, _ = c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+		_, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
 			close(started)
 			<-release
 			panic("boom")
-		})
+		}, 0)
+		leaderDone <- err
 	}()
 
 	<-started
@@ -201,16 +199,16 @@ func TestPlatformCache_PanicInFetchDoesNotDeadlockWaiters(t *testing.T) {
 	go func() {
 		_, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
 			return vpnconfig.PlatformInfo{}, nil
-		})
+		}, 0)
 		waiterDone <- err
 	}()
 	time.Sleep(15 * time.Millisecond)
 	close(release)
 
 	select {
-	case r := <-leaderDone:
-		if r != "boom" {
-			t.Fatalf("expected panic 'boom', got %v", r)
+	case err := <-leaderDone:
+		if err == nil || err.Error() != "platform fetch panicked" {
+			t.Fatalf("expected recovered panic error for starter, got %v", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("leader hung")
@@ -218,8 +216,8 @@ func TestPlatformCache_PanicInFetchDoesNotDeadlockWaiters(t *testing.T) {
 
 	select {
 	case err := <-waiterDone:
-		if err == nil {
-			t.Fatalf("expected non-nil error for waiter after leader panic")
+		if err == nil || err.Error() != "platform fetch panicked" {
+			t.Fatalf("expected panic error for waiter after leader panic, got %v", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("waiter deadlocked after panic in fetch")
@@ -229,7 +227,7 @@ func TestPlatformCache_PanicInFetchDoesNotDeadlockWaiters(t *testing.T) {
 	if _, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
 		t.Fatal("unexpected fetch within min interval after panic")
 		return vpnconfig.PlatformInfo{}, nil
-	}); err == nil {
+	}, 0); err == nil {
 		t.Fatalf("expected remembered panic error within min interval")
 	}
 
@@ -237,7 +235,7 @@ func TestPlatformCache_PanicInFetchDoesNotDeadlockWaiters(t *testing.T) {
 	advance(platformMinFetchInterval)
 	info, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
 		return vpnconfig.PlatformInfo{Platform: "merlin"}, nil
-	})
+	}, 0)
 	if err != nil || info.Platform != "merlin" {
 		t.Fatalf("post-panic Get: info=%+v err=%v", info, err)
 	}
@@ -263,7 +261,7 @@ func TestPlatformCache_ForceJoinsInflightFetch(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		info, err := c.Get(false, fetch)
+		info, err := c.Get(false, fetch, 0)
 		if err != nil || len(info.Tunnels) != 1 || !info.Tunnels[0].Connected {
 			t.Errorf("leader Get: info=%+v err=%v", info, err)
 		}
@@ -279,7 +277,7 @@ func TestPlatformCache_ForceJoinsInflightFetch(t *testing.T) {
 			info, err := c.Get(true, func() (vpnconfig.PlatformInfo, error) {
 				calls.Add(1)
 				return vpnconfig.PlatformInfo{Platform: "unexpected"}, nil
-			})
+			}, 0)
 			if err != nil || len(info.Tunnels) != 1 || info.Tunnels[0].ID != "wgc1" {
 				t.Errorf("forced joiner Get: info=%+v err=%v", info, err)
 			}
@@ -292,5 +290,86 @@ func TestPlatformCache_ForceJoinsInflightFetch(t *testing.T) {
 
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("expected 1 fetch shared with forced callers, got %d", got)
+	}
+}
+
+func TestPlatformCache_BoundedWaitReturnsPendingOrStaleAndFillsCacheInBackground(t *testing.T) {
+	var curMu sync.Mutex
+	cur := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	c := newPlatformCache(20 * time.Second)
+	c.now = func() time.Time {
+		curMu.Lock()
+		defer curMu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		curMu.Lock()
+		cur = cur.Add(d)
+		curMu.Unlock()
+	}
+
+	// Cold cache: fetch blocks past wait -> returns errPlatformPending within the wait.
+	coldRelease := make(chan struct{})
+	coldDone := make(chan struct{})
+	start := time.Now()
+	_, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+		defer close(coldDone)
+		<-coldRelease
+		return vpnconfig.PlatformInfo{
+			Platform: "merlin",
+			Tunnels:  []vpnconfig.PlatformTunnel{{ID: "wgc1", Connected: true}},
+		}, nil
+	}, 30*time.Millisecond)
+	if !errors.Is(err, errPlatformPending) {
+		t.Fatalf("cold bounded Get: err=%v, want errPlatformPending", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("cold bounded Get took %v, expected return near 30ms", elapsed)
+	}
+
+	// Let the background fetch finish; next call reads the newly cached data without fetching.
+	close(coldRelease)
+	<-coldDone
+	// Join any final lock release via wait=0 call, which must not invoke fetch.
+	info, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+		t.Fatal("unexpected fetch after background fetch populated cache")
+		return vpnconfig.PlatformInfo{}, nil
+	}, 0)
+	if err != nil || len(info.Tunnels) != 1 || info.Tunnels[0].ID != "wgc1" {
+		t.Fatalf("after cold background fill: info=%+v err=%v", info, err)
+	}
+
+	// Warm cache past TTL: fetch blocks past wait -> returns previous cached data within the wait.
+	advance(21 * time.Second)
+	warmRelease := make(chan struct{})
+	warmDone := make(chan struct{})
+	start = time.Now()
+	stale, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+		defer close(warmDone)
+		<-warmRelease
+		return vpnconfig.PlatformInfo{
+			Platform: "merlin",
+			Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Connected: true}},
+		}, nil
+	}, 30*time.Millisecond)
+	if err != nil {
+		t.Fatalf("warm bounded Get: err=%v, want nil with stale cache", err)
+	}
+	if len(stale.Tunnels) != 1 || stale.Tunnels[0].ID != "wgc1" {
+		t.Fatalf("warm bounded Get: tunnels=%+v, want previous wgc1", stale.Tunnels)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("warm bounded Get took %v, expected return near 30ms", elapsed)
+	}
+
+	// Once the background fetch completes, the next call gets the new data from the cache.
+	close(warmRelease)
+	<-warmDone
+	fresh, err := c.Get(false, func() (vpnconfig.PlatformInfo, error) {
+		t.Fatal("unexpected fetch after warm background refresh populated cache")
+		return vpnconfig.PlatformInfo{}, nil
+	}, 0)
+	if err != nil || len(fresh.Tunnels) != 1 || fresh.Tunnels[0].ID != "ovpnc1" {
+		t.Fatalf("after warm background fill: info=%+v err=%v", fresh, err)
 	}
 }

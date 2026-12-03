@@ -24,6 +24,7 @@ const (
 	selfCSRFHeaderVal  = "1"
 	selfMutationLimit  = 10
 	selfMutationWindow = time.Minute
+	selfPlatformWait   = 2 * time.Second
 )
 
 // errSelfNoChange signals an idempotent /api/self mutation whose state is
@@ -404,7 +405,7 @@ func handleSelfStatus(deps *Deps) http.HandlerFunc {
 
 		forceRefresh := r.URL.Query().Get("refresh") == "1"
 		extendWriteDeadline(w, statusDeadline)
-		info, platErr := selfPlatformCache(deps).Get(forceRefresh, deps.VPN.Platform)
+		info, platErr := selfPlatformCache(deps).Get(forceRefresh, deps.VPN.Platform, selfPlatformWait)
 		if platErr != nil {
 			info = vpnconfig.PlatformInfo{}
 		}
@@ -627,7 +628,7 @@ func handleSelfRoute(deps *Deps) http.HandlerFunc {
 		// Refresh cached tunnel connectivity after a route change so the next
 		// GET /api/self reflects live tunnel state immediately.
 		extendWriteDeadline(w, statusDeadline)
-		_, _ = selfPlatformCache(deps).Get(true, deps.VPN.Platform)
+		_, _ = selfPlatformCache(deps).Get(true, deps.VPN.Platform, 0)
 		writeSelfResult(w, nil)
 	}
 }

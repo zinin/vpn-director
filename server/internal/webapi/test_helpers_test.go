@@ -31,6 +31,7 @@ type mockVPN struct {
 	platform                vpnconfig.PlatformInfo
 	platformErr             error
 	platformCalls           int
+	onPlatform              func() (vpnconfig.PlatformInfo, error)
 }
 
 func (m *mockVPN) Status() (string, error) { return m.statusOutput, m.err }
@@ -48,9 +49,14 @@ func (m *mockVPN) Stop() error        { return m.err }
 func (m *mockVPN) Update() error      { m.updateCalls++; return m.err }
 func (m *mockVPN) Platform() (vpnconfig.PlatformInfo, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.platformCalls++
-	return m.platform, m.platformErr
+	fn := m.onPlatform
+	info, err := m.platform, m.platformErr
+	m.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return info, err
 }
 func (m *mockVPN) platformCallCount() int {
 	m.mu.Lock()

@@ -989,3 +989,76 @@ func TestSelf_RouteDevModeLocalhostAndRefreshesPlatformCache(t *testing.T) {
 		t.Fatalf("wgc1 missing from routes: %+v", resp.Routes)
 	}
 }
+
+func TestSelf_StatusReturnsDegradedWhenPlatformExceedsWaitBudget(t *testing.T) {
+	cfg := &vpnconfig.VPNDirectorConfig{
+		SelfControlClients: []string{"192.168.50.10"},
+		Xray:               vpnconfig.XrayConfig{Clients: []string{"192.168.50.10"}},
+		TunnelDirector: vpnconfig.TunnelDirectorConfig{
+			Tunnels: map[string]vpnconfig.TunnelConfig{
+				"wgc1": {},
+			},
+		},
+	}
+	deps, _, mv := newSelfTestDeps(t, cfg)
+
+	release := make(chan struct{})
+	fetchDone := make(chan struct{})
+	mv.onPlatform = func() (vpnconfig.PlatformInfo, error) {
+		defer close(fetchDone)
+		<-release
+		return vpnconfig.PlatformInfo{
+			Platform: "merlin",
+			Tunnels:  []vpnconfig.PlatformTunnel{{ID: "wgc1", Type: "wireguard", Connected: true, Description: "Germany"}},
+		}, nil
+	}
+	router := NewRouter(deps, nil)
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, selfReq("GET", "/api/self", "192.168.50.10:54321", ""))
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusOK {
+		close(release)
+		<-fetchDone
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed >= selfPlatformWait+2*time.Second {
+		close(release)
+		<-fetchDone
+		t.Fatalf("GET /api/self took %v, expected return near %v", elapsed, selfPlatformWait)
+	}
+	var resp selfStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		close(release)
+		<-fetchDone
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !resp.TunnelsDegraded {
+		close(release)
+		<-fetchDone
+		t.Fatalf("expected tunnels_degraded=true on cold cache timeout, got %+v", resp)
+	}
+
+	// Unblock background fetch and confirm cache is populated for subsequent polls.
+	close(release)
+	<-fetchDone
+	// Join cache lock via a wait=0 read so the goroutine's cache write has completed.
+	if _, err := selfPlatformCache(deps).Get(false, deps.VPN.Platform, 0); err != nil {
+		t.Fatalf("post-background cache check: %v", err)
+	}
+
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, selfReq("GET", "/api/self", "192.168.50.10:54321", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second GET /api/self: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp = selfStatusResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal 2: %v", err)
+	}
+	if resp.TunnelsDegraded || mv.platformCallCount() != 1 {
+		t.Fatalf("expected cached live tunnels after background fill: degraded=%v calls=%d", resp.TunnelsDegraded, mv.platformCallCount())
+	}
+}

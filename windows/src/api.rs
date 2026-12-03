@@ -15,6 +15,9 @@ pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const EXPECTED_SERVICE: &str = "vpn-director";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+// The router answers /api/self within about 2 s even when its platform call is
+// slow (it waits at most 2 s for it and otherwise answers from its last tunnel
+// list or degraded).
 const POLL_TIMEOUT: Duration = Duration::from_secs(5);
 // Covers the router's applyDeadline (ApplyTimeout 5 min + 60 s slack) and the
 // platform refresh after a route change; a shorter wait reports an error for a
