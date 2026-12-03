@@ -93,6 +93,7 @@ pub struct EffectiveConfig {
     pub target_source: TargetSource,
     pub pinned_sha256: Option<String>,
     pub language: LanguagePref,
+    pub ignored_router: Option<String>,
 }
 
 /// Parses and normalizes a router address input (`host`, `host:port`,
@@ -191,27 +192,49 @@ pub fn resolve_effective(
     user: &UserConfig,
     auto_gateway: Option<Ipv4Addr>,
 ) -> EffectiveConfig {
-    let (target, target_source) = if let Some(raw) = non_empty_trimmed(&user.router) {
-        match parse_router_addr(raw) {
-            Ok(t) => (Some(t), TargetSource::UserOverride),
-            Err(_) => (None, TargetSource::None),
-        }
-    } else if let Some(raw) = non_empty_trimmed(&machine.router) {
-        match parse_router_addr(raw) {
-            Ok(t) => (Some(t), TargetSource::MachineDefault),
-            Err(_) => (None, TargetSource::None),
-        }
-    } else if let Some(gw) = auto_gateway {
-        (
-            Some(RouterTarget {
-                scheme: Scheme::Https,
-                host: gw.to_string(),
-                port: DEFAULT_PORT,
-            }),
-            TargetSource::AutoGateway,
-        )
+    let mut ignored_router: Option<String> = None;
+
+    let user_target = match non_empty_trimmed(&user.router) {
+        Some(raw) => match parse_router_addr(raw) {
+            Ok(t) => Some(t),
+            Err(err) => {
+                ignored_router = Some(format!("user router \"{raw}\": {err}"));
+                None
+            }
+        },
+        None => None,
+    };
+
+    let (target, target_source) = if let Some(t) = user_target {
+        (Some(t), TargetSource::UserOverride)
     } else {
-        (None, TargetSource::None)
+        let machine_target = match non_empty_trimmed(&machine.router) {
+            Some(raw) => match parse_router_addr(raw) {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    if ignored_router.is_none() {
+                        ignored_router = Some(format!("machine router \"{raw}\": {err}"));
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+
+        if let Some(t) = machine_target {
+            (Some(t), TargetSource::MachineDefault)
+        } else if let Some(gw) = auto_gateway {
+            (
+                Some(RouterTarget {
+                    scheme: Scheme::Https,
+                    host: gw.to_string(),
+                    port: DEFAULT_PORT,
+                }),
+                TargetSource::AutoGateway,
+            )
+        } else {
+            (None, TargetSource::None)
+        }
     };
 
     let pinned_sha256 = target.as_ref().and_then(|t| {
@@ -240,6 +263,7 @@ pub fn resolve_effective(
         target_source,
         pinned_sha256,
         language: user.language,
+        ignored_router,
     }
 }
 
@@ -447,6 +471,68 @@ mod tests {
             "192.168.50.1:8444"
         );
         assert_eq!(eff.pinned_sha256, None);
+        assert_eq!(eff.ignored_router, None);
+    }
+
+    #[test]
+    fn resolve_effective_falls_back_on_invalid_router_and_reports_ignored() {
+        let gw = Some(Ipv4Addr::new(192, 168, 50, 1));
+
+        // Invalid machine router with a gateway -> AutoGateway + ignored_router naming machine value.
+        let bad_machine = MachineConfig {
+            router: Some("ftp://bad-router".into()),
+            cert_sha256: Some("aa".repeat(32)),
+        };
+        let eff = resolve_effective(&bad_machine, &UserConfig::default(), gw);
+        assert_eq!(eff.target_source, TargetSource::AutoGateway);
+        assert_eq!(
+            eff.target.as_ref().unwrap().authority(),
+            "192.168.50.1:8444"
+        );
+        assert_eq!(eff.pinned_sha256, None);
+        let ignored = eff.ignored_router.as_deref().unwrap();
+        assert!(
+            ignored.starts_with("machine router \"ftp://bad-router\": "),
+            "unexpected ignored_router: {ignored}"
+        );
+
+        // Invalid user router with valid machine router -> MachineDefault + ignored_router naming user value.
+        let valid_machine = MachineConfig {
+            router: Some("192.168.1.1:8444".into()),
+            cert_sha256: Some("aa".repeat(32)),
+        };
+        let bad_user = UserConfig {
+            router: Some("fe80::1".into()),
+            ..UserConfig::default()
+        };
+        let eff = resolve_effective(&valid_machine, &bad_user, gw);
+        assert_eq!(eff.target_source, TargetSource::MachineDefault);
+        assert_eq!(eff.target.as_ref().unwrap().authority(), "192.168.1.1:8444");
+        assert_eq!(eff.pinned_sha256.as_deref(), Some("aa".repeat(32).as_str()));
+        let ignored = eff.ignored_router.as_deref().unwrap();
+        assert!(
+            ignored.starts_with("user router \"fe80::1\": "),
+            "unexpected ignored_router: {ignored}"
+        );
+
+        // Invalid user router, invalid machine router, and no gateway -> no target + ignored_router naming user value.
+        let eff = resolve_effective(&bad_machine, &bad_user, None);
+        assert_eq!(eff.target, None);
+        assert_eq!(eff.target_source, TargetSource::None);
+        let ignored = eff.ignored_router.as_deref().unwrap();
+        assert!(
+            ignored.starts_with("user router \"fe80::1\": "),
+            "unexpected ignored_router: {ignored}"
+        );
+
+        // Valid values -> ignored_router is None.
+        let valid_user = UserConfig {
+            router: Some("10.0.0.1:9444".into()),
+            ..UserConfig::default()
+        };
+        let eff = resolve_effective(&valid_machine, &valid_user, gw);
+        assert_eq!(eff.target_source, TargetSource::UserOverride);
+        assert_eq!(eff.ignored_router, None);
     }
 
     #[test]

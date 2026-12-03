@@ -133,6 +133,7 @@ struct WorkerRuntime<B: Backend> {
     user: UserConfig,
     state: AppState,
     state_authority: Option<String>,
+    last_ignored_router: Option<String>,
     snapshot: Arc<Mutex<WorkerSnapshot>>,
     busy: Arc<AtomicBool>,
     last_updated: Option<Instant>,
@@ -149,6 +150,22 @@ fn default_router_label(machine: &MachineConfig, gw: Option<Ipv4Addr>, lang: Lan
 impl<B: Backend> WorkerRuntime<B> {
     fn lang(&self) -> Lang {
         resolve_lang(self.user.language, self.cfg.os_lang)
+    }
+
+    fn record_ignored_router(&mut self, ignored: Option<&str>) {
+        match ignored {
+            Some(desc) => {
+                if self.last_ignored_router.as_deref() != Some(desc) {
+                    self.cfg
+                        .logger
+                        .log("WARN", &format!("ignoring invalid router address: {desc}"));
+                    self.last_ignored_router = Some(desc.to_string());
+                }
+            }
+            None => {
+                self.last_ignored_router = None;
+            }
+        }
     }
 
     fn publish_snapshot(&self, machine: &MachineConfig, gw: Option<Ipv4Addr>, busy: bool) {
@@ -198,6 +215,7 @@ impl<B: Backend> WorkerRuntime<B> {
         let machine = (self.cfg.machine_config)();
         let gw = (self.cfg.gateway_fn)();
         let eff = resolve_effective(&machine, &self.user, gw);
+        self.record_ignored_router(eff.ignored_router.as_deref());
 
         let Some(target) = eff.target else {
             self.state = AppState::Offline {
@@ -264,6 +282,7 @@ impl<B: Backend> WorkerRuntime<B> {
         let machine = (self.cfg.machine_config)();
         let gw = (self.cfg.gateway_fn)();
         let eff = resolve_effective(&machine, &self.user, gw);
+        self.record_ignored_router(eff.ignored_router.as_deref());
 
         // Emit busy = true so UI immediately greys out controls and shows "Applying...".
         self.publish_snapshot(&machine, gw, true);
@@ -418,6 +437,7 @@ impl WorkerHandle {
             user,
             state: initial_state,
             state_authority: None,
+            last_ignored_router: None,
             snapshot: Arc::clone(&snapshot),
             busy: Arc::clone(&busy),
             last_updated: None,
@@ -1482,5 +1502,74 @@ mod tests {
             ]
         );
         handle.shutdown();
+    }
+
+    #[test]
+    fn worker_invalid_machine_router_falls_back_to_gateway_and_logs_warn_once() {
+        let dir = tempdir().unwrap();
+        let machine_path = dir.path().join("machine.json");
+        let user_path = dir.path().join("user.json");
+        let log_path = dir.path().join("tray.log");
+
+        let machine_json = serde_json::to_vec(&MachineConfig {
+            router: Some("ftp://bad-router".into()),
+            cert_sha256: None,
+        })
+        .unwrap();
+        std::fs::write(&machine_path, machine_json).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let backend = Arc::new(MockBackend::new(vec![
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+        ]));
+
+        let handle = WorkerHandle::spawn(
+            backend.clone(),
+            WorkerConfig {
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
+                user_config_path: user_path,
+                os_lang: Lang::En,
+                poll_interval: Duration::from_secs(60),
+                logger: Logger::new(log_path.clone()),
+                gateway_fn: Arc::new(|| Some(Ipv4Addr::new(192, 168, 50, 1))),
+                on_event: Arc::new(move |ev| {
+                    let _ = tx.send(ev);
+                }),
+            },
+        );
+
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+        assert!(handle.send(WorkerCommand::Poll {
+            force_refresh: false,
+        }));
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+        handle.shutdown();
+
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].authority, "192.168.50.1:8444");
+        assert_eq!(calls[1].authority, "192.168.50.1:8444");
+
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        let warn_lines: Vec<&str> = log_text
+            .lines()
+            .filter(|l| {
+                l.contains(
+                    "WARN: ignoring invalid router address: machine router \"ftp://bad-router\":",
+                )
+            })
+            .collect();
+        assert_eq!(
+            warn_lines.len(),
+            1,
+            "expected exactly 1 WARN across two polls, got log:\n{log_text}"
+        );
     }
 }
