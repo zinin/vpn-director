@@ -1122,6 +1122,164 @@ EOF
     assert_failure
 }
 
+@test "vpnonly_apply: skips Layer 2 and prunes stale prohibit routes when split VPN routes (0.0.0.0/1, 128.0.0.0/1) cover prefixes in table main" {
+    setup_vpnonly_stateful
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTE_MAX=""
+    export BATS_IP_DEFAULT_ROUTE4="default via 192.168.100.1 dev eth0"
+
+    # OpenVPN redirect-gateway def1 style split routes in table main alongside ISP default.
+    ip -4 route add 0.0.0.0/1 via 10.8.0.1 dev tun11 table main
+    ip -4 route add 128.0.0.0/1 via 10.8.0.1 dev tun11 table main
+    # Pre-install a stale proto 199 prohibit route from before the VPN came up.
+    ip -4 route add prohibit 153.61.0.0/16 proto 199 table main
+
+    run vpnonly_apply
+    assert_success
+
+    # All three Anthropic prefixes are covered by 128.0.0.0/1 via tun11 -> Layer 2 skipped & stale route pruned.
+    run ip -4 route show table main proto 199
+    assert_success
+    assert_output ""
+    run grep -E "WARN.*128\.0\.0\.0/1.*tun11" "$LOG_FILE"
+    assert_success
+
+    # Layer 1 stays active with VPN allow rules.
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    assert_line "-A VPD_VPN_ONLY -o tun1+ -j RETURN"
+
+    # State file records LAYER2_ACTIVE=0 so needs_repair does not loop.
+    run grep -Fx "LAYER2_ACTIVE=0" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_apply: skips Layer 2 only for prefixes covered by a broader VPN route and installs Layer 2 under a more-specific WAN override" {
+    setup_vpnonly_stateful
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTE_MAX=""
+
+    # Case 1: broader VPN route 160.79.0.0/16 dev wgc1 covers 160.79.104.0/21 only.
+    ip -4 route add 160.79.0.0/16 dev wgc1 table main
+
+    run vpnonly_apply
+    assert_success
+
+    run ip -4 route show table main proto 199
+    assert_success
+    assert_line "prohibit 153.61.0.0/16"
+    assert_line "prohibit 216.73.216.0/22"
+    refute_output --partial "160.79.104.0/21"
+    [ "$(ip -4 route show table main proto 199 | grep -c '^prohibit ')" -eq 2 ]
+    run vpnonly_needs_repair
+    assert_failure
+
+    # Case 2: split VPN 0.0.0.0/1 + 128.0.0.0/1 via tun11, with a more-specific WAN route 160.79.0.0/16 dev eth0.
+    ip -4 route del 160.79.0.0/16 table main
+    ip -4 route add 0.0.0.0/1 via 10.8.0.1 dev tun11 table main
+    ip -4 route add 128.0.0.0/1 via 10.8.0.1 dev tun11 table main
+    ip -4 route add 160.79.0.0/16 via 192.168.100.1 dev eth0 table main
+
+    run vpnonly_apply
+    assert_success
+
+    # Longest covering route for 160.79.104.0/21 is WAN (eth0) -> prohibit installed;
+    # 153.61.0.0/16 and 216.73.216.0/22 are covered by tun11 -> previously installed prohibit routes pruned.
+    run ip -4 route show table main proto 199
+    assert_success
+    assert_line "prohibit 160.79.104.0/21"
+    refute_output --partial "153.61.0.0/16"
+    refute_output --partial "216.73.216.0/22"
+    [ "$(ip -4 route show table main proto 199 | grep -c '^prohibit ')" -eq 1 ]
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_apply: recovers flushed Layer 1 from saved state when vpn_only section is missing and preserves route_max=0" {
+    setup_vpnonly_stateful
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTE_MAX="0"
+
+    run vpnonly_apply
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    run ip -4 route show table main proto 199
+    assert_output ""
+
+    # Older daemon drops both .vpn_only and .advanced.vpn_only, then firmware flushes filter and destroys ipset.
+    VPN_ONLY_CONFIG_PRESENT=0
+    VPN_ONLY_SERVICES=""
+    VPN_ONLY_ROUTE_MAX=""
+    iptables -t filter -F
+    iptables -t filter -X VPD_VPN_ONLY
+    ipset destroy VPD_VPN_ONLY
+    : > "$LOG_FILE"
+
+    run vpnonly_needs_repair
+    assert_success
+
+    run vpnonly_apply
+    assert_success
+
+    # WARN logged, Layer 1 rebuilt, ipset repopulated, route_max=0 preserved (0 Layer 2 routes), healthy again.
+    run grep -E "WARN.*vpn_only" "$LOG_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY 153.61.0.0/16
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    run iptables -t filter -S FORWARD
+    assert_line --index 1 "-A FORWARD -j VPD_VPN_ONLY"
+    run iptables -t filter -S OUTPUT
+    assert_line --index 1 "-A OUTPUT -j VPD_VPN_ONLY"
+    run ip -4 route show table main proto 199
+    assert_output ""
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_apply: returns 1 without tearing down when vpn_only section is missing and saved state has no valid services" {
+    setup_vpnonly_stateful
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    # Simulate missing .vpn_only with corrupted/unrecoverable SERVICES in state file.
+    VPN_ONLY_CONFIG_PRESENT=0
+    VPN_ONLY_SERVICES=""
+    printf 'SERVICES=\nPREFIXES=153.61.0.0/16\nLAYER1_OK=1\nLAYER2_ACTIVE=1\nLAYER2_CIDRS=\nLAST_ERROR=\n' > "$VPN_ONLY_STATE_FILE"
+
+    run vpnonly_apply
+    assert_failure 1
+    run vpnonly_active
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+
+    # Same if state file holds only an unknown service ID: never tear down, return 1.
+    printf 'SERVICES=no_such_service\nPREFIXES=153.61.0.0/16\nLAYER1_OK=1\nLAYER2_ACTIVE=1\nLAYER2_CIDRS=\nLAST_ERROR=\n' > "$VPN_ONLY_STATE_FILE"
+
+    run vpnonly_apply
+    assert_failure 1
+    run vpnonly_active
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+}
+
 @test "lib/vpnonly.sh: never tests VPD_PLATFORM directly and uses no jq regex builtins" {
     local src="$LIB_DIR/vpnonly.sh"
     [ -f "$src" ]

@@ -90,11 +90,12 @@ _vpnonly_state_get() {
     return 1
 }
 
-# _vpnonly_state_write <services> <prefixes> <l1_ok> <l2_active> <l2_cidrs> <last_err>
+# _vpnonly_state_write <services> <prefixes> <l1_ok> <l2_active> <l2_cidrs> <last_err> [route_max]
 # Atomically writes VPN_ONLY_STATE_FILE (mktemp + chmod 644 + mv) inside an ensure_owned_dir-vetted
 # directory, refusing symlinks for both the directory and the state file itself.
 _vpnonly_state_write() {
     local services="$1" prefixes="$2" l1_ok="$3" l2_active="$4" l2_cidrs="$5" last_err="$6"
+    local route_max="${7:-}"
     local file="$VPN_ONLY_STATE_FILE" dir tmp
 
     dir="${file%/*}"
@@ -121,8 +122,8 @@ _vpnonly_state_write() {
     last_err="${last_err//$'\r'/ }"
 
     if ! {
-        printf 'SERVICES=%s\nPREFIXES=%s\nLAYER1_OK=%s\nLAYER2_ACTIVE=%s\nLAYER2_CIDRS=%s\nLAST_ERROR=%s\n' \
-            "$services" "$prefixes" "$l1_ok" "$l2_active" "$l2_cidrs" "$last_err" > "$tmp" &&
+        printf 'SERVICES=%s\nPREFIXES=%s\nROUTE_MAX=%s\nLAYER1_OK=%s\nLAYER2_ACTIVE=%s\nLAYER2_CIDRS=%s\nLAST_ERROR=%s\n' \
+            "$services" "$prefixes" "$route_max" "$l1_ok" "$l2_active" "$l2_cidrs" "$last_err" > "$tmp" &&
         chmod 644 "$tmp" &&
         mv -f "$tmp" "$file"
     } 2>/dev/null; then
@@ -155,10 +156,10 @@ _vpnonly_catalog_cidrs() {
     (( found == 1 ))
 }
 
-# _vpnonly_route_max - validate VPN_ONLY_ROUTE_MAX (0..1024); logs ERROR and falls back to
-# VPN_ONLY_DEFAULT_ROUTE_MAX (64) on invalid values.
+# _vpnonly_route_max [raw] - validate VPN_ONLY_ROUTE_MAX (or explicit [raw]) in 0..1024;
+# logs ERROR and falls back to VPN_ONLY_DEFAULT_ROUTE_MAX (64) on invalid values.
 _vpnonly_route_max() {
-    local raw="${VPN_ONLY_ROUTE_MAX:-}" val
+    local raw="${1-${VPN_ONLY_ROUTE_MAX:-}}" val
     if [[ -z $raw ]]; then
         printf '%d\n' "$VPN_ONLY_DEFAULT_ROUTE_MAX"
         return 0
@@ -407,6 +408,71 @@ _vpnonly_routes_clear() {
     return 0
 }
 
+# _vpnonly_route_dev <route_line> - print the interface name following 'dev', or rc 1.
+_vpnonly_route_dev() {
+    local -a toks=()
+    local i
+    read -ra toks <<< "${1:-}" || return 1
+    for (( i = 0; i < ${#toks[@]} - 1; i++ )); do
+        if [[ ${toks[i]} == "dev" && -n ${toks[i+1]} ]]; then
+            printf '%s\n' "${toks[i+1]}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# _vpnonly_dev_is_allowed <dev> <allowed_ifaces> - returns 0 if <dev> matches any pattern in
+# newline-separated <allowed_ifaces>, printing the first matched pattern.
+_vpnonly_dev_is_allowed() {
+    local dev="${1:-}" allowed_ifaces="${2:-}" pat
+    [[ -n $dev ]] || return 1
+    while IFS= read -r pat; do
+        [[ -n $pat ]] || continue
+        if _vpnonly_match_pattern "$dev" "$pat"; then
+            printf '%s\n' "$pat"
+            return 0
+        fi
+    done <<< "$allowed_ifaces"
+    return 1
+}
+
+# _vpnonly_cidr_parse <dst> - parse 'default', 'A.B.C.D/P', or 'A.B.C.D' into "<u32> <plen>".
+# Returns 1 for non-IPv4 destinations.
+_vpnonly_cidr_parse() {
+    local dst="${1:-}" ip plen a b c d u32
+    if [[ $dst == "default" ]]; then
+        printf '0 0\n'
+        return 0
+    fi
+    is_ipv4_net "$dst" || return 1
+    if [[ $dst == */* ]]; then
+        ip="${dst%/*}"
+        plen="${dst#*/}"
+    else
+        ip="$dst"
+        plen="32"
+    fi
+    IFS=. read -r a b c d <<< "$ip"
+    u32=$(( ((10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d) & 0xFFFFFFFF ))
+    printf '%d %d\n' "$u32" "$((10#$plen))"
+    return 0
+}
+
+# _vpnonly_cidr_covers <route_u32> <route_plen> <target_u32> <target_plen> - returns 0 iff the
+# route prefix contains the target prefix (route_plen <= target_plen and high route_plen bits match).
+_vpnonly_cidr_covers() {
+    local r_u32="$1" r_plen="$2" c_u32="$3" c_plen="$4" mask
+    if (( r_plen > c_plen )); then
+        return 1
+    fi
+    if (( r_plen == 0 )); then
+        return 0
+    fi
+    mask=$(( (0xFFFFFFFF << (32 - r_plen)) & 0xFFFFFFFF ))
+    (( (r_u32 & mask) == (c_u32 & mask) ))
+}
+
 # _vpnonly_routes_sync <route_max> <allowed_ifaces> <cidr>... - synchronize guarded Layer 2
 # prohibit proto 199 routes in table main. Sets _VPNONLY_L2_ACTIVE and _VPNONLY_L2_CIDRS.
 _vpnonly_routes_sync() {
@@ -436,25 +502,26 @@ _vpnonly_routes_sync() {
     fi
 
     # Guard 2: skip Layer 2 if table main's default route uses an allowed VPN interface.
-    local default_routes dline def_dev pat
+    local default_routes dline def_dev matched_pat
     default_routes="$(ip -4 route show table main default 2>/dev/null)" || default_routes=""
     while IFS= read -r dline; do
         [[ -n $dline ]] || continue
-        def_dev="$(awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }' <<< "$dline")"
+        def_dev="$(_vpnonly_route_dev "$dline" || true)"
         [[ -n $def_dev ]] || continue
-        while IFS= read -r pat; do
-            [[ -n $pat ]] || continue
-            if _vpnonly_match_pattern "$def_dev" "$pat"; then
-                _vpnonly_routes_clear
-                log -l WARN "Default route in table main uses VPN interface '$def_dev' (matches '$pat'); skipping Layer 2 prohibit routes (Layer 1 remains active)"
-                return 0
-            fi
-        done <<< "$allowed_ifaces"
+        if matched_pat="$(_vpnonly_dev_is_allowed "$def_dev" "$allowed_ifaces")"; then
+            _vpnonly_routes_clear
+            log -l WARN "Default route in table main uses VPN interface '$def_dev' (matches '$matched_pat'); skipping Layer 2 prohibit routes (Layer 1 remains active)"
+            return 0
+        fi
     done <<< "$default_routes"
 
-    # Guard 3: inspect table main to distinguish our proto 199 prohibit routes from foreign routes.
-    local main_routes ours_list line w1 w2 _rest dst norm
+    # Guard 3: inspect table main to distinguish our proto 199 prohibit routes from foreign routes
+    # and to collect unicast routes (including broader VPN paths such as 0.0.0.0/1, 128.0.0.0/1, or
+    # split VPN subnets) so Layer 2 prohibit routes never shadow an active VPN route in table main.
+    local main_routes ours_list line w1 w2 _rest dst norm rdev parsed r_u32 r_plen r_vpn
     local ours_norms=" " foreign_norms=" "
+    local cur_unicast=0 cur_dst="" cur_u32=0 cur_plen=0
+    local -a r_u32s=() r_plens=() r_vpns=() r_dsts=() r_devs=()
     if ! main_routes="$(ip -4 route show table main 2>/dev/null)"; then
         log -l WARN "Cannot list table main routes; skipping Layer 2 prohibit routes"
         return 0
@@ -463,6 +530,27 @@ _vpnonly_routes_sync() {
 
     while IFS= read -r line; do
         [[ -n $line ]] || continue
+        # Multipath continuation lines ("    nexthop via ... dev <iface> ...") inherit the prior header.
+        if [[ $line == [[:space:]]* ]]; then
+            if (( cur_unicast == 1 )); then
+                rdev="$(_vpnonly_route_dev "$line" || true)"
+                if [[ -n $rdev ]]; then
+                    r_vpn=0
+                    if _vpnonly_dev_is_allowed "$rdev" "$allowed_ifaces" >/dev/null; then
+                        r_vpn=1
+                    fi
+                    r_u32s+=("$cur_u32")
+                    r_plens+=("$cur_plen")
+                    r_vpns+=("$r_vpn")
+                    r_dsts+=("$cur_dst")
+                    r_devs+=("$rdev")
+                fi
+            fi
+            continue
+        fi
+
+        cur_unicast=0
+        cur_dst=""
         read -r w1 w2 _rest <<< "$line"
         case "$w1" in
             prohibit|blackhole|unreachable|throw|local|broadcast|anycast|multicast|nat)
@@ -470,6 +558,7 @@ _vpnonly_routes_sync() {
                 ;;
             *)
                 dst="$w1"
+                cur_unicast=1
                 ;;
         esac
         [[ -n $dst ]] || continue
@@ -478,16 +567,66 @@ _vpnonly_routes_sync() {
             ours_norms+="$norm "
         else
             foreign_norms+="$norm "
+            if (( cur_unicast == 1 )); then
+                if parsed="$(_vpnonly_cidr_parse "$dst")"; then
+                    read -r cur_u32 cur_plen <<< "$parsed"
+                    cur_dst="$dst"
+                    rdev="$(_vpnonly_route_dev "$line" || true)"
+                    if [[ -n $rdev ]]; then
+                        r_vpn=0
+                        if _vpnonly_dev_is_allowed "$rdev" "$allowed_ifaces" >/dev/null; then
+                            r_vpn=1
+                        fi
+                        r_u32s+=("$cur_u32")
+                        r_plens+=("$cur_plen")
+                        r_vpns+=("$r_vpn")
+                        r_dsts+=("$cur_dst")
+                        r_devs+=("$rdev")
+                    fi
+                else
+                    cur_unicast=0
+                fi
+            fi
         fi
     done <<< "$main_routes"
 
-    local cidr
+    local cidr c_u32 c_plen i best_len best_vpn best_dst best_dev
     for cidr in "${cidrs[@]}"; do
         norm="${cidr%/32}"
         if [[ $foreign_norms == *" $norm "* ]]; then
             log -l WARN "Foreign route already exists in table main for $cidr; skipping Layer 2 prohibit route to avoid clobbering it"
             continue
         fi
+
+        # Check the longest-prefix covering route(s) in table main; if any winning route uses an
+        # allowed VPN interface (e.g. 0.0.0.0/1 + 128.0.0.0/1 via tun11 or 160.79.0.0/16 via wgc1),
+        # skip Layer 2 for this prefix so the VPN path is preserved (Layer 1 still blocks WAN).
+        if (( ${#r_u32s[@]} > 0 )) && parsed="$(_vpnonly_cidr_parse "$cidr")"; then
+            read -r c_u32 c_plen <<< "$parsed"
+            best_len=-1
+            best_vpn=0
+            best_dst=""
+            best_dev=""
+            for (( i = 0; i < ${#r_u32s[@]}; i++ )); do
+                if _vpnonly_cidr_covers "${r_u32s[i]}" "${r_plens[i]}" "$c_u32" "$c_plen"; then
+                    if (( r_plens[i] > best_len )); then
+                        best_len="${r_plens[i]}"
+                        best_vpn="${r_vpns[i]}"
+                        best_dst="${r_dsts[i]}"
+                        best_dev="${r_devs[i]}"
+                    elif (( r_plens[i] == best_len && r_vpns[i] == 1 )); then
+                        best_vpn=1
+                        best_dst="${r_dsts[i]}"
+                        best_dev="${r_devs[i]}"
+                    fi
+                fi
+            done
+            if (( best_vpn == 1 )); then
+                log -l WARN "Covering VPN route '$best_dst' via '$best_dev' exists in table main for $cidr; skipping Layer 2 prohibit route (Layer 1 remains active)"
+                continue
+            fi
+        fi
+
         if [[ $ours_norms == *" $norm "* ]]; then
             installed+=("$cidr")
             installed_norms+="$norm "
@@ -634,15 +773,23 @@ vpnonly_stop() {
 # -------------------------------------------------------------------------------------------------
 vpnonly_apply() {
     local config_present="${VPN_ONLY_CONFIG_PRESENT:-0}"
+    local effective_services="${VPN_ONLY_SERVICES:-}"
+    local recovering_from_state=0
 
     if [[ $config_present != "1" ]]; then
-        if vpnonly_active; then
-            log -l WARN "vpn_only section is missing from config while VPN-only direct block is active; preserving live enforcement (an older daemon may have saved the config — disable explicitly via Web UI, /vpnonly, or 'vpn-director.sh stop vpn-only')"
+        if ! vpnonly_active; then
+            return 0
         fi
-        return 0
+        log -l WARN "vpn_only section is missing from config while VPN-only direct block is active; preserving and repairing enforcement from active state (an older daemon may have saved the config — disable explicitly via Web UI, /vpnonly, or 'vpn-director.sh stop vpn-only')"
+        effective_services="$(_vpnonly_state_get SERVICES || true)"
+        if [[ -z $effective_services ]]; then
+            log -l ERROR "VPN-only state file has no SERVICES while vpn_only section is missing from config; leaving live enforcement and snapshot untouched"
+            return 1
+        fi
+        recovering_from_state=1
     fi
 
-    if [[ -z ${VPN_ONLY_SERVICES:-} ]]; then
+    if (( recovering_from_state == 0 )) && [[ -z $effective_services ]]; then
         if _vpnonly_has_state; then
             vpnonly_stop
         fi
@@ -657,7 +804,7 @@ vpnonly_apply() {
 
     local -a raw_services=() valid_services=() cidrs=()
     local tok svc svc_cidrs cidr seen_svcs=" " seen_cidrs=" "
-    read -ra raw_services <<< "$VPN_ONLY_SERVICES" || true
+    read -ra raw_services <<< "$effective_services" || true
 
     for tok in "${raw_services[@]}"; do
         [[ -n $tok ]] || continue
@@ -680,14 +827,22 @@ vpnonly_apply() {
     done
 
     if (( ${#valid_services[@]} == 0 || ${#cidrs[@]} == 0 )); then
+        if (( recovering_from_state == 1 )); then
+            log -l ERROR "No valid VPN-only services could be recovered from active state while vpn_only section is missing from config; leaving live enforcement and snapshot untouched"
+            return 1
+        fi
         if _vpnonly_has_state; then
             vpnonly_stop
         fi
         return 0
     fi
 
+    local route_max_raw="${VPN_ONLY_ROUTE_MAX:-}"
+    if (( recovering_from_state == 1 )) && [[ -z $route_max_raw ]]; then
+        route_max_raw="$(_vpnonly_state_get ROUTE_MAX || true)"
+    fi
     local route_max
-    route_max="$(_vpnonly_route_max)"
+    route_max="$(_vpnonly_route_max "$route_max_raw")"
 
     if [[ $(platform_ipv6_enabled 2>/dev/null || printf '0') == "1" ]]; then
         log -l WARN "Router IPv6 is enabled; VPN-only direct block protects IPv4 only"
@@ -717,7 +872,8 @@ vpnonly_apply() {
         "$l1_ok" \
         "$_VPNONLY_L2_ACTIVE" \
         "$_VPNONLY_L2_CIDRS" \
-        "$last_err" || true
+        "$last_err" \
+        "$route_max" || true
 
     local -a l2_arr=()
     [[ -z $_VPNONLY_L2_CIDRS ]] || read -ra l2_arr <<< "$_VPNONLY_L2_CIDRS" || true

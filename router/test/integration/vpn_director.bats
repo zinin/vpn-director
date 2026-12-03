@@ -2711,3 +2711,58 @@ EOF
     assert_equal "$(cat "$FWSNAP_DIR/filter.rules")" "$orig_snap"
     [ -f "$FWSNAP_DIR/mangle.rules" ]
 }
+
+@test "vpn-director: ensure-routes rebuilds flushed Layer 1 and keeps filter.rules when older daemon dropped vpn_only under route_max=0" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg '.advanced.vpn_only = {"route_max": 0}'
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+
+    run_cli_nolock apply vpn-only
+    assert_success
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    local orig_snap
+    orig_snap="$(cat "$FWSNAP_DIR/filter.rules")"
+    run ip -4 route show table main proto 199
+    assert_output ""
+
+    # Older daemon drops .vpn_only and .advanced.vpn_only from vpn-director.json.
+    vpnonly_cfg 'del(.vpn_only, .advanced.vpn_only)'
+    # Firmware flushes filter table; simulate unsuccessful fast snapshot restore.
+    iptables -t filter -F
+    iptables -t filter -X VPD_VPN_ONLY
+    local fail_restore="$BATS_TEST_TMPDIR/fail-restore.sh"
+    printf '#!/bin/sh\nexit 1\n' > "$fail_restore"
+    chmod +x "$fail_restore"
+
+    # Case 1: unrecoverable recovery (missing catalog) -> apply vpn-only fails and preserves prior filter.rules.
+    VPN_ONLY_CATALOG_FILE="$BATS_TEST_TMPDIR/missing-catalog.json" run_cli_nolock apply vpn-only
+    assert_failure 1
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    assert_equal "$(cat "$FWSNAP_DIR/filter.rules")" "$orig_snap"
+
+    # Case 2: normal catalog -> ensure-routes recovers enforcement from state, keeps route_max=0, and keeps valid filter.rules.
+    : > "$LOG_FILE"
+    VPD_RESTORE="$fail_restore" run_cli_nolock ensure-routes
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    run iptables -t filter -S FORWARD
+    assert_line --index 1 "-A FORWARD -j VPD_VPN_ONLY"
+    run iptables -t filter -S OUTPUT
+    assert_line --index 1 "-A OUTPUT -j VPD_VPN_ONLY"
+    run ip -4 route show table main proto 199
+    assert_output ""
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    run grep -F -- "-I FORWARD 1 -j VPD_VPN_ONLY" "$FWSNAP_DIR/filter.rules"
+    assert_success
+    run grep -F -- "-I OUTPUT 1 -j VPD_VPN_ONLY" "$FWSNAP_DIR/filter.rules"
+    assert_success
+
+    # Subsequent ensure-routes sees healthy enforcement and does not loop on reapplying.
+    : > "$LOG_FILE"
+    VPD_RESTORE="$fail_restore" run_cli_nolock ensure-routes
+    assert_success
+    run grep -F "VPN-only direct block drifted" "$LOG_FILE"
+    assert_failure
+}

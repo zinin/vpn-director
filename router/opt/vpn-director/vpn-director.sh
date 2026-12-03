@@ -599,7 +599,7 @@ cmd_apply() {
             _prune_keeping "$(tunnel_clients)"
             guard_fuse_settle xray
             _routes_cron_sync
-            fwsnap_save
+            FWSNAP_SKIP_FILTER=1 fwsnap_save
             ;;
         *)
             echo "Unknown component: $COMPONENT" >&2
@@ -658,12 +658,12 @@ cmd_stop() {
         tunnel)
             fwsnap_remove
             tunnel_stop
-            fwsnap_save
+            FWSNAP_SKIP_FILTER=1 fwsnap_save
             ;;
         xray|tproxy)
             fwsnap_remove
             tproxy_stop
-            fwsnap_save
+            FWSNAP_SKIP_FILTER=1 fwsnap_save
             ;;
         *)
             echo "Unknown component: $COMPONENT" >&2
