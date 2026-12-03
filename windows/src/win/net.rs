@@ -115,7 +115,7 @@ unsafe extern "system" fn route_change_cb(
 ) {
     if !caller_context.is_null() {
         let cb = &*(caller_context as *const RouteCallback);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
     }
 }
 

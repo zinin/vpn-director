@@ -255,7 +255,7 @@ unsafe extern "system" fn router_dialog_proc(
     }
 }
 
-pub fn show_router_address_dialog(
+pub(crate) fn show_router_address_dialog(
     parent: HWND,
     current_override: &str,
     default_display: &str,
@@ -284,7 +284,7 @@ pub fn show_router_address_dialog(
     }
 }
 
-pub fn confirm_down_tunnel(parent: HWND, route_id: &str, strings: &Strings) -> bool {
+pub(crate) fn confirm_down_tunnel(parent: HWND, route_id: &str, strings: &Strings) -> bool {
     let body = format!(
         "{} {} {}",
         strings.confirm_down_prefix, route_id, strings.confirm_down_suffix
@@ -302,7 +302,7 @@ pub fn confirm_down_tunnel(parent: HWND, route_id: &str, strings: &Strings) -> b
     res == IDYES
 }
 
-pub fn confirm_cert_change(
+pub(crate) fn confirm_cert_change(
     parent: HWND,
     host: &str,
     expected: &str,
@@ -331,7 +331,7 @@ pub fn confirm_cert_change(
     res == IDYES
 }
 
-pub fn show_error_box(parent: HWND, message: &str, strings: &Strings) {
+pub(crate) fn show_error_box(parent: HWND, message: &str, strings: &Strings) {
     let body_w = to_wide(message);
     let title_w = to_wide(strings.error_title);
     unsafe {
