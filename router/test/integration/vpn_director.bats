@@ -25,6 +25,7 @@ setup() {
     export XRAY_TPROXY_READY="$BATS_TEST_TMPDIR/xray_tproxy_ready"
     export GUARD_STATE_DIR="$BATS_TEST_TMPDIR/guards"
     export FWSNAP_DIR="$BATS_TEST_TMPDIR/fwsnap"
+    export VPN_ONLY_STATE_FILE="$BATS_TEST_TMPDIR/vpn_only.state"
     # And the firmware's shared hooks (Asuswrt-Merlin): `hooks` and the full
     # status would write and read the machine's /jffs/scripts, and the line
     # would call the hooks of an install rather than the tree's.
@@ -2143,4 +2144,625 @@ run_cli_noting() {
     refute_output --partial "runs in full"
     grep -qF "cru a vpn_director_routes" /tmp/bats_cru_calls.log
     [ -e "$IFTUNNEL_CRON_MARKER" ]
+}
+
+# ============================================================================
+# VPN-Only Services CLI integration (apply, restart, stop, update, status,
+# cron remove, ensure-routes, missing library guard)
+# ============================================================================
+
+# run_cli_nolock <args...> - runs the real vpn-director.sh command path (including
+# real module loading and real _ipset_boot_wait) with ONLY acquire_lock stubbed
+# so tests run cleanly without /var/lock access.
+run_cli_nolock() {
+    export VPD_STOPPED_FILE="${VPD_STOPPED_FILE:-$BATS_TEST_TMPDIR/stopped}"
+    export XRAY_INIT_DIR="$BATS_TEST_TMPDIR/init.d"
+    mkdir -p "$XRAY_INIT_DIR"
+    run bash -c '
+        script=$1
+        shift
+        source "$script" --source-only "$@"
+        _load_common
+        acquire_lock() { :; }
+        "cmd_${COMMAND//-/_}"
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$@"
+}
+
+# vpnonly_cfg - write a test config with anthropic enabled (optional extra jq filter).
+vpnonly_cfg() {
+    local extra="${1:-.}"
+    local cfg="$BATS_TEST_TMPDIR/vpn-director.json"
+    jq ".vpn_only = {\"services\": [\"anthropic\"]} | ($extra)" \
+        "$TEST_ROOT/fixtures/vpn-director.json" > "$cfg"
+    export VPD_CONFIG_FILE="$cfg"
+}
+
+@test "vpn-director: a router tree without lib/vpnonly.sh names it and fails" {
+    local tree="$BATS_TEST_TMPDIR/vpn-director"
+    cp -R "$SCRIPTS_DIR" "$tree"
+    rm "$tree/lib/vpnonly.sh"
+    run "$tree/vpn-director.sh" status
+    assert_failure
+    assert_output --partial "ERROR"
+    assert_output --partial "VPN-only library not found: $tree/lib/vpnonly.sh - re-run install.sh to reinstall it"
+    refute_output --partial "No such file or directory"
+}
+
+@test "vpn-director: apply vpn-only installs both layers, filter.rules, and cron; skips boot wait, stopped marker, and fuse escalation" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg '.advanced.boot = {"min_time": 120, "wait_delay": 60}'
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+    export VPD_PROC_UPTIME="$BATS_TEST_TMPDIR/uptime"
+    export VPD_BOOT_WAIT_MARKER="$BATS_TEST_TMPDIR/boot_wait_done"
+    printf '10.00 10.00\n' > "$VPD_PROC_UPTIME"
+    printf '1\n' > "$VPD_STOPPED_FILE"
+    : > /tmp/bats_cru_calls.log
+
+    # Blown fuse (pref 0 pair without pref 1 anchor): must NOT escalate apply vpn-only to all.
+    ip rule add pref 0 from 192.168.1.100 iif br0 goto 1
+    ip rule add pref 0 from 192.168.1.100 iif br0 prohibit
+
+    # Fail loudly if _ipset_boot_wait invokes sleep.
+    mkdir -p "$BATS_TEST_TMPDIR/nosleep"
+    printf '#!/bin/sh\necho "UNEXPECTED SLEEP $*" >&2\nexit 99\n' > "$BATS_TEST_TMPDIR/nosleep/sleep"
+    chmod +x "$BATS_TEST_TMPDIR/nosleep/sleep"
+
+    PATH="$BATS_TEST_TMPDIR/nosleep:$PATH" run_cli_nolock --unless-stopped apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED SLEEP"
+    refute_output --partial "this apply runs in full"
+    refute_output --partial "skipping"
+
+    # Layer 1: ipset + filter chain + pos-1 FORWARD/OUTPUT jumps.
+    run ipset test VPD_VPN_ONLY 153.61.0.0/16
+    assert_success
+    run ipset test VPD_VPN_ONLY 160.79.104.0/21
+    assert_success
+    run ipset test VPD_VPN_ONLY 216.73.216.0/22
+    assert_success
+    run iptables -t filter -S FORWARD
+    assert_output $'-P FORWARD ACCEPT\n-A FORWARD -j VPD_VPN_ONLY'
+    run iptables -t filter -S OUTPUT
+    assert_output $'-P OUTPUT ACCEPT\n-A OUTPUT -j VPD_VPN_ONLY'
+
+    # Layer 2: 3 prohibit proto 199 routes in main.
+    run ip -4 route show table main proto 199
+    assert_line "prohibit 153.61.0.0/16"
+    assert_line "prohibit 160.79.104.0/21"
+    assert_line "prohibit 216.73.216.0/22"
+
+    # Snapshot, state, cron, stopped marker preserved, no escalation to mangle.
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+    [ -s "$VPN_ONLY_STATE_FILE" ]
+    [ -f "$VPD_STOPPED_FILE" ]
+    [ -e "$IFTUNNEL_CRON_MARKER" ]
+    grep -qF "cru a vpn_director_routes" /tmp/bats_cru_calls.log
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_failure
+
+    # restart vpn-only with --unless-stopped also skips boot wait and preserves stopped marker.
+    PATH="$BATS_TEST_TMPDIR/nosleep:$PATH" run_cli_nolock --unless-stopped restart vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED SLEEP"
+    [ -f "$VPD_STOPPED_FILE" ]
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+}
+
+@test "vpn-director: full stop preserves VPN-only enforcement, filter.rules, and state file with INFO log" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+
+    run_cli apply
+    assert_success
+    [ -f "$FWSNAP_DIR/mangle.rules" ]
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    [ -s "$VPN_ONLY_STATE_FILE" ]
+
+    run_cli stop
+    assert_success
+    assert_output --partial "VPN-only direct block remains active"
+
+    # Xray and Tunnel Director stopped and mangle snapshot removed.
+    [ -f "$VPD_STOPPED_FILE" ]
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_failure
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+
+    # VPN-only Layer 1, Layer 2, filter.rules, and state file completely preserved.
+    run iptables -t filter -S FORWARD
+    assert_line "-A FORWARD -j VPD_VPN_ONLY"
+    run iptables -t filter -S OUTPUT
+    assert_line "-A OUTPUT -j VPD_VPN_ONLY"
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    run ipset test VPD_VPN_ONLY 153.61.0.0/16
+    assert_success
+    run ip -4 route show table main proto 199
+    assert_line "prohibit 153.61.0.0/16"
+    assert_line "prohibit 160.79.104.0/21"
+    assert_line "prohibit 216.73.216.0/22"
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    [ -s "$VPN_ONLY_STATE_FILE" ]
+}
+
+@test "vpn-director: stop vpn-only tears down everything even with missing or corrupt config" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+    export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
+    export TUN_DIR_ROUTES="$BATS_TEST_TMPDIR/routes"
+
+    # Case 1: missing config file.
+    run_cli_nolock apply vpn-only
+    assert_success
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    [ -s "$VPN_ONLY_STATE_FILE" ]
+    [ -e "$IFTUNNEL_CRON_MARKER" ]
+
+    export VPD_CONFIG_FILE="$BATS_TEST_TMPDIR/does-not-exist.json"
+    : > /tmp/bats_cru_calls.log
+    run_cli_nolock stop vpn-only
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_failure
+    run iptables -t filter -S FORWARD
+    refute_line --partial "VPD_VPN_ONLY"
+    run iptables -t filter -S OUTPUT
+    refute_line --partial "VPD_VPN_ONLY"
+    run ip -4 route show table main proto 199
+    refute_output
+    run ipset list -n VPD_VPN_ONLY
+    assert_failure
+    [ ! -e "$FWSNAP_DIR/filter.rules" ]
+    [ ! -e "$VPN_ONLY_STATE_FILE" ]
+    [ ! -e "$IFTUNNEL_CRON_MARKER" ]
+    grep -qF "cru d vpn_director_routes" /tmp/bats_cru_calls.log
+
+    # Case 2: corrupt JSON config file.
+    vpnonly_cfg
+    run_cli_nolock apply vpn-only
+    assert_success
+    printf '{corrupt json\n' > "$VPD_CONFIG_FILE"
+    run_cli_nolock stop vpn-only
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_failure
+    run ip -4 route show table main proto 199
+    refute_output
+    [ ! -e "$FWSNAP_DIR/filter.rules" ]
+    [ ! -e "$VPN_ONLY_STATE_FILE" ]
+}
+
+@test "vpn-director: cron remove keeps vpn_director_routes while VPN_ONLY_STATE_FILE exists and drops it after stop vpn-only" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+    export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
+    export TUN_DIR_ROUTES="$BATS_TEST_TMPDIR/routes"
+
+    run_cli_nolock apply vpn-only
+    assert_success
+    [ -s "$VPN_ONLY_STATE_FILE" ]
+    [ -e "$IFTUNNEL_CRON_MARKER" ]
+
+    : > /tmp/bats_cru_calls.log
+    run "$SCRIPTS_DIR/vpn-director.sh" cron remove
+    assert_success
+    grep -qF "cru d vpn_director_update" /tmp/bats_cru_calls.log
+    grep -qF "cru d update_ipsets" /tmp/bats_cru_calls.log
+    refute grep -qF "cru d vpn_director_routes" /tmp/bats_cru_calls.log
+    [ -e "$IFTUNNEL_CRON_MARKER" ]
+
+    : > /tmp/bats_cru_calls.log
+    run_cli_nolock stop vpn-only
+    assert_success
+    grep -qF "cru d vpn_director_routes" /tmp/bats_cru_calls.log
+    [ ! -e "$IFTUNNEL_CRON_MARKER" ]
+
+    : > /tmp/bats_cru_calls.log
+    run "$SCRIPTS_DIR/vpn-director.sh" cron remove
+    assert_success
+    grep -qF "cru d vpn_director_routes" /tmp/bats_cru_calls.log
+}
+
+@test "vpn-director: ensure-routes with VPD_STOPPED_FILE set repairs displaced FORWARD #1 and missing proto 199 route while keeping stopped marker" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    export VPD_RESTORE_PATH="$TEST_ROOT/mocks/stateful:$TEST_ROOT/mocks:/usr/bin:/bin"
+
+    run_cli_nolock apply vpn-only
+    assert_success
+    printf '1\n' > "$VPD_STOPPED_FILE"
+
+    # Case 1: displaced FORWARD pos-1 jump repaired via lockless fwsnap-restore.sh filter
+    # without reading config.sh, running jq, acquiring the lock, or touching the stopped marker.
+    mkdir -p "$BATS_TEST_TMPDIR/nojq"
+    printf '#!/bin/bash\necho "jq $*" >> "%s/jq.log"\nexit 1\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/nojq/jq"
+    chmod +x "$BATS_TEST_TMPDIR/nojq/jq"
+    iptables -t filter -I FORWARD 1 -i br0 -j ACCEPT
+    VPD_CONFIG_FILE="$BATS_TEST_TMPDIR/none.json" PATH="$BATS_TEST_TMPDIR/nojq:$PATH" \
+        run "$SCRIPTS_DIR/vpn-director.sh" ensure-routes
+    assert_success
+    refute_output
+    [ ! -e "$BATS_TEST_TMPDIR/jq.log" ]
+    run iptables -t filter -S FORWARD
+    assert_output $'-P FORWARD ACCEPT\n-A FORWARD -j VPD_VPN_ONLY\n-A FORWARD -i br0 -j ACCEPT'
+    [ -f "$VPD_STOPPED_FILE" ]
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+
+    # Quiet minute with active healthy VPN-only (even while stopped) reads no config and runs no jq.
+    VPD_CONFIG_FILE="$BATS_TEST_TMPDIR/none.json" PATH="$BATS_TEST_TMPDIR/nojq:$PATH" \
+        run "$SCRIPTS_DIR/vpn-director.sh" ensure-routes
+    assert_success
+    refute_output
+    [ ! -e "$BATS_TEST_TMPDIR/jq.log" ]
+
+    # Case 2: missing proto 199 route + displaced FORWARD pos-1 jump repaired via COMPONENT=vpn-only cmd_apply.
+    ip -4 route del prohibit 153.61.0.0/16 proto 199 table main
+    rm -f "$FWSNAP_DIR/filter.rules"
+    iptables -t filter -I FORWARD 1 -i br0 -j ACCEPT
+    run_cli ensure-routes
+    assert_success
+    assert_output --partial "VPN-only direct block drifted; reapplying"
+    run iptables -t filter -S FORWARD
+    assert_line --index 1 "-A FORWARD -j VPD_VPN_ONLY"
+    run grep -c -- '^-A FORWARD -j VPD_VPN_ONLY$' <<< "$output"
+    assert_output 1
+    run ip -4 route show table main proto 199
+    assert_line "prohibit 153.61.0.0/16"
+    assert_line "prohibit 160.79.104.0/21"
+    assert_line "prohibit 216.73.216.0/22"
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    [ -f "$VPD_STOPPED_FILE" ]
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+}
+
+@test "vpn-director: full apply and update run vpnonly_apply before boot wait and country ipsets; Layer 1 error soft-fails in full apply but exits 1 in apply vpn-only" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+    export XRAY_INIT_DIR="$BATS_TEST_TMPDIR/init.d"
+    mkdir -p "$XRAY_INIT_DIR"
+
+    # Part 1: Full apply runs vpnonly_apply + fwsnap_save_filter BEFORE _ipset_boot_wait and BEFORE _ensure_ipsets aborts.
+    run bash -c '
+        script=$1
+        source "$script" --source-only apply
+        _load_modules
+        acquire_lock() { :; }
+        _ipset_boot_wait() {
+            iptables -t filter -S VPD_VPN_ONLY >/dev/null || { echo "VPN_ONLY_NOT_READY_BEFORE_BOOT_WAIT" >&2; return 1; }
+            [[ -f "$FWSNAP_DIR/filter.rules" ]] || { echo "FILTER_SNAP_MISSING_BEFORE_BOOT_WAIT" >&2; return 1; }
+            echo "BOOT_WAIT_SAW_VPN_ONLY_READY"
+        }
+        _ensure_ipsets() { return 1; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_failure
+    assert_output --partial "BOOT_WAIT_SAW_VPN_ONLY_READY"
+    refute_output --partial "VPN_ONLY_NOT_READY_BEFORE_BOOT_WAIT"
+    refute_output --partial "FILTER_SNAP_MISSING_BEFORE_BOOT_WAIT"
+    run iptables -t filter -S FORWARD
+    assert_line "-A FORWARD -j VPD_VPN_ONLY"
+    run ip -4 route show table main proto 199
+    assert_line "prohibit 153.61.0.0/16"
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+
+    # Part 2: update with IPSET_MISSING still applies vpn-only before aborting on missing country list.
+    run_cli_nolock stop vpn-only
+    assert_success
+    run bash -c '
+        script=$1
+        source "$script" --source-only update
+        _load_modules
+        acquire_lock() { :; }
+        _ipset_boot_wait() {
+            iptables -t filter -S VPD_VPN_ONLY >/dev/null || { echo "UPDATE_MISSING_VPN_ONLY" >&2; return 1; }
+            echo "UPDATE_BOOT_WAIT_SAW_VPN_ONLY"
+        }
+        ipset_update_all() { IPSET_NOT_UPDATED=(); IPSET_MISSING=(ru); }
+        ipset_facts_prune() { :; }
+        ipset_verdict_write() { IPSET_REASONS=(); IPSET_REASONS_TOTAL=0; }
+        cmd_update
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_failure
+    assert_output --partial "UPDATE_BOOT_WAIT_SAW_VPN_ONLY"
+    assert_output --partial "No country list for ru; nothing applied"
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+
+    # Part 3: Runtime Layer 1 failure soft-fails in full apply (Xray/TD still apply) but exits 1 in apply vpn-only.
+    run_cli_nolock stop vpn-only
+    assert_success
+    mkdir -p "$BATS_TEST_TMPDIR/fail_filter"
+    cat > "$BATS_TEST_TMPDIR/fail_filter/iptables" <<EOF
+#!/bin/bash
+if [[ "\$*" == *"-t filter -N VPD_VPN_ONLY_NEW"* ]]; then
+    exit 1
+fi
+exec "$TEST_ROOT/mocks/stateful/iptables" "\$@"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/fail_filter/iptables"
+
+    PATH="$BATS_TEST_TMPDIR/fail_filter:$PATH" run_cli apply
+    assert_success
+    assert_output --partial "VPN-only direct block apply failed; continuing with remaining components"
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_success
+    run iptables -t mangle -S TUN_DIR
+    assert_success
+    run ip -4 route show table main proto 199
+    assert_line "prohibit 153.61.0.0/16"
+
+    PATH="$BATS_TEST_TMPDIR/fail_filter:$PATH" run_cli apply vpn-only
+    assert_failure 1
+}
+
+@test "vpn-director: apply tunnel refreshes vpnonly_apply when VPN-only is active" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg
+    run_cli apply
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    refute_line --partial "-o awg1"
+
+    vpnonly_cfg '.tunnel_director.interfaces = ["awg1"]'
+    ip_links "awg1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1280"
+    run_cli apply tunnel
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -o awg1 -j RETURN"
+    run cat "$FWSNAP_DIR/filter.rules"
+    assert_line "-A VPD_VPN_ONLY -o awg1 -j RETURN"
+}
+
+@test "vpn-director: status prints compact VPN-Only section; status vpn-only --json emits valid JSON; --json refused elsewhere" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg
+    run_cli_nolock apply vpn-only
+    assert_success
+
+    run "$SCRIPTS_DIR/vpn-director.sh" status
+    assert_success
+    assert_line "=== VPN-Only Direct Block ==="
+    assert_line "Active: anthropic (3 prefixes; filter: ok, routes: 3)"
+    assert_line "WARN: router IPv6 is enabled (IPv6 traffic is not blocked)"
+
+    run "$SCRIPTS_DIR/vpn-director.sh" status vpn-only
+    assert_success
+    assert_line "=== VPN-Only Direct Block ==="
+    assert_line "State:    Active"
+    assert_line "Services: anthropic"
+    assert_output --partial "Layer 1:"
+    assert_output --partial "Layer 2:"
+
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    [ "${#lines[@]}" -eq 1 ]
+    echo "$output" | jq -e '.active == true and .services == ["anthropic"] and .layer1_ok == true and .layer2_active == true and .layer2_routes == 3 and .ipv6_enabled == true and .last_error == ""' >/dev/null
+    echo "$output" | jq -e '.prefixes == ["153.61.0.0/16","160.79.104.0/21","216.73.216.0/22"]' >/dev/null
+
+    # --json is refused for any other command or component.
+    run "$SCRIPTS_DIR/vpn-director.sh" status --json
+    assert_failure 1
+    assert_output --partial "--json goes with status vpn-only"
+
+    run "$SCRIPTS_DIR/vpn-director.sh" status tunnel --json
+    assert_failure 1
+    assert_output --partial "--json goes with status vpn-only"
+
+    run "$SCRIPTS_DIR/vpn-director.sh" apply vpn-only --json
+    assert_failure 1
+    assert_output --partial "--json goes with status vpn-only"
+}
+
+@test "vpn-director: pre-boot-wait vpnonly_apply does not freeze platform_tunnels cache for tunnel_apply" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg '.tunnel_director.interfaces = ["awg1"]'
+    ip_links "awg1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1280"
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+    export XRAY_INIT_DIR="$BATS_TEST_TMPDIR/init.d"
+    mkdir -p "$XRAY_INIT_DIR"
+
+    local phase_file="$BATS_TEST_TMPDIR/phase"
+    local log_file="$BATS_TEST_TMPDIR/platform_tunnels.log"
+    printf 'before_boot_wait\n' > "$phase_file"
+
+    run bash -c '
+        script=$1 phase_file=$2 log_file=$3
+        source "$script" --source-only apply
+        _load_modules
+        acquire_lock() { :; }
+        _ensure_ipsets() { :; }
+        _ipset_boot_wait() {
+            printf "after_boot_wait\n" > "$phase_file"
+        }
+        platform_tunnels() {
+            local phase
+            phase="$(cat "$phase_file")"
+            printf "%s\n" "$phase" >> "$log_file"
+            if [[ $phase == "before_boot_wait" ]]; then
+                printf "main\n"
+            else
+                printf "wgc1\nmain\n"
+            fi
+        }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$phase_file" "$log_file"
+    assert_success
+
+    # platform_tunnels must be called before boot wait (for vpnonly_apply's iftunnel_init)
+    # AND again after boot wait (for tunnel_apply, without stale pre-boot-wait cache).
+    run cat "$log_file"
+    assert_line "before_boot_wait"
+    assert_line "after_boot_wait"
+
+    # Both VPN-only (including awg1) and Tunnel Director (seeing post-boot wgc1) succeeded.
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -o awg1 -j RETURN"
+    run iptables -t mangle -S TUN_DIR
+    assert_line --partial "192.168.50.0/24"
+}
+
+@test "vpn-director: _routes_cron_wanted and _routes_cron_sync handle unset route vars and stop vpn-only works without pre-exported vars" {
+    # Part 1: sourcing vpn-director.sh --source-only alone (without _load_common or _load_modules)
+    # must not crash with unbound variable errors in _routes_cron_wanted or _routes_cron_sync.
+    rm -f /tmp/tunnel_director/iftunnels /tmp/tunnel_director/routes /tmp/tunnel_director/routes_cron
+    run bash -c '
+        unset TUN_DIR_ROUTES IFTUNNEL_CRON_MARKER GUARD_STATE_DIR
+        export IFTUNNEL_STATE_FILE="$2"
+        export VPN_ONLY_STATE_FILE="$3"
+        source "$1" --source-only
+        ! _routes_cron_wanted
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$BATS_TEST_TMPDIR/no-iftunnels" "$BATS_TEST_TMPDIR/no-vpnonly"
+    assert_success
+    refute_output
+
+    run bash -c '
+        unset TUN_DIR_ROUTES IFTUNNEL_STATE_FILE IFTUNNEL_CRON_MARKER GUARD_STATE_DIR
+        export VPN_ONLY_STATE_FILE="$2"
+        source "$1" --source-only
+        ! _routes_cron_wanted
+        _routes_cron_sync
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$BATS_TEST_TMPDIR/no-vpnonly"
+    assert_success
+    refute_output
+
+    # Part 2: stop vpn-only in a fresh subshell with TUN_DIR_ROUTES and IFTUNNEL_STATE_FILE unset
+    # and missing config tears down VPN-only and drops vpn_director_routes without loading tunnel.sh/config.sh.
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+    run_cli_nolock apply vpn-only
+    assert_success
+    [ -s "$VPN_ONLY_STATE_FILE" ]
+    [ -e "$IFTUNNEL_CRON_MARKER" ]
+
+    : > /tmp/bats_cru_calls.log
+    run bash -c '
+        unset TUN_DIR_ROUTES IFTUNNEL_STATE_FILE
+        export VPD_CONFIG_FILE="$2"
+        script=$1
+        source "$script" --source-only stop vpn-only
+        _load_common
+        acquire_lock() { :; }
+        cmd_stop
+        ! declare -F tunnel_apply >/dev/null
+        ! declare -F guard_fuse_blown >/dev/null
+        [[ -z ${TUN_DIR_TUNNELS_JSON:-} ]]
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$BATS_TEST_TMPDIR/does-not-exist.json"
+    assert_success
+    [ ! -e "$VPN_ONLY_STATE_FILE" ]
+    [ ! -e "$IFTUNNEL_CRON_MARKER" ]
+    grep -qF "cru d vpn_director_routes" /tmp/bats_cru_calls.log
+}
+
+@test "vpn-director: failed vpnonly_apply preserves prior valid filter.rules snapshot" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+
+    run_cli_nolock apply vpn-only
+    assert_success
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    local orig_snap
+    orig_snap="$(cat "$FWSNAP_DIR/filter.rules")"
+
+    # Simulate a firewall wipe leaving VPD_VPN_ONLY absent, then fail vpnonly_apply (missing catalog).
+    iptables -t filter -F
+    iptables -t filter -X VPD_VPN_ONLY
+
+    # Case 1: apply vpn-only fails -> must keep the prior valid filter.rules snapshot intact.
+    VPN_ONLY_CATALOG_FILE="$BATS_TEST_TMPDIR/missing-catalog.json" run_cli_nolock apply vpn-only
+    assert_failure 1
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    assert_equal "$(cat "$FWSNAP_DIR/filter.rules")" "$orig_snap"
+
+    # Case 2: full apply soft-fails vpnonly_apply -> must keep prior valid filter.rules even after fwsnap_save.
+    VPN_ONLY_CATALOG_FILE="$BATS_TEST_TMPDIR/missing-catalog.json" run_cli apply
+    assert_success
+    assert_output --partial "VPN-only direct block apply failed; continuing with remaining components"
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    assert_equal "$(cat "$FWSNAP_DIR/filter.rules")" "$orig_snap"
+    [ -f "$FWSNAP_DIR/mangle.rules" ]
+}
+
+@test "vpn-director: ensure-routes rebuilds flushed Layer 1 and keeps filter.rules when older daemon dropped vpn_only under route_max=0" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg '.advanced.vpn_only = {"route_max": 0}'
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+
+    run_cli_nolock apply vpn-only
+    assert_success
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    local orig_snap
+    orig_snap="$(cat "$FWSNAP_DIR/filter.rules")"
+    run ip -4 route show table main proto 199
+    assert_output ""
+
+    # Older daemon drops .vpn_only and .advanced.vpn_only from vpn-director.json.
+    vpnonly_cfg 'del(.vpn_only, .advanced.vpn_only)'
+    # Firmware flushes filter table; simulate unsuccessful fast snapshot restore.
+    iptables -t filter -F
+    iptables -t filter -X VPD_VPN_ONLY
+    local fail_restore="$BATS_TEST_TMPDIR/fail-restore.sh"
+    printf '#!/bin/sh\nexit 1\n' > "$fail_restore"
+    chmod +x "$fail_restore"
+
+    # Case 1: unrecoverable recovery (missing catalog) -> apply vpn-only fails and preserves prior filter.rules.
+    VPN_ONLY_CATALOG_FILE="$BATS_TEST_TMPDIR/missing-catalog.json" run_cli_nolock apply vpn-only
+    assert_failure 1
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    assert_equal "$(cat "$FWSNAP_DIR/filter.rules")" "$orig_snap"
+
+    # Case 2: normal catalog -> ensure-routes recovers enforcement from state, keeps route_max=0, and keeps valid filter.rules.
+    : > "$LOG_FILE"
+    VPD_RESTORE="$fail_restore" run_cli_nolock ensure-routes
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    run iptables -t filter -S FORWARD
+    assert_line --index 1 "-A FORWARD -j VPD_VPN_ONLY"
+    run iptables -t filter -S OUTPUT
+    assert_line --index 1 "-A OUTPUT -j VPD_VPN_ONLY"
+    run ip -4 route show table main proto 199
+    assert_output ""
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    run grep -F -- "-I FORWARD 1 -j VPD_VPN_ONLY" "$FWSNAP_DIR/filter.rules"
+    assert_success
+    run grep -F -- "-I OUTPUT 1 -j VPD_VPN_ONLY" "$FWSNAP_DIR/filter.rules"
+    assert_success
+
+    # Subsequent ensure-routes sees healthy enforcement and does not loop on reapplying.
+    : > "$LOG_FILE"
+    VPD_RESTORE="$fail_restore" run_cli_nolock ensure-routes
+    assert_success
+    run grep -F "VPN-only direct block drifted" "$LOG_FILE"
+    assert_failure
 }

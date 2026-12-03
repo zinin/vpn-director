@@ -31,7 +31,7 @@ server/internal/
 │   ├── response.go          # jsonOK / jsonError / decodeJSON
 │   ├── platform_cache.go    # 20s TTL + singleflight cache for platform tunnel status (max 1 in flight, 1 start / 5s)
 │   ├── errline.go           # Last error line of a shell failure, for the client
-│   └── handler_*.go         # status, servers, subscriptions, clients, self, excludes, logs, auth, update
+│   └── handler_*.go         # status, servers, subscriptions, clients, self, excludes, vpnonly, logs, auth, update
 └── auth/
     ├── shadow.go            # /etc/shadow verification, Fingerprint
     └── jwt.go               # HS256 issue and validation
@@ -67,6 +67,8 @@ Every route below `/api/` except `POST /api/login` and `/api/self*` requires a v
 | POST | `/api/self/pause`, `/api/self/resume`, `/api/self/route` | Unauthenticated self-control mutations for the caller's own IPv4 (`X-VPN-Director-Self: 1` required, browser `Origin`/`Sec-Fetch-Site` rejected, 10/min per-IP rate limit, 409 while stopped) |
 | GET/POST | `/api/excludes/sets` | Country exclusion sets |
 | GET/POST/DELETE | `/api/excludes/ips` | Excluded IPs and CIDRs |
+| GET | `/api/vpn-only` | VPN-only direct-WAN block catalog + config (`configured`) + live kernel status from `vpn-director.sh status vpn-only --json` (`runtime_known`, `runtime_error`, `ipv6_enabled`, `layer1_ok`, `layer2_active`, `layer2_routes`, `last_error`, per-service `active`); answers 200 with `runtime_known: false` and `active: false` if querying live state fails (never fabricates enforcement from config) |
+| POST | `/api/vpn-only` | Enable/disable a cataloged VPN-only service (`{"service": "<id>", "enabled": true\|false}`); 400 on missing/unknown service or missing `enabled`; writes explicit `{"services": []}` when disabling the last service and runs `vpn-director.sh --wait apply vpn-only` via `updateAndApplyWith` (leaving Xray, Tunnel Director, and `/tmp/vpn-director/stopped` untouched); 500 with `saved: true` on apply failure, 503 when busy |
 | GET | `/api/monitor` | The server monitor (`watchd.md`): `state` (`not_running` when `vpn-director-watchd` does not answer), `message`, `interval_seconds`, `lag_seconds`, and per subscription `id`, `alive`, `total` and its servers in list order: `index`, `fingerprint`, `status`, `latency_ms`, `checked_at`, `since`, `next_at`, `error` |
 | POST | `/api/monitor/check` | Check one server now - `{subscription, index, fingerprint}`, every address of it - or `{}` for every server; 409 "server list changed" when the fingerprint at that index is another server's, 409 while the monitor is stopped or disabled, 503 when the daemon does not answer |
 | GET | `/api/watch` | Independent subscription automation: `state`, `updated_at`, `message`, `action`, `committed_failover`, `pending_restore`, `notifications.pending` and `notifications.storage_error`; `not_running` when watch IPC is missing/unavailable |
@@ -161,9 +163,21 @@ A selection is a new choice, so all three Go paths clear it
 and `configure.sh` deletes it; the delete of its subscription clears it too,
 from the daemons and from `import_server_list.sh` alike.
 
-Client and exclusion mutations go through `updateAndApply`: the change is
+Client and exclusion mutations go through `updateAndApply`, which delegates to
+`updateAndApplyWith(deps, applyFn, mutate)` (`webapi/apply.go`): the change is
 written under the config lock and `vpn-director.sh apply` runs immediately
-after, as the bot does. A move is one such change: its apply takes the
+after, as the bot does. `POST /api/vpn-only` (`webapi/handler_vpnonly.go`) calls
+`updateAndApplyWith` directly with `deps.VPN.ApplyVPNOnly` so toggling a
+VPN-only service runs only `vpn-director.sh --wait apply vpn-only` without
+restarting Xray/Tunnel Director or clearing `/tmp/vpn-director/stopped`.
+`SettingsTab.vue` renders a **VPN-Only Services (Block Direct WAN)** card above
+Version and Configuration: it displays live kernel enforcement badges (`Active`,
+`Degraded`, `Off`, `Status unknown`), a `Re-apply` action when a configured
+service is not active, `Enable`/`Disable` toggles (including `Disable` when a
+service is active in the kernel without a config entry), static CIDRs, layer
+summary (`Filter: ok|error|off · Main routes: N · IPv4 only`), warning/error
+banners for router IPv6, unavailable runtime status, or enforcement errors, and
+a reconnect hint after enabling. A move is one such change: its apply takes the
 client off its old route only once the new one carries it
 (`packet-flow.md`), where a delete and an add left it on the WAN in between.
 The server and subscription routes are the exception.
@@ -273,7 +287,8 @@ keeps the directory it was started in — `DevPaths` are relative to `server/`, 
 `--dev` still has to be run from there.
 
 Plain HTTP instead of TLS, `server/testdata/dev/` for config, shadow and logs,
-`devmode.Executor` instead of real shell commands, and an `admin`/`admin`
+`devmode.Executor` instead of real shell commands (including a mock JSON answer for
+`status vpn-only --json`), and an `admin`/`admin`
 shadow file created on first run. `testdata/dev/vpn-director.json` is
 gitignored, and so is `testdata/dev/data/`, the dev `data_dir`: a subscription
 added in dev mode is written there, link and all. Run a separate `watchd --dev` with the same

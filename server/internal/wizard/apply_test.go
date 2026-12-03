@@ -33,6 +33,10 @@ func (m *mockVPNDirector) ApplyUnlessStopped() error {
 	m.applyUnlessStoppedCalled = true
 	return m.applyErr
 }
+func (m *mockVPNDirector) ApplyVPNOnly() error { return nil }
+func (m *mockVPNDirector) VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error) {
+	return vpnconfig.VPNOnlyRuntimeStatus{}, nil
+}
 func (m *mockVPNDirector) Restart() error { return nil }
 func (m *mockVPNDirector) RestartXray() error {
 	m.restartXrayCalled = true

@@ -23,6 +23,7 @@ VPD_RESTORE="${VPD_RESTORE:-/opt/vpn-director/lib/fwsnap-restore.sh}"
 
 if [ -x "$VPD_SCRIPT" ]; then
     if [ -x "$VPD_RESTORE" ]; then
+        "$VPD_RESTORE" filter >/dev/null 2>&1
         "$VPD_RESTORE" mangle >/dev/null 2>&1
     fi
     # The apply waits for the shell running the shared hook - VPD_HOOK_SHELL,

@@ -24,6 +24,9 @@ type runtimeDeps struct {
 	// CountryLists feeds the country-list publisher with the state of the verdict the daily
 	// update writes; nil starts no publisher.
 	CountryLists func() countrylists.State
+	// VPNOnlyDrift runs the daily read-only VPN-only prefix drift monitor;
+	// nil disables it (used in --dev mode so no external calls are made).
+	VPNOnlyDrift *vpnOnlyDriftMonitor
 }
 
 // serveListener is watchdapi.ServeListener; tests fail the socket through it.
@@ -81,6 +84,11 @@ func runRuntime(ctx context.Context, listen func(context.Context, string) (net.L
 	if deps.CountryLists != nil {
 		start(func(ctx context.Context) {
 			publishCountryLists(ctx, deps.CountryLists, deps.Queue)
+		})
+	}
+	if deps.VPNOnlyDrift != nil {
+		start(func(ctx context.Context) {
+			runVPNOnlyDrift(ctx, deps.VPNOnlyDrift, deps.Queue)
 		})
 	}
 	err = serveListener(ctx, listener, source, source)

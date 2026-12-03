@@ -153,7 +153,24 @@ MIN_BOOT_TIME=$(_cfg '.advanced.boot.min_time')
 BOOT_WAIT_DELAY=$(_cfg '.advanced.boot.wait_delay')
 
 ###################################################################################################
-# 9. Make all variables read-only
+# 9. VPN-Only Services
+###################################################################################################
+# Explicit-disable-only contract: 1 only when .vpn_only is an object with an array .services, so
+# an older daemon that omits .vpn_only on save cannot disarm an active direct-WAN block.
+VPN_ONLY_CONFIG_PRESENT=$(jq -r 'if (.vpn_only | type) == "object" and (.vpn_only.services | type) == "array" then "1" else "0" end' "$VPD_CONFIG_FILE")
+
+# Space-separated lowercased service ids from .vpn_only.services, sanitizing whitespace/control
+# chars the same way as TUN_DIR_INTERFACES so malformed names stay single tokens for lib/vpnonly.sh.
+# Explicit ASCII tr range: POSIX [:upper:]/[:lower:] corrupts characters on router BusyBox/glibc tr.
+# shellcheck disable=SC2018,SC2019
+VPN_ONLY_SERVICES=$(jq -r 'if (.vpn_only | type) == "object" and (.vpn_only.services | type) == "array" then (.vpn_only.services[] | select(type == "string") | if . == "" then "\"\"" else (explode | map(if . <= 32 or . == 127 then 63 else . end) | implode) end) else empty end' "$VPD_CONFIG_FILE" | tr 'A-Z' 'a-z' | tr '\n' ' ' | sed 's/ $//')
+
+# Raw value of .advanced.vpn_only.route_max (empty when unset); explicit JSON 0 and invalid
+# literals like false are preserved as strings instead of being dropped by jq's "// empty".
+VPN_ONLY_ROUTE_MAX=$(jq -r 'if (.advanced | type) == "object" and (.advanced.vpn_only | type) == "object" and (.advanced.vpn_only | has("route_max")) then (.advanced.vpn_only.route_max | tostring) else "" end' "$VPD_CONFIG_FILE")
+
+###################################################################################################
+# 10. Make all variables read-only
 ###################################################################################################
 readonly \
     VPD_CONFIG_FILE \
@@ -165,4 +182,5 @@ readonly \
     XRAY_CLIENTS_IPSET XRAY_BYPASS_IPSET \
     TUN_DIR_CHAIN TUN_DIR_PREF_BASE \
     TUN_DIR_MARK_MASK TUN_DIR_MARK_SHIFT TUN_DIR_DIRECT_MARK \
-    MIN_BOOT_TIME BOOT_WAIT_DELAY
+    MIN_BOOT_TIME BOOT_WAIT_DELAY \
+    VPN_ONLY_CONFIG_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTE_MAX

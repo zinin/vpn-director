@@ -134,6 +134,7 @@ type VPNDirectorConfig struct {
 	SelfControlClients []string               `json:"self_control_clients,omitempty"`
 	TunnelDirector     TunnelDirectorConfig   `json:"tunnel_director"`
 	Xray               XrayConfig             `json:"xray"`
+	VPNOnly            *VPNOnlyConfig         `json:"vpn_only,omitempty"`
 	Advanced           map[string]interface{} `json:"advanced,omitempty"`
 }
 

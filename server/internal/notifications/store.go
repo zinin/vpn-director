@@ -75,6 +75,8 @@ type Store struct {
 	health          map[string]json.RawMessage
 	// countryLists is the country lists' last known state: nil unknown, else whether stale.
 	countryLists *bool
+	// vpnOnlyDrift maps each VPN-only service ID to its last alerted joined uncovered CIDRs.
+	vpnOnlyDrift map[string]string
 	storageError string
 	// resolve answers the path of a store OpenStore could not open yet; nil
 	// once the store is open. backlog holds what Publish got meanwhile,
@@ -113,11 +115,12 @@ func newStore(path string, now func() time.Time) *Store {
 	return &Store{
 		path: path, now: now, io: realStoreIO(),
 		revision: 1, reservedThrough: sequenceReserve,
-		recent:     []storedEvent{},
-		recipients: make(map[int64]watchdapi.Recipient),
-		pending:    make(map[int64][]storedEvent),
-		closed:     make(map[int64]map[watchdapi.EventID]time.Time),
-		health:     make(map[string]json.RawMessage),
+		recent:       []storedEvent{},
+		recipients:   make(map[int64]watchdapi.Recipient),
+		pending:      make(map[int64][]storedEvent),
+		closed:       make(map[int64]map[watchdapi.EventID]time.Time),
+		health:       make(map[string]json.RawMessage),
+		vpnOnlyDrift: make(map[string]string),
 	}
 }
 

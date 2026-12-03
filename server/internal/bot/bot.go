@@ -167,7 +167,8 @@ func New(ctx context.Context, cfg *config.Config, p paths.Paths, version, versio
 		clientsHandler := handler.NewClientsHandler(deps)
 		subsHandler := handler.NewSubsHandler(deps)
 		listsHandler := handler.NewListsHandler(sender, configSvc.DataDir, vpnSvc)
-		b.router = NewRouter(statusHandler, serversHandler, importHandler, miscHandler, updateHandler, wizardHandler, xrayHandler, excludeHandler, clientsHandler, subsHandler, listsHandler)
+		vpnOnlyHandler := handler.NewVPNOnlyHandler(deps)
+		b.router = NewRouter(statusHandler, serversHandler, importHandler, miscHandler, updateHandler, wizardHandler, xrayHandler, excludeHandler, clientsHandler, subsHandler, listsHandler, vpnOnlyHandler)
 	}
 
 	if err := b.Connect(cfg); err != nil {
@@ -214,6 +215,7 @@ func (b *Bot) RegisterCommands() error {
 		{Command: "configure", Description: "Configuration wizard"},
 		{Command: "exclude", Description: "Manage excluded IPs"},
 		{Command: "clients", Description: "Manage VPN clients"},
+		{Command: "vpnonly", Description: "Block direct WAN to VPN-only services"},
 		{Command: "restart", Description: "Restart VPN Director"},
 		{Command: "stop", Description: "Stop VPN Director"},
 		{Command: "logs", Description: "Recent logs"},

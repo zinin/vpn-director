@@ -92,10 +92,14 @@ type mockVPNClients struct {
 func (m *mockVPNClients) Status() (string, error)   { return "", nil }
 func (m *mockVPNClients) Apply() error              { m.applyCalls++; return m.applyErr }
 func (m *mockVPNClients) ApplyUnlessStopped() error { m.applyUnlessStoppedCalls++; return m.applyErr }
-func (m *mockVPNClients) Restart() error            { return nil }
-func (m *mockVPNClients) RestartXray() error        { return nil }
-func (m *mockVPNClients) Stop() error               { return nil }
-func (m *mockVPNClients) Update() error             { return nil }
+func (m *mockVPNClients) ApplyVPNOnly() error       { return nil }
+func (m *mockVPNClients) VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error) {
+	return vpnconfig.VPNOnlyRuntimeStatus{}, nil
+}
+func (m *mockVPNClients) Restart() error     { return nil }
+func (m *mockVPNClients) RestartXray() error { return nil }
+func (m *mockVPNClients) Stop() error        { return nil }
+func (m *mockVPNClients) Update() error      { return nil }
 func (m *mockVPNClients) Platform() (vpnconfig.PlatformInfo, error) {
 	m.platformCalls++
 	return m.platform, m.platformErr

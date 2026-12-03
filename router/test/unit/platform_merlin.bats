@@ -493,6 +493,14 @@ with_tun_addr() {
     [ "${#lines[@]}" -eq 2 ]
 }
 
+@test "platform_vpn_iface_patterns: wgc+ and tun1+ for firmware VPN client tunnels" {
+    load_platform
+    run platform_vpn_iface_patterns
+    assert_success
+    assert_output $'wgc+\ntun1+'
+    [ "${#lines[@]}" -eq 2 ]
+}
+
 # ------------------------------------------------------------ modules / cron
 
 @test "platform_load_module: already loaded module needs no modprobe" {

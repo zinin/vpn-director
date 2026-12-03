@@ -86,6 +86,12 @@ func (s *VPNDirectorService) Status() (string, error) {
 // Apply applies VPN Director configuration
 func (s *VPNDirectorService) Apply() error { return s.runChecked(ApplyTimeout, "apply", "apply") }
 
+// ApplyVPNOnly applies only the VPN-only direct-WAN block rules without
+// disturbing Xray or Tunnel Director.
+func (s *VPNDirectorService) ApplyVPNOnly() error {
+	return s.runChecked(ApplyTimeout, "apply vpn-only", "apply", "vpn-only")
+}
+
 // Restart restarts VPN Director
 func (s *VPNDirectorService) Restart() error { return s.runChecked(ApplyTimeout, "restart", "restart") }
 
@@ -150,6 +156,26 @@ func (s *VPNDirectorService) Platform() (vpnconfig.PlatformInfo, error) {
 		return info, fmt.Errorf("decode platform info: %w", err)
 	}
 	return info, nil
+}
+
+// VPNOnlyStatus runs `vpn-director.sh status vpn-only --json` and decodes its
+// live enforcement document. No --wait: status takes no lock. Like Platform(),
+// log() WARN lines may precede the document in the merged stream, so it reads
+// the last non-empty line.
+func (s *VPNDirectorService) VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error) {
+	var status vpnconfig.VPNOnlyRuntimeStatus
+	result, err := s.run(StatusTimeout, "status", "vpn-only", "--json")
+	if err != nil {
+		return status, err
+	}
+	if result.ExitCode != 0 {
+		return status, fmt.Errorf("status vpn-only failed (exit %d): %s", result.ExitCode, result.Output)
+	}
+	doc := lastLine(result.Output)
+	if err := json.Unmarshal([]byte(doc), &status); err != nil {
+		return status, fmt.Errorf("decode vpn-only status: %w", err)
+	}
+	return status, nil
 }
 
 // lastLine returns the last non-empty line of s.

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -845,5 +846,63 @@ func TestReceiver_LegacyPeriodicRetryDeliversOnceAPathIsBack(t *testing.T) {
 	_, cursors, _ := api.snapshot()
 	if !reflect.DeepEqual(cursors, []string{"", ""}) {
 		t.Fatalf("periodic retry did not restart from an empty cursor: %q", cursors)
+	}
+}
+
+func TestBot_RegisterCommands_IncludesVPNOnly(t *testing.T) {
+	var registered []tgbotapi.BotCommand
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			_, _ = io.WriteString(w, `{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"test","username":"testbot"}}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/setMyCommands") {
+			_ = r.ParseForm()
+			raw := r.FormValue("commands")
+			var cmds []tgbotapi.BotCommand
+			if err := json.Unmarshal([]byte(raw), &cmds); err == nil {
+				mu.Lock()
+				registered = cmds
+				mu.Unlock()
+			}
+			_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"result":{}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	b, err := New(ctx, testConfig(), testPaths(t), "v0.0.0", "v0.0.0-test", "deadbee", "2026-01-01",
+		WithDevMode(devmode.NewExecutor()), withNotifications(&receiverAPI{}), withAPIBase(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.router == nil || b.router.vpnonly == nil {
+		t.Fatal("expected Bot.New to wire vpnonly handler into router")
+	}
+
+	if err := b.RegisterCommands(); err != nil {
+		t.Fatalf("RegisterCommands failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	found := false
+	for _, cmd := range registered {
+		if cmd.Command == "vpnonly" {
+			found = true
+			if cmd.Description != "Block direct WAN to VPN-only services" {
+				t.Errorf("vpnonly description = %q, want %q", cmd.Description, "Block direct WAN to VPN-only services")
+			}
+		}
+	}
+	if !found {
+		t.Errorf("expected vpnonly in registered commands, got %+v", registered)
 	}
 }

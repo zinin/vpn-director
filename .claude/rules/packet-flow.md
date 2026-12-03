@@ -4,14 +4,15 @@ Detailed description of how traffic routing works in VPN Director.
 
 ## Overview
 
-VPN Director uses two independent routing mechanisms:
+VPN Director uses two independent routing mechanisms, plus an optional direct-WAN egress block:
 
-| Mechanism | Purpose | Priority | Fwmark bits |
-|-----------|---------|----------|-------------|
-| **Xray TPROXY** | Transparent proxy via Xray | Higher (pos 1) | bit 8 (0x100) |
-| **Tunnel Director** | VPN tunnel routing (WG/OVPN) | Lower (pos 2+) | bits 16-23 (0x00ff0000) |
+| Mechanism | Purpose | Priority / Hook | Fwmark bits |
+|-----------|---------|-----------------|-------------|
+| **Xray TPROXY** | Transparent proxy via Xray | `mangle PREROUTING` pos 1 (higher) | bit 8 (0x100) |
+| **Tunnel Director** | VPN tunnel routing (WG/OVPN) | `mangle PREROUTING` pos 2+ (lower) | bits 16-23 (0x00ff0000) |
+| **VPN-Only Direct Block** | Block direct ISP WAN IPv4 egress to cataloged services | `filter FORWARD` & `OUTPUT` pos 1 + `table main` `proto 199` | none |
 
-Both work in `mangle` table's `PREROUTING` chain but use separate fwmark bit fields, so they don't interfere with each other's marks.
+Xray TPROXY and Tunnel Director both work in `mangle` table's `PREROUTING` chain with separate fwmark bit fields, so they don't interfere with each other's marks. VPN-Only Direct Block (`lib/vpnonly.sh`) sits downstream in `filter` (`FORWARD` and `OUTPUT`) and in `table main` (`prohibit` routes), so it covers unlisted, paused, `main`-routed, and exclusion-matched LAN clients, protocols TPROXY skips (such as ICMP), and router-originated traffic without touching fwmarks.
 
 ## Packet Processing Order
 
@@ -437,6 +438,61 @@ ip rule add pref 0 from {client} iif br0 prohibit
 ip rule add pref 1 nop
 ```
 
+## VPN-Only Direct Block (`lib/vpnonly.sh`)
+
+Opt-in defense-in-depth IPv4 block for cataloged services (`lib/vpnonly-services.json`, starting with `anthropic`: `153.61.0.0/16`, `160.79.104.0/21`, `216.73.216.0/22`). Uses fixed kernel identifiers (no user-configurable chain/ipset/proto) and zero network calls during `apply`/`update`/hooks.
+
+### Layer 1: `ipset` + `filter` (`FORWARD` and `OUTPUT`)
+
+- **IPSet (`VPD_VPN_ONLY`):** `hash:net family inet` holding deduplicated IPv4 CIDRs of enabled services; updated atomically via `VPD_VPN_ONLY_NEW` → `ipset swap` → `ipset destroy` when already present.
+- **Chain (`VPD_VPN_ONLY`):** Jumped to at position 1 of `filter FORWARD` and position 1 of `filter OUTPUT`, rebuilt make-before-break via `VPD_VPN_ONLY_NEW` (`_vpnonly_swap_chain`) without flushing a live chain:
+
+```
+VPD_VPN_ONLY chain (filter FORWARD pos 1, filter OUTPUT pos 1):
+  1. -m set ! --match-set VPD_VPN_ONLY dst → RETURN
+  2. -o <vpn_pattern_or_iface>             → RETURN   (one rule per allowed VPN interface)
+  3. (all remaining matching packets)      → REJECT --reject-with icmp-admin-prohibited
+                                             (falls back to DROP with WARN if REJECT unavailable)
+```
+
+Allowed `-o` entries are collected from:
+1. `platform_vpn_iface_patterns` (`lib/platform.sh`):
+   - **Asuswrt-Merlin (`lib/platform/merlin.sh`):** `wgc+`, `tun1+` (client OpenVPN `tun11`–`tun15`, never server `tun2N`)
+   - **KeeneticOS (`lib/platform/keenetic.sh`):** `ovpn_br+`, `nwg+`
+2. Kept interfaces from `tunnel_director.interfaces` (`iftunnel_init` / `iftunnel_list`), excluding `main`, `lo`, and `platform_lan_ifaces`.
+
+Traffic from Xray TPROXY clients is intercepted in `mangle PREROUTING` and delivered to Xray locally (whose outbound connects to the proxy server IP, not the service IP); traffic from Tunnel Director or firmware VPN clients exits through a matching `-o` VPN interface and hits `RETURN`. All direct-WAN IPv4 traffic — from unlisted/paused/`main`/excluded LAN devices or from router processes (`OUTPUT`) — is rejected.
+
+### Layer 2: Guarded `ip route prohibit` in `table main`
+
+When `1 <= N <= advanced.vpn_only.route_max` (default `64`; `0` disables Layer 2; invalid values log `ERROR` and fall back to `64`), `_vpnonly_routes_sync` installs:
+
+```bash
+ip -4 route add prohibit <cidr> proto 199 table main
+```
+
+Safety guards (Layer 1 always stays active if Layer 2 is skipped):
+- **VPN-as-default-WAN guard:** If `ip -4 route show table main default` uses a device matching an allowed VPN pattern or `tunnel_director.interfaces`, Layer 2 clears old `proto 199` routes and skips with a `WARN`.
+- **No-clobber foreign routes:** Uses `add` (never `replace`); if `table main` already has a non-`proto 199` route for that exact CIDR, that CIDR is skipped with a `WARN`. Stale `proto 199` routes are pruned.
+- **Merlin firmware VPN tables:** `hooks/openvpn-event` (client `tun11`–`tun15` `route-up`) and `hooks/wgclient-start` flush any firmware-copied `proto 199` routes out of `ovpncN`/`wgcN` (`ip route flush proto 199 table ...`) so non-Tunnel-Director firmware VPN clients are not blocked.
+
+### Snapshots, persistence, apply ordering, and self-healing
+
+- **State file (`/tmp/vpn-director/vpn_only.state`):** `KEY=VALUE` lines (`SERVICES`, `PREFIXES`, `LAYER1_OK`, `LAYER2_ACTIVE`, `LAYER2_CIDRS`, `LAST_ERROR`), written atomically (`0644`) inside an `ensure_owned_dir`-vetted directory (refusing symlinks) so `stop vpn-only`, `ensure-routes`, and `status vpn-only --json` do not depend on `jq`/`config.sh`.
+- **Persistence across `stop` and explicit-disable-only rule:** Full `vpn-director.sh stop`, `stop xray`, `stop tunnel`, and `S99vpn-director stop`/`restart` leave `vpn_only` intact (ipset, `filter` chain/jumps, `proto 199` routes, `filter.rules`, `vpn_only.state`). Only an explicit disable (`"vpn_only": {"services": []}` + apply) or config-independent `vpn-director.sh stop vpn-only` (which skips `config.sh` and works even on missing/corrupt JSON) tears it down. If `.vpn_only` is absent from `vpn-director.json` (`VPN_ONLY_CONFIG_PRESENT != 1`) while `vpn_only.state` is active (e.g., an older daemon saved the config), `vpnonly_apply` preserves live enforcement and logs a `WARN`.
+- **`fwsnap` (`filter.rules`):** `fwsnap_save` writes `mangle.rules`, `nat.rules`, and `filter.rules`; `fwsnap_save_filter` writes/removes only `filter.rules`; `fwsnap_remove` removes only `mangle.rules` and `nat.rules` (preserving `filter.rules` across full `stop`); `fwsnap_remove_filter` (`vpnonly_stop`) removes `filter.rules`. `lib/fwsnap-restore.sh filter` runs **even when `/tmp/vpn-director/stopped` exists**: it verifies `trusted "$snap"`, skips mid-cutover (`VPD_VPN_ONLY_NEW`) or healthy pos-1 jumps + non-empty chain, and otherwise purges displaced jumps and restores via `iptables-restore --noflush`. Merlin `hooks/firewall-start` runs `fwsnap-restore.sh filter` before `mangle`; Keenetic `netfilter.d/50-vpn-director.sh` passes `$table`.
+- **`ensure-routes` and cron:** `_routes_cron_wanted` includes `_vpnonly_state_active`, and `cmd_cron remove` (`S99vpn-director stop`) keeps `vpn_director_routes` while `vpn_only.state` exists. `cmd_ensure_routes` checks `vpnonly_needs_repair` (Layer 1 pos-1 jumps + non-empty chain, plus every recorded Layer 2 `proto 199` route when `LAYER2_ACTIVE=1`, without lock/jq/config) **before** returning on `/tmp/vpn-director/stopped`; on drift it runs `fwsnap-restore.sh filter` first, and if Layer 1 or Layer 2 is still drifted acquires the lock, re-checks, and runs `COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply` without removing `stopped`.
+- **CLI apply ordering:** Full `apply`/`update`/`restart` run `_apply_vpnonly_soft` **before** `_ipset_boot_wait` and country ipsets, soft-failing Layer 1 errors so Xray and Tunnel Director never abort. `apply tunnel`/`restart tunnel` also refresh `vpn_only` when active or configured so `tunnel_director.interfaces` changes update `-o` rules. `apply vpn-only` and `restart vpn-only` skip `_ipset_boot_wait`, `--unless-stopped`, and fuse/layout escalation, leave `/tmp/vpn-director/stopped` untouched, and propagate exit code `1` on Layer 1 runtime failure.
+
+### Left open (VPN-Only Direct Block)
+
+- **IPv6:** Neither routed nor blocked by VPN Director. When `platform_ipv6_enabled=1`, hosts with AAAA records (e.g. `claude.ai` → `2607:6bc0::10`) can still connect over ISP IPv6; VPN Director warns in logs, `status`, Web UI, and `/vpnonly`.
+- **Pre-Entware boot window:** Between WAN coming up after a router reboot and Entware mounting + `S99vpn-director start` running, neither `filter` rules nor `proto 199` routes exist yet.
+- **Firewall-rebuild window outside `table main`:** On Keenetic LTE backup (`table 4096`), Keenetic user connection policies (`table 4097`), and Merlin Dual-WAN tables, traffic bypasses `table main` (Layer 2), leaving the brief milliseconds-to-second window during firmware firewall rebuilds before `fwsnap-restore.sh filter` restores Layer 1. On Asuswrt-Merlin, `iptables 1.4.15` has no xtables lock, so concurrent firmware writes to `filter` during `firewall-start` are mitigated by the queued `apply` and minute check.
+- **Already-established direct flows:** Long-lived connections already bound to hardware/software fast path (`fcache` on Merlin, `fastnat` on Keenetic) before enabling `vpn_only` can persist until closed or conntrack expires.
+- **Domains outside service IP ranges:** Third-party cloud asset/updater hosts (such as `a-cdn.anthropic.com` / `downloads.claude.ai` on GCP) and Bedrock/Vertex AI endpoints lie outside Anthropic's official IPv4 prefixes.
+- **Disable micro-race:** A firmware firewall rebuild whose `fwsnap-restore.sh filter` reads `filter.rules` in the instant before `vpnonly_stop` removes it can briefly restore `VPD_VPN_ONLY`; running `apply` or `stop vpn-only` again removes it cleanly.
+
 ## Traffic Flow Examples
 
 ### Example 1: Client in Xray only
@@ -531,8 +587,10 @@ Packet from 192.168.50.10 to 8.8.8.8 (foreign):
 | `iptables -t mangle -S XRAY_TPROXY` | Xray chain rules |
 | `iptables -t mangle -S TUN_DIR` | TD chain rules |
 | `iptables -t mangle -S PREROUTING` | Jump rules and positions |
+| `iptables -t filter -S VPD_VPN_ONLY` | VPN-only direct-WAN block chain (`filter FORWARD`/`OUTPUT` pos 1 jumps) |
 | `ip rule show` | Fwmark rules, the direct rule and the guards |
 | `ip route show table {N\|name}` | Routes in specific table |
+| `ip -4 route show table main proto 199` | VPN-only Layer 2 `prohibit` routes in `table main` |
 
 ### Temporary state
 
@@ -544,7 +602,8 @@ Packet from 192.168.50.10 to 8.8.8.8 (foreign):
 | `/tmp/vpn-director/guards/{direct,tunnel,xray}` | The preferences the direct rule and each owner's guards last went in at (`GUARD_STATE_DIR`, `lib/guard.sh`) |
 | `/tmp/vpn-director/guards/fuse/<part>` | The fuse's records: the rules the anchor stands for, per part (`direct`, `tunnel.slots`, `tunnel.guards`, `xray.rule`, `xray.guards`, `pairs`), as `ip rule show` prints them, for the minute check; `off`, the rule at pref 1 that turned the fuse off |
 | `/tmp/tunnel_director/routes` | The applied firmware tunnels, `<iface> <table>` per line (`TUN_DIR_ROUTES`): the minute check applies when one is UP with no default in its table |
-| `/tmp/vpn-director/fwsnap/{mangle,nat}.rules` | The snapshot of our rules the last apply left, as `iptables-restore --noflush` input, for the firmware hooks to restore (`FWSNAP_DIR`, `lib/fwsnap.sh`); a full `stop` removes it, and a component's stop removes it before its teardown, then writes one of what keeps running |
+| `/tmp/vpn-director/vpn_only.state` | Applied VPN-only metadata (`SERVICES`, `PREFIXES`, `LAYER1_OK`, `LAYER2_ACTIVE`, `LAYER2_CIDRS`, `LAST_ERROR`, `KEY=VALUE`, `0644`): read without `jq` by `ensure-routes`, `stop vpn-only`, and `status vpn-only` |
+| `/tmp/vpn-director/fwsnap/{mangle,nat,filter}.rules` | The snapshot of our rules the last apply left, as `iptables-restore --noflush` input, for the firmware hooks to restore (`FWSNAP_DIR`, `lib/fwsnap.sh`); a full `stop` removes `mangle.rules` and `nat.rules` while keeping `filter.rules` (removed by `fwsnap_remove_filter` / `vpnonly_stop`); a component's stop removes `mangle.rules`/`nat.rules` before its teardown, then writes one of what keeps running |
 
 ## Key Code Locations
 
@@ -564,6 +623,8 @@ Packet from 192.168.50.10 to 8.8.8.8 (foreign):
 | `lib/guard.sh` | `guard_direct_ensure()`, `guard_sync()` | The direct rule; an owner's guards, the new list in before the old one goes |
 | `lib/guard.sh` | `guard_fuse_sync()`, `guard_fuse_commit()`, `guard_fuse_check()` | The fuse's pairs at pref 0; the anchor over a layout checked whole; the minute check's look |
 | `lib/platform/merlin.sh` | `platform_tunnel_table()` | `2000 + idx`: Tunnel Director's own table for `wgcN` and `ovpncN` |
-| `lib/fwsnap.sh` | `fwsnap_save()` | The snapshot of our rules each apply leaves |
-| `lib/fwsnap-restore.sh` | `restore_mangle()`, `restore_nat()` | The firmware hooks put the snapshot back before they queue the apply |
+| `lib/fwsnap.sh` | `fwsnap_save()`, `fwsnap_save_filter()`, `fwsnap_remove_filter()` | The snapshot of our `mangle`, `nat`, and `filter` rules each apply leaves |
+| `lib/fwsnap-restore.sh` | `restore_mangle()`, `restore_nat()`, `restore_filter()` | The firmware hooks put the snapshot back before they queue the apply (`filter` runs even while stopped) |
+| `lib/vpnonly.sh` | `vpnonly_apply()`, `vpnonly_stop()`, `vpnonly_needs_repair()`, `vpnonly_status()`, `vpnonly_status_json()` | VPN-only direct-WAN IPv4 block (`filter` `VPD_VPN_ONLY` + Layer 2 `proto 199` `table main` routes + drift check + live JSON status) |
+| `lib/platform/merlin.sh`, `lib/platform/keenetic.sh` | `platform_vpn_iface_patterns()` | Firmware VPN client `-o` patterns (`wgc+`/`tun1+` on Merlin; `ovpn_br+`/`nwg+` on Keenetic) |
 | `lib/iftunnel.sh` | `iftunnel_route_ensure()`, `vpd_*` | Interface tunnels; the layer the core calls for any tunnel |

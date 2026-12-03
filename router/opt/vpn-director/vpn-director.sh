@@ -24,22 +24,23 @@ fi
 # vpn-director.sh - Unified CLI for VPN Director
 # -------------------------------------------------------------------------------------------------
 # Usage:
-#   vpn-director status [tunnel|xray|ipset]  - Show status
-#   vpn-director apply [tunnel|xray]         - Apply configuration
-#   vpn-director stop [tunnel|xray]          - Stop components
-#   vpn-director restart [tunnel|xray]       - Rebuild in place, nothing stopped (all and xray restart Xray)
-#   vpn-director restart xray-process        - Restart the Xray process only (TPROXY rules kept)
-#   vpn-director update                      - Download fresh country lists and reapply all
-#   vpn-director platform                    - Print platform facts as JSON (for the daemons)
-#   vpn-director cron install|remove         - Schedule or drop the daily ipset update
-#   vpn-director ensure-routes               - Put back a route an interface tunnel lost (cron runs it)
-#   vpn-director hooks                       - Put the call of our hooks into the firmware's shared hooks
+#   vpn-director status [tunnel|xray|ipset|vpn-only] [--json]  - Show status
+#   vpn-director apply [tunnel|xray|vpn-only]                  - Apply configuration
+#   vpn-director stop [tunnel|xray|vpn-only]                   - Stop components
+#   vpn-director restart [tunnel|xray|vpn-only]                - Rebuild in place, nothing stopped (all and xray restart Xray)
+#   vpn-director restart xray-process                          - Restart the Xray process only (TPROXY rules kept)
+#   vpn-director update                                        - Download fresh country lists and reapply all
+#   vpn-director platform                                      - Print platform facts as JSON (for the daemons)
+#   vpn-director cron install|remove                           - Schedule or drop the daily ipset update
+#   vpn-director ensure-routes                                 - Put back a route an interface tunnel lost (cron runs it)
+#   vpn-director hooks                                         - Put the call of our hooks into the firmware's shared hooks
 #
 # Options:
 #   -f, --force    Force operation (ignore hash checks); apply downloads every country list again,
 #                  update accepts a country list that shrank
 #   --accept CC=FP With update: take the list of country CC whose fingerprint is FP past the size
 #                  check (the button of the bot's question); exit 3 when it is not taken
+#   --json         With status vpn-only: print live kernel enforcement state as one JSON line
 #   -q, --quiet    Minimal output
 #   -v, --verbose  Debug output
 #   --dry-run      Show what would be done
@@ -64,6 +65,7 @@ FORCE=0
 QUIET=0
 VERBOSE=0
 DRY_RUN=0
+JSON=0
 UNLESS_STOPPED=0
 # update --accept <cc>=<fingerprint>, once or more: the refused files the owner accepted
 ACCEPT_LISTS=()
@@ -76,6 +78,7 @@ parse_option() {
         -q|--quiet)   QUIET=1; return 0 ;;
         -v|--verbose) VERBOSE=1; export DEBUG=1; return 0 ;;
         --dry-run)    DRY_RUN=1; return 0 ;;
+        --json)       JSON=1; return 0 ;;
         --unless-stopped) UNLESS_STOPPED=1; return 0 ;;
         --wait)       export VPD_LOCK_WAIT=120; return 0 ;;
         --wait=*)
@@ -117,6 +120,12 @@ if [[ ${#ACCEPT_LISTS[@]} -gt 0 && $COMMAND != update ]]; then
     exit 1
 fi
 
+# --json is defined for "status vpn-only" alone; refuse it everywhere else.
+if [[ $JSON -eq 1 && ( $COMMAND != status || $COMPONENT != vpn-only ) ]]; then
+    echo "--json goes with status vpn-only" >&2
+    exit 1
+fi
+
 # Debug mode
 if [[ $VERBOSE -eq 1 ]]; then
     set -x
@@ -134,20 +143,21 @@ Usage:
   vpn-director <command> [component] [options]
 
 Commands:
-  status [tunnel|xray|ipset]  Show status (all or specific component)
-  apply [tunnel|xray]         Apply configuration (only a full apply moves a client between Xray and a tunnel)
-  stop [tunnel|xray]          Stop components
-  restart [tunnel|xray]       Rebuild in place, nothing stopped (all and xray restart the Xray process)
-  restart xray-process        Restart the Xray process only, TPROXY rules kept
-  update                      Download fresh country lists and reapply all
-  platform                    Print platform facts as JSON
-  cron install|remove         Schedule or drop the daily "update" job
-  ensure-routes               Put back a route an interface tunnel lost (cron runs it every minute)
-  hooks                       Put the call of VPN Director's hooks into the firmware's shared hook scripts (Asuswrt-Merlin)
+  status [tunnel|xray|ipset|vpn-only] [--json]  Show status (all or specific component)
+  apply [tunnel|xray|vpn-only]                  Apply configuration (only a full apply moves a client between Xray and a tunnel)
+  stop [tunnel|xray|vpn-only]                   Stop components (full stop preserves vpn-only direct-WAN block)
+  restart [tunnel|xray|vpn-only]                Rebuild in place, nothing stopped (all and xray restart the Xray process)
+  restart xray-process                          Restart the Xray process only, TPROXY rules kept
+  update                                        Download fresh country lists and reapply all
+  platform                                      Print platform facts as JSON
+  cron install|remove                           Schedule or drop the daily "update" job
+  ensure-routes                                 Put back a route an interface tunnel lost (cron runs it every minute)
+  hooks                                         Put the call of VPN Director's hooks into the firmware's shared hook scripts (Asuswrt-Merlin)
 
 Options:
   -f, --force       Force operation (ignore hash checks); apply downloads every country list again, update accepts one that shrank
   --accept CC=FP    With update: take the list of country CC whose fingerprint is FP past the size check (the button of the bot's question); exit 3 when it is not taken
+  --json            With status vpn-only: print live enforcement state as one JSON line
   -q, --quiet       Minimal output
   -v, --verbose     Debug output
   --dry-run         Show what would be done
@@ -178,10 +188,10 @@ _load_common() {
     _COMMON_LOADED=1
 }
 
-# guard.sh and fwsnap.sh are newer than the rest: a router a partially copied update left without
-# one would otherwise die on the shell's bare "No such file or directory" in every command. Name
-# the missing library and the way out, as common.sh does for platform.sh, and fail: every caller
-# runs this as a plain command, so errexit ends the run.
+# guard.sh, fwsnap.sh and vpnonly.sh are newer than the rest: a router a partially copied update
+# left without one would otherwise die on the shell's bare "No such file or directory" in every
+# command. Name the missing library and the way out, as common.sh does for platform.sh, and fail:
+# every caller runs this as a plain command, so errexit ends the run.
 _load_modules() {
     [[ ${_MODULES_LOADED:-0} -eq 1 ]] && return 0
     _load_common
@@ -200,7 +210,56 @@ _load_modules() {
         return 1
     fi
     . "$SCRIPT_DIR/lib/fwsnap.sh"
+    if [[ ! -f "$SCRIPT_DIR/lib/vpnonly.sh" ]]; then
+        log -l ERROR "VPN-only library not found: $SCRIPT_DIR/lib/vpnonly.sh - re-run install.sh to reinstall it"
+        return 1
+    fi
+    . "$SCRIPT_DIR/lib/vpnonly.sh" --source-only
     _MODULES_LOADED=1
+}
+
+# _load_vpnonly_minimal - load only the libraries needed for config-independent VPN-only
+# operations (stop vpn-only, status vpn-only, ensure-routes), skipping config.sh and jq.
+_load_vpnonly_minimal() {
+    [[ ${_MODULES_LOADED:-0} -eq 1 || ${_VPNONLY_LOADED:-0} -eq 1 ]] && return 0
+    _load_common
+    . "$SCRIPT_DIR/lib/firewall.sh"
+    if [[ ! -f "$SCRIPT_DIR/lib/fwsnap.sh" ]]; then
+        log -l ERROR "Firewall snapshot library not found: $SCRIPT_DIR/lib/fwsnap.sh - re-run install.sh to reinstall it"
+        return 1
+    fi
+    . "$SCRIPT_DIR/lib/fwsnap.sh"
+    if [[ ! -f "$SCRIPT_DIR/lib/vpnonly.sh" ]]; then
+        log -l ERROR "VPN-only library not found: $SCRIPT_DIR/lib/vpnonly.sh - re-run install.sh to reinstall it"
+        return 1
+    fi
+    . "$SCRIPT_DIR/lib/vpnonly.sh" --source-only
+    _VPNONLY_LOADED=1
+}
+
+# _vpnonly_state_active - matches vpnonly_active without requiring vpnonly.sh to be loaded.
+_vpnonly_state_active() {
+    local state="${VPN_ONLY_STATE_FILE:-/tmp/vpn-director/vpn_only.state}"
+    [[ -f $state && ! -L $state && -O $state && -s $state ]]
+}
+
+# _apply_vpnonly_soft - apply VPN-only direct block with soft failure for full apply/restart/update
+# and tunnel apply. Zero network calls, so full apply/update run this before _ipset_boot_wait and
+# before country ipset downloads/checks. Syncs the route-check cron immediately when active so
+# self-healing is scheduled even if country ipsets later abort the run.
+# Runs vpnonly_apply in a subshell so iftunnel_init does not freeze the parent shell's
+# platform_tunnels cache before _ipset_boot_wait and tunnel_apply.
+_apply_vpnonly_soft() {
+    _VPNONLY_APPLY_FAILED=0
+    if ( vpnonly_apply ); then
+        fwsnap_save_filter
+    else
+        _VPNONLY_APPLY_FAILED=1
+        log -l WARN "VPN-only direct block apply failed; continuing with remaining components"
+    fi
+    if _vpnonly_state_active; then
+        _routes_cron_sync
+    fi
 }
 
 ###################################################################################################
@@ -291,6 +350,16 @@ _skip_when_stopped() {
 ###################################################################################################
 
 cmd_status() {
+    if [[ $COMPONENT == "vpn-only" ]]; then
+        _load_vpnonly_minimal
+        if [[ $JSON -eq 1 ]]; then
+            vpnonly_status_json
+        else
+            vpnonly_status
+        fi
+        return 0
+    fi
+
     _load_modules
     case "$COMPONENT" in
         ""|all)
@@ -303,6 +372,9 @@ cmd_status() {
             GUARD_STATUS_BRIEF=1 tunnel_status
             echo ""
             GUARD_STATUS_BRIEF=1 tproxy_status
+            echo ""
+            printf '%s\n' "=== VPN-Only Direct Block ==="
+            VPN_ONLY_STATUS_BRIEF=1 vpnonly_status
             # The firmware's shared hooks and our line in each (Asuswrt-Merlin); a platform whose
             # hooks are files of its own has nothing to show.
             local hooks_status
@@ -340,6 +412,7 @@ cmd_apply() {
                 log "DRY-RUN: would apply all components"
                 log "DRY-RUN: tunnel ipsets needed: $(tunnel_get_required_ipsets)"
                 log "DRY-RUN: tproxy ipsets needed: $(tproxy_get_required_ipsets)"
+                log "DRY-RUN: vpn-only services: ${VPN_ONLY_SERVICES:-none}"
                 ;;
             tunnel)
                 log "DRY-RUN: would apply tunnel"
@@ -349,12 +422,29 @@ cmd_apply() {
                 log "DRY-RUN: would apply tproxy"
                 log "DRY-RUN: tproxy ipsets needed: $(tproxy_get_required_ipsets)"
                 ;;
+            vpn-only)
+                log "DRY-RUN: would apply vpn-only"
+                log "DRY-RUN: vpn-only services: ${VPN_ONLY_SERVICES:-none}"
+                ;;
             *)
                 echo "Unknown component: $COMPONENT" >&2
                 exit 1
                 ;;
         esac
         return 0
+    fi
+
+    # vpn-only is independent of stop, boot wait, and fuse/layout escalation: it uses only the
+    # static catalog (zero network calls), never clears VPD_STOPPED_FILE, never touches mangle/nat
+    # snapshots, and propagates rc 1 on Layer 1 runtime failure.
+    if [[ $COMPONENT == "vpn-only" ]]; then
+        local vpnonly_rc=0
+        vpnonly_apply || vpnonly_rc=$?
+        if [[ $vpnonly_rc -eq 0 ]]; then
+            fwsnap_save_filter
+        fi
+        _routes_cron_sync
+        return "$vpnonly_rc"
     fi
 
     if _skip_when_stopped apply; then
@@ -367,8 +457,16 @@ cmd_apply() {
     # force: a Web UI server switch restarts xray alone, and a watch that read
     # the router as running again would bring everything back with its next
     # failover apply.
+    local vpnonly_applied=0
+    _VPNONLY_APPLY_FAILED=0
     case "$COMPONENT" in
-        ""|all) rm -f "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}" ;;
+        ""|all)
+            rm -f "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}"
+            # Static catalog (zero network calls): enforce direct-WAN block ahead of boot wait
+            # and ahead of country ipset downloads/checks.
+            _apply_vpnonly_soft
+            vpnonly_applied=1
+            ;;
     esac
 
     # Wait for network if system just booted (before any downloads)
@@ -421,6 +519,9 @@ cmd_apply() {
     # apply stays.
     case "$COMPONENT" in
         ""|all)
+            if [[ $vpnonly_applied -eq 0 ]]; then
+                _apply_vpnonly_soft
+            fi
             required_ipsets=$(_required_ipsets)
 
             if [[ -n $required_ipsets ]]; then
@@ -462,7 +563,7 @@ cmd_apply() {
                 fi
             fi
             _routes_cron_sync
-            fwsnap_save
+            FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
             ;;
         tunnel)
             required_ipsets=$(tunnel_get_required_ipsets)
@@ -474,8 +575,11 @@ cmd_apply() {
             # With the anchor in place, the pairs follow the clients and the records the rules;
             # without it nothing goes in (guard_fuse_settle).
             guard_fuse_settle tunnel
+            if vpnonly_active || [[ -n ${VPN_ONLY_SERVICES:-} ]]; then
+                _apply_vpnonly_soft
+            fi
             _routes_cron_sync
-            fwsnap_save
+            FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
             ;;
         xray|tproxy)
             required_ipsets=$(tproxy_get_required_ipsets)
@@ -495,7 +599,7 @@ cmd_apply() {
             _prune_keeping "$(tunnel_clients)"
             guard_fuse_settle xray
             _routes_cron_sync
-            fwsnap_save
+            FWSNAP_SKIP_FILTER=1 fwsnap_save
             ;;
         *)
             echo "Unknown component: $COMPONENT" >&2
@@ -507,6 +611,16 @@ cmd_apply() {
 cmd_stop() {
     _load_common
     acquire_lock "vpn-director"
+
+    # stop vpn-only must work even when vpn-director.json is missing or corrupt: skip config.sh
+    # and load only the libraries needed for teardown and route-check cron cleanup.
+    if [[ $COMPONENT == "vpn-only" ]]; then
+        _load_vpnonly_minimal
+        vpnonly_stop
+        _routes_cron_sync
+        return 0
+    fi
+
     _load_modules
 
     # The marker first. The watch checks it under the config lock before every
@@ -523,11 +637,12 @@ cmd_stop() {
     esac
     # Then the snapshot of the rules goes, whichever component stops, before any teardown: the
     # hooks restore it after a rebuild of the firewall, and a rebuild during the teardown would
-    # bring back what the stop takes away. A full stop leaves none. A component's stop then
-    # snapshots what keeps running - fwsnap_save declares only the chains that exist, and the
-    # stopped one is gone by then - so a rebuild after it brings the other component's chain back
-    # at once, where its clients would sit on their guards until the hook's apply. An unknown
-    # component stops nothing and keeps the snapshot.
+    # bring back what the stop takes away. A full stop leaves none of mangle/nat (keeping
+    # filter.rules for VPN-only services). A component's stop then snapshots what keeps running -
+    # fwsnap_save declares only the chains that exist, and the stopped one is gone by then - so a
+    # rebuild after it brings the other component's chain back at once, where its clients would sit
+    # on their guards until the hook's apply. An unknown component stops nothing and keeps the
+    # snapshot.
     case "$COMPONENT" in
         ""|all)
             fwsnap_remove
@@ -536,16 +651,19 @@ cmd_stop() {
             guard_fuse_clear
             tproxy_stop
             tunnel_stop
+            if vpnonly_active; then
+                log "VPN-only direct block remains active (use 'vpn-director.sh stop vpn-only' to disable it)"
+            fi
             ;;
         tunnel)
             fwsnap_remove
             tunnel_stop
-            fwsnap_save
+            FWSNAP_SKIP_FILTER=1 fwsnap_save
             ;;
         xray|tproxy)
             fwsnap_remove
             tproxy_stop
-            fwsnap_save
+            FWSNAP_SKIP_FILTER=1 fwsnap_save
             ;;
         *)
             echo "Unknown component: $COMPONENT" >&2
@@ -560,6 +678,10 @@ cmd_restart() {
     _load_common
     acquire_lock "vpn-director"
     _load_modules
+    if [[ $COMPONENT == "vpn-only" ]]; then
+        COMPONENT=vpn-only cmd_apply
+        return
+    fi
     if _skip_when_stopped restart; then
         return 0
     fi
@@ -636,6 +758,10 @@ cmd_update() {
 
     rm -f "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}"
 
+    # Static catalog (zero network calls): enforce direct-WAN block ahead of boot wait and
+    # ahead of country list downloads / IPSET_MISSING abort.
+    _apply_vpnonly_soft
+
     # Wait for network if system just booted (before any downloads)
     _ipset_boot_wait
 
@@ -671,7 +797,7 @@ cmd_update() {
     # snapshot of the rules last, as there.
     _apply_all_routing
     _routes_cron_sync
-    fwsnap_save
+    FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
 
     log "Update complete"
     local rc=0
@@ -760,14 +886,14 @@ _update_report() {
 # marker - the next apply tries again - never the apply.
 ###################################################################################################
 _routes_cron_sync() {
-    local cron_req
+    local cron_req marker="${IFTUNNEL_CRON_MARKER:-/tmp/tunnel_director/routes_cron}"
     if _routes_cron_wanted; then
-        [[ ! -e $IFTUNNEL_CRON_MARKER ]] || return 0
+        [[ ! -e $marker ]] || return 0
         if platform_cron_add vpn_director_routes "* * * * *" "$SCRIPT_DIR/vpn-director.sh ensure-routes"; then
-            if mkdir -p "$(dirname "$IFTUNNEL_CRON_MARKER")" && : > "$IFTUNNEL_CRON_MARKER"; then
+            if mkdir -p "$(dirname "$marker")" && : > "$marker"; then
                 log "Scheduled the route check (every minute)"
             else
-                log -l WARN "Scheduled the route check, but cannot write $IFTUNNEL_CRON_MARKER; the next apply schedules it again"
+                log -l WARN "Scheduled the route check, but cannot write $marker; the next apply schedules it again"
             fi
         else
             log -l WARN "Could not schedule the route check; a tunnel that comes back without its route keeps its clients refused until the next apply, and so does a firmware flush of the ip rules"
@@ -775,46 +901,64 @@ _routes_cron_sync() {
                 log -l WARN "$cron_req"
             fi
         fi
-    elif [[ -e $IFTUNNEL_CRON_MARKER ]]; then
+    elif [[ -e $marker ]]; then
         platform_cron_del vpn_director_routes || true
-        rm -f "$IFTUNNEL_CRON_MARKER"
+        rm -f "$marker"
         log "Dropped the route check"
     fi
 }
 
 # _routes_cron_wanted - is there anything for the minute check of ensure-routes to look at? An
 # interface tunnel (IFTUNNEL_STATE_FILE), a firmware tunnel routed through a table of Tunnel
-# Director's own (TUN_DIR_ROUTES), or a pair of the fuse on record - the protected clients, whose
-# anchor a firmware flush of the ip rules takes. Or pairs listed without their anchor and none on
-# record: a first commit that did not go through leaves them refusing the protected clients, and
-# only an apply - the minute check's - lets them through again (guard_fuse_blown).
+# Director's own (TUN_DIR_ROUTES), an active VPN-only direct-WAN block (VPN_ONLY_STATE_FILE), or a
+# pair of the fuse on record - the protected clients, whose anchor a firmware flush of the ip rules
+# takes. Or pairs listed without their anchor and none on record (guard_fuse_blown, when guard.sh
+# is loaded).
 _routes_cron_wanted() {
-    [[ -s $IFTUNNEL_STATE_FILE || -s $TUN_DIR_ROUTES || -s "${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/fuse/pairs" ]] ||
-        guard_fuse_blown
+    [[ -s "${IFTUNNEL_STATE_FILE:-/tmp/tunnel_director/iftunnels}" ||
+       -s "${TUN_DIR_ROUTES:-/tmp/tunnel_director/routes}" ||
+       -s "${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/fuse/pairs" ]] ||
+        _vpnonly_state_active ||
+        { declare -F guard_fuse_blown >/dev/null 2>&1 && guard_fuse_blown; }
 }
 
 ###################################################################################################
-# cmd_ensure_routes - the minute check: the fuse, and the route of a tunnel whose interface came back
+# cmd_ensure_routes - the minute check: VPN-only drift, the fuse, and lost tunnel routes
 # -------------------------------------------------------------------------------------------------
-# A WAN coming up on Asuswrt-Merlin flushes the ip rule list and the fuse's anchor with it: its
-# pairs refuse the protected clients until a full apply commits it again; a rule its records name
-# that went while the anchor stands pulls the anchor first (guard_fuse_check). Deleting an
-# interface takes its routes along: S51awg1's watchdog restarts awg1 with "ip link del", the
-# firmware re-creates an OpenVPN or WireGuard client's interface when it restarts the client, and
-# the tunnel's table stays empty - its clients refused - until an apply puts the default back
-# (vpd_routes_missing, over the interface tunnels' record and the firmware tunnels'). Either runs
-# an apply of Tunnel Director, in full while the fuse is blown (cmd_apply). The cron job
-# vpn_director_routes runs this every minute. A minute with nothing missing costs common.sh,
-# firewall.sh, guard.sh, the fuse's records, one ip rule listing and up to two ip calls per
-# recorded tunnel: no config, no jq. Once stop has run it does nothing. It does not wait for the
-# lock (cmd_apply takes it without --wait): a Tunnel Director apply that holds it does the same
-# work, and when another command holds it - restart xray-process, apply xray, restart xray, stop -
-# or an apply passed its route step before the interface came up, the route waits for the next
-# minute in which the lock is free, its clients refused meanwhile.
+# VPN-only services survive full stop, so VPN-only drift is checked BEFORE returning on
+# VPD_STOPPED_FILE: first try the fast POSIX fwsnap-restore.sh filter (no lock, no jq, no config),
+# and only if Layer 1 or Layer 2 is still drifted acquire the lock, re-check, and run
+# "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply" without removing VPD_STOPPED_FILE.
+#
+# When not stopped, also checks the fuse (guard_fuse_check) and missing tunnel routes
+# (vpd_routes_missing). A minute with nothing missing takes no lock and runs no jq or config.sh.
 ###################################################################################################
 cmd_ensure_routes() {
     _load_common
-    [[ ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]] || return 0
+
+    local vpnonly_broken=0
+    if _vpnonly_state_active; then
+        _load_vpnonly_minimal
+        if vpnonly_needs_repair; then
+            local restore_script="${VPD_RESTORE:-$SCRIPT_DIR/lib/fwsnap-restore.sh}"
+            if [[ -x $restore_script ]]; then
+                "$restore_script" filter >/dev/null 2>&1 || true
+            fi
+            if vpnonly_needs_repair; then
+                vpnonly_broken=1
+            fi
+        fi
+    fi
+
+    if [[ -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+        [[ $vpnonly_broken -eq 1 ]] || return 0
+        acquire_lock "vpn-director"
+        vpnonly_needs_repair || return 0
+        log "VPN-only direct block drifted; reapplying"
+        COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply
+        return 0
+    fi
+
     # The fuse's check needs guard.sh, which reads no config at all: firewall.sh and guard.sh alone.
     if [[ ! -f "$SCRIPT_DIR/lib/guard.sh" ]]; then
         log -l ERROR "Guard library not found: $SCRIPT_DIR/lib/guard.sh - re-run install.sh to reinstall it"
@@ -826,13 +970,28 @@ cmd_ensure_routes() {
     # A look without the lock and without a change first: a quiet minute takes no lock.
     guard_fuse_check --look || fuse=1
     missing="$(vpd_routes_missing)" || missing=""
-    [[ $fuse -eq 1 || -n $missing ]] || return 0
+    [[ $vpnonly_broken -eq 1 || $fuse -eq 1 || -n $missing ]] || return 0
     # Something to do. A command that holds the lock may be moving the very rules the fuse's records
     # name - a stop, an apply between its guard sync and its commit - and the look may have caught it
     # half-way: the work waits for a minute in which the lock is free (acquire_lock exits 0 while
     # it is not), and everything is looked at again under it.
-    acquire_lock
-    [[ ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]] || return 0
+    acquire_lock "vpn-director"
+
+    vpnonly_broken=0
+    if _vpnonly_state_active; then
+        _load_vpnonly_minimal
+        if vpnonly_needs_repair; then
+            vpnonly_broken=1
+        fi
+    fi
+
+    if [[ -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+        [[ $vpnonly_broken -eq 1 ]] || return 0
+        log "VPN-only direct block drifted; reapplying"
+        COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply
+        return 0
+    fi
+
     fuse=0
     if ! guard_fuse_check; then
         fuse=1
@@ -842,13 +1001,20 @@ cmd_ensure_routes() {
     if [[ -n $missing ]]; then
         log "Tunnel interface back without its route: ${missing//$'\n'/ }; applying Tunnel Director"
     fi
-    [[ $fuse -eq 1 || -n $missing ]] || return 0
-    UNLESS_STOPPED=1
+    [[ $vpnonly_broken -eq 1 || $fuse -eq 1 || -n $missing ]] || return 0
     if [[ $fuse -eq 1 ]]; then
         # The fuse comes back with a full apply alone: only its commit puts the anchor in.
-        COMPONENT=all cmd_apply
-    else
-        COMPONENT=tunnel cmd_apply
+        # Full apply also enforces VPN-only before boot wait and country ipsets.
+        UNLESS_STOPPED=1 COMPONENT=all cmd_apply
+    elif [[ -n $missing ]]; then
+        if [[ $vpnonly_broken -eq 1 ]]; then
+            log "VPN-only direct block drifted; reapplying"
+            COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply || true
+        fi
+        UNLESS_STOPPED=1 COMPONENT=tunnel cmd_apply
+    elif [[ $vpnonly_broken -eq 1 ]]; then
+        log "VPN-only direct block drifted; reapplying"
+        COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply
     fi
 }
 
@@ -951,10 +1117,14 @@ cmd_cron() {
             platform_cron_del vpn_director_update || true
             # The legacy job as well, for the reason spelled out in install.
             platform_cron_del update_ipsets || true
-            # The route check of the interface tunnels goes with it: S99 stop
-            # runs this, and an apply schedules it again.
-            platform_cron_del vpn_director_routes || true
-            rm -f "$IFTUNNEL_CRON_MARKER"
+            # Keep the minute check (and its marker) while VPN-only direct-WAN blocking is active
+            # so self-healing survives S99vpn-director stop/restart.
+            if _vpnonly_state_active; then
+                log "Kept route check cron job (VPN-only direct block is active)"
+            else
+                platform_cron_del vpn_director_routes || true
+                rm -f "${IFTUNNEL_CRON_MARKER:-/tmp/tunnel_director/routes_cron}"
+            fi
             log "Removed daily ipset update"
             ;;
         *)

@@ -187,11 +187,13 @@ apply that retries the rule within a minute.
 Deleting an interface takes its route along. Each apply records the interface tunnels in
 `/tmp/tunnel_director/iftunnels` (`<iface> <table>`), and the cron job `vpn_director_routes`, which
 an apply schedules while one exists - or a firmware tunnel's route on record (`TUN_DIR_ROUTES`), or
-the fuse's pairs ("The fuse"; `_routes_cron_wanted`) - runs `vpn-director.sh ensure-routes` every
-minute: an interface of either record that is UP with no default in its table
-(`vpd_routes_missing`) makes it run `apply tunnel`, and a fuse that needs a full apply
-(`guard_fuse_check`) a full apply - under the lock, or in a later minute while another command
-holds it (no config, no jq on a minute with nothing missing; nothing once `stop` has run). The interface's own init script can
+an active VPN-only direct-WAN block (`VPN_ONLY_STATE_FILE`), or the fuse's pairs ("The fuse";
+`_routes_cron_wanted`) - runs `vpn-director.sh ensure-routes` every minute: it checks VPN-only drift
+first (restoring `filter` from snapshot or reapplying `vpn-only` even while `stopped`), then when
+running checks tunnel interfaces that are UP with no default in their table (`vpd_routes_missing`,
+running `apply tunnel`) and a blown fuse (`guard_fuse_check`, running a full apply) - under the
+lock, or in a later minute while another command holds it (no config, no jq on a quiet minute). The
+interface's own init script can
 run `vpn-director.sh --unless-stopped --wait apply tunnel` after bringing it up - in the background,
 its own lock descriptors closed - to make it seconds instead of a minute.
 
@@ -522,7 +524,7 @@ changed, when they apply in full, with a WARN (`guard_layout_moved`, `guard_dire
 | `/tmp/tunnel_director/routes_cron` | Marker: the cron job of `ensure-routes` is scheduled (`IFTUNNEL_CRON_MARKER`) |
 | `/tmp/vpn-director/guards/{direct,tunnel,xray}` | The preferences the direct rule and each owner's guards last went in at, one line each: `16894`, `16895 16896`, `16897 16898` with the defaults (`GUARD_STATE_DIR`, `lib/guard.sh`) |
 | `/tmp/vpn-director/guards/fuse/<part>` | The fuse's records ("The fuse"): per part - `direct`, `tunnel.slots`, `tunnel.guards`, `xray.rule`, `xray.guards`, `pairs` - the rules the anchor stands for, as `ip rule show` prints them; `off` the rule at pref 1 that turned the fuse off |
-| `/tmp/vpn-director/fwsnap/{mangle,nat}.rules` | The snapshot of our rules the last apply left, as `iptables-restore --noflush` input, for the firmware hooks to restore after a rebuild of the firewall (`FWSNAP_DIR`, `lib/fwsnap.sh`) |
+| `/tmp/vpn-director/fwsnap/{mangle,nat,filter}.rules` | The snapshot of our rules the last apply left, as `iptables-restore --noflush` input (per-rule specs for `nat.rules`), for the firmware hooks to restore after a rebuild of the firewall (`FWSNAP_DIR`, `lib/fwsnap.sh`; `filter.rules` holds `VPD_VPN_ONLY` and survives full `stop`) |
 | `/tmp/tunnel_director/restored` | Marker: a firmware hook put the mangle rules back from the snapshot (`TUN_DIR_RESTORED`, `lib/fwsnap-restore.sh`); the next apply rebuilds, and no apply records the hash while it is there |
 
 `tunnel_apply` writes the first four, `vpn-director.sh` the cron marker (`_routes_cron_sync`, after
@@ -557,13 +559,16 @@ root's own, no symlink; any other reads as none.
 interrupted swap leaves), fills it with its rules as `iptables -S` lists them, and inserts the
 PREROUTING jumps from the top, Xray's first, the mangle INPUT accept of Xray's mark (KeeneticOS) at
 the head of INPUT and the interface tunnels' MSS rules at the head of FORWARD. `nat.rules` holds
-`-o <iface> -j MASQUERADE` for each interface tunnel whose rule is in place. A file with nothing to
-hold goes: `mangle.rules` while neither chain exists, `nat.rules` without such a rule. An apply that
-fails part-way ends before the snapshot, and the one of an earlier apply stays. `stop` removes it
-before it tears anything down, whichever component it stops, and a full stop leaves none; a
-component's stop then writes one of what keeps running (`fwsnap_save` declares only the chains that
-exist, and the stopped one is gone by then), so a rebuild after `stop xray` brings `TUN_DIR` back
-at once, and one after `stop tunnel` `XRAY_TPROXY`. A listing or a write that fails is a
+`-o <iface> -j MASQUERADE` for each interface tunnel whose rule is in place. `filter.rules` holds
+`VPD_VPN_ONLY` and its position-1 `FORWARD`/`OUTPUT` jumps when VPN-only direct-WAN blocking is
+active. A file with nothing to hold goes: `mangle.rules` while neither chain exists, `nat.rules`
+without such a rule, `filter.rules` when `VPD_VPN_ONLY` is absent. An apply that fails part-way ends
+before the snapshot, and the one of an earlier apply stays. `stop` removes `mangle.rules` and
+`nat.rules` before it tears anything down, whichever component it stops, and a full stop leaves none
+of those two while keeping `filter.rules` intact until `stop vpn-only` (or an explicit disable +
+apply) removes it; a component's stop then writes one of what keeps running (`fwsnap_save` declares
+only the chains that exist, and the stopped one is gone by then), so a rebuild after `stop xray`
+brings `TUN_DIR` back at once, and one after `stop tunnel` `XRAY_TPROXY`. A listing or a write that fails is a
 WARN, and the apply goes on without the part of an earlier apply's snapshot it cannot bring up to
 date: a failed listing of mangle removes both files, one of nat POSTROUTING `nat.rules` alone (the
 `mangle.rules` that run wrote is current), a failed write its own file. Left in place, a stale file
@@ -578,8 +583,9 @@ under umask 077, then made `0644` and renamed into place.
 
 The firmware hooks restore the snapshot, and wait for that, before they queue the apply
 (`lib/fwsnap-restore.sh`, POSIX sh, no common.sh and no lock): KeeneticOS's `netfilter.d` hook the
-table it was called for, Merlin's `firewall-start` mangle and `nat-start` nat. Nothing is restored
-once `stop` has left its marker, nor from a snapshot file root cannot trust: it has to be a regular
+table it was called for, Merlin's `firewall-start` `filter` then `mangle`, and `nat-start` `nat`.
+`mangle` and `nat` restore nothing once `stop` has left its marker (`filter` restores `VPD_VPN_ONLY`
+even while `stopped`), and nothing is restored from a snapshot file root cannot trust: it has to be a regular
 file and no symlink, it, its directory and that directory's parent root's own, the two directories
 no symlinks, and none of the three writable by group or others unless it has the sticky bit;
 otherwise a syslog line says the snapshot was not restored. The restore runs under umask 077, and

@@ -3,14 +3,14 @@
 ###################################################################################################
 # fwsnap-restore.sh - put our firewall rules back from the snapshot, ahead of the hook's apply
 # -------------------------------------------------------------------------------------------------
-# Usage: fwsnap-restore.sh mangle|nat
+# Usage: fwsnap-restore.sh mangle|nat|filter
 #
 # The firmware hooks run it with the table the firmware has just rebuilt, wait for it, then queue
 # the full apply as they did before: KeeneticOS's netfilter.d hook with its $table,
-# Asuswrt-Merlin's firewall-start with mangle and nat-start with nat. Until our rules are back the
-# guards keep the protected clients off the WAN, but an Xray client's new connections are refused
-# and a tunnel client's traffic to an excluded country goes through its tunnel (lib/fwsnap.sh). A
-# restore is a few commands; the apply takes seconds.
+# Asuswrt-Merlin's firewall-start with filter then mangle, and nat-start with nat. Until our rules
+# are back the guards keep the protected clients off the WAN, but an Xray client's new connections
+# are refused and a tunnel client's traffic to an excluded country goes through its tunnel
+# (lib/fwsnap.sh). A restore is a few commands; the apply takes seconds.
 #
 #   mangle  iptables-restore --noflush of $FWSNAP_DIR/mangle.rules, the snapshot fwsnap_save
 #           wrote: in one commit it creates each chain the snapshot declares that NDM deleted,
@@ -28,9 +28,14 @@
 #           tproxy_apply rebuilds its chain on every apply anyway.
 #   nat     each "-o <iface> -j MASQUERADE" of $FWSNAP_DIR/nat.rules that "iptables -C" does not
 #           find in nat POSTROUTING, inserted at its head.
-#   Nothing for any other table, without the table's snapshot, or once a full stop has left its
-#   marker; a full stop removes the snapshot as well. A component's stop leaves no marker, and
-#   leaves the snapshot of what keeps running.
+#   filter  iptables-restore --noflush of $FWSNAP_DIR/filter.rules (VPD_VPN_ONLY and its pos-1
+#           FORWARD/OUTPUT jumps) even when $VPD_STOPPED_FILE exists: VPN-only direct-WAN blocking
+#           survives full stop. No-op while FORWARD #1 and OUTPUT #1 equal "-j VPD_VPN_ONLY" and
+#           VPD_VPN_ONLY is non-empty; when a jump is displaced, removes the old "-j VPD_VPN_ONLY"
+#           by rule specification and inserts the pos-1 jump inside the same atomic COMMIT.
+#   Nothing for any other table, without the table's snapshot, or for mangle/nat once a full stop
+#   has left its marker; a full stop removes mangle.rules and nat.rules while keeping filter.rules.
+#   A component's stop leaves no marker, and leaves the snapshot of what keeps running.
 #
 # Root's alone: whoever can write the snapshot hands root the rules it restores. A snapshot file is
 # read only when it is a regular file, no symlink, and it, its directory and that directory's
@@ -192,9 +197,134 @@ restore_nat() {
     done < "$snap"
 }
 
-[ ! -e "$VPD_STOPPED_FILE" ] || exit 0
+# first_rule <listing> <chain> - sets first_line to the first "-A <chain> ..." line; rc 1 if none.
+first_rule() {
+    first_line=""
+    while IFS= read -r fr_line; do
+        case "$fr_line" in
+            "-A $2 "*)
+                first_line="$fr_line"
+                return 0
+                ;;
+        esac
+    done <<EOF
+$1
+EOF
+    return 1
+}
+
+# count_jumps <listing> <hook> <chain> - sets jump_count to the number of exact
+# "-A <hook> -j <chain>" lines in <listing>.
+count_jumps() {
+    jump_count=0
+    while IFS= read -r cj_line; do
+        if [ "$cj_line" = "-A $2 -j $3" ]; then
+            jump_count=$((jump_count + 1))
+        fi
+    done <<EOF
+$1
+EOF
+}
+
+# restore_filter - restore filter VPD_VPN_ONLY and position-1 FORWARD/OUTPUT jumps from
+# $FWSNAP_DIR/filter.rules even when $VPD_STOPPED_FILE exists. No-op when FORWARD rule 1 and
+# OUTPUT rule 1 already equal "-A <HOOK> -j VPD_VPN_ONLY" and VPD_VPN_ONLY is non-empty.
+restore_filter() {
+    snap="$FWSNAP_DIR/filter.rules"
+    [ -f "$snap" ] || return 0
+    trusted "$snap" || { untrusted "$snap"; return 0; }
+    type iptables-restore >/dev/null 2>&1 || return 0
+
+    chain="VPD_VPN_ONLY"
+    fwd_listing="$(iptables -t filter -S FORWARD 2>/dev/null)" || return 0
+    out_listing="$(iptables -t filter -S OUTPUT 2>/dev/null)" || return 0
+    chain_listing="$(iptables -t filter -S "$chain" 2>/dev/null)"
+    chain_rc=$?
+    if [ "$chain_rc" -ne 0 ] && [ "$chain_rc" -ne 1 ]; then
+        return 0
+    fi
+
+    fwd_ok=0
+    if first_rule "$fwd_listing" FORWARD; then
+        # Skip while _vpnonly_swap_chain is mid-cutover (renaming VPD_VPN_ONLY_NEW -> VPD_VPN_ONLY).
+        [ "$first_line" != "-A FORWARD -j ${chain}_NEW" ] || return 0
+        if [ "$first_line" = "-A FORWARD -j $chain" ]; then
+            fwd_ok=1
+        fi
+    fi
+    out_ok=0
+    if first_rule "$out_listing" OUTPUT; then
+        [ "$first_line" != "-A OUTPUT -j ${chain}_NEW" ] || return 0
+        if [ "$first_line" = "-A OUTPUT -j $chain" ]; then
+            out_ok=1
+        fi
+    fi
+    chain_ok=0
+    if [ "$chain_rc" -eq 0 ] && first_rule "$chain_listing" "$chain"; then
+        chain_ok=1
+    fi
+
+    if [ "$fwd_ok" -eq 1 ] && [ "$out_ok" -eq 1 ] && [ "$chain_ok" -eq 1 ]; then
+        return 0
+    fi
+
+    fwd_jumps=0
+    if [ "$fwd_ok" -eq 0 ]; then
+        count_jumps "$fwd_listing" FORWARD "$chain"
+        fwd_jumps=$jump_count
+    fi
+    out_jumps=0
+    if [ "$out_ok" -eq 0 ]; then
+        count_jumps "$out_listing" OUTPUT "$chain"
+        out_jumps=$jump_count
+    fi
+
+    out=""
+    while IFS= read -r line; do
+        case "$line" in
+            "-I FORWARD "*" -j $chain")
+                [ "$fwd_ok" -eq 0 ] || continue
+                while [ "$fwd_jumps" -gt 0 ]; do
+                    out="$out-D FORWARD -j $chain
+"
+                    fwd_jumps=$((fwd_jumps - 1))
+                done
+                ;;
+            "-I OUTPUT "*" -j $chain")
+                [ "$out_ok" -eq 0 ] || continue
+                while [ "$out_jumps" -gt 0 ]; do
+                    out="$out-D OUTPUT -j $chain
+"
+                    out_jumps=$((out_jumps - 1))
+                done
+                ;;
+        esac
+        out="$out$line
+"
+    done < "$snap"
+    [ -n "$out" ] || return 0
+
+    copy="$snap.$$"
+    if ! { printf '%s' "$out" > "$copy"; } 2>/dev/null; then
+        rm -f "$copy"
+        return 0
+    fi
+
+    # Atomic single-transaction replace via iptables-restore --noflush: removes any displaced
+    # -j VPD_VPN_ONLY jump(s) by rule specification (never by rule index) and inserts the pos-1
+    # jump(s) in the same kernel COMMIT. If a concurrent cutover removed a jump or holds the
+    # xtables lock, iptables-restore aborts atomically and leaves live rules untouched.
+    if iptables-restore --noflush < "$copy"; then
+        rm -f "$copy"
+        logger -t vpn-director "Restored the filter rules from the snapshot"
+    else
+        rm -f "$copy"
+    fi
+}
+
 case "${1:-}" in
-    mangle) restore_mangle ;;
-    nat) restore_nat ;;
+    mangle) [ ! -e "$VPD_STOPPED_FILE" ] || exit 0; restore_mangle ;;
+    nat)    [ ! -e "$VPD_STOPPED_FILE" ] || exit 0; restore_nat ;;
+    filter) restore_filter ;;
 esac
 exit 0

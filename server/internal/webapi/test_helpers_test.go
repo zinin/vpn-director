@@ -27,6 +27,10 @@ type mockVPN struct {
 	applyCalls              int // number of Apply() calls, to assert auto-apply
 	applyUnlessStoppedCalls int // number of ApplyUnlessStopped() calls
 	onApplyUnlessStopped    func() error
+	applyVPNOnlyCalls       int // number of ApplyVPNOnly() calls
+	applyVPNOnlyErr         error
+	vpnOnlyStatus           vpnconfig.VPNOnlyRuntimeStatus
+	vpnOnlyStatusErr        error
 	updateCalls             int // number of Update() calls
 	platform                vpnconfig.PlatformInfo
 	platformErr             error
@@ -42,6 +46,19 @@ func (m *mockVPN) ApplyUnlessStopped() error {
 		return m.onApplyUnlessStopped()
 	}
 	return m.err
+}
+func (m *mockVPN) ApplyVPNOnly() error {
+	m.applyVPNOnlyCalls++
+	if m.applyVPNOnlyErr != nil {
+		return m.applyVPNOnlyErr
+	}
+	return m.err
+}
+func (m *mockVPN) VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error) {
+	if m.vpnOnlyStatusErr != nil {
+		return vpnconfig.VPNOnlyRuntimeStatus{}, m.vpnOnlyStatusErr
+	}
+	return m.vpnOnlyStatus, m.err
 }
 func (m *mockVPN) Restart() error     { return m.err }
 func (m *mockVPN) RestartXray() error { return m.err }

@@ -145,10 +145,20 @@ case "$cmd" in
                     "$file" > "$file.tmp" && mv "$file.tmp" "$file"
                 ;;
             -D)
-                grep -qxF -- "$line" "$file" 2>/dev/null ||
-                    die "Bad rule (does a matching rule exist in that chain?)."
-                awk -v l="$line" '!done && $0 == l { done = 1; next } { print }' \
-                    "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+                if [[ $# -eq 1 && ${1:-} =~ ^[0-9]+$ ]]; then
+                    del_pos=$((10#$1))
+                    n=0
+                    [[ ! -f $file ]] || n=$(wc -l < "$file")
+                    (( del_pos >= 1 && del_pos <= n )) ||
+                        die "Index of deletion too big."
+                    awk -v p="$del_pos" 'NR != p { print }' \
+                        "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+                else
+                    grep -qxF -- "$line" "$file" 2>/dev/null ||
+                        die "Bad rule (does a matching rule exist in that chain?)."
+                    awk -v l="$line" '!done && $0 == l { done = 1; next } { print }' \
+                        "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+                fi
                 ;;
             -C)
                 grep -qxF -- "$line" "$file" 2>/dev/null || exit 1

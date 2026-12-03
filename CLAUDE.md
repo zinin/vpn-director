@@ -14,19 +14,22 @@ curl -fsSL https://raw.githubusercontent.com/zinin/vpn-director/master/install.s
 # VPN Director CLI
 /opt/vpn-director/vpn-director.sh status              # Show all status
 /opt/vpn-director/vpn-director.sh apply               # Apply configuration
-/opt/vpn-director/vpn-director.sh stop                # Stop Xray/routing; fence automation, leave daemons running
+/opt/vpn-director/vpn-director.sh stop                # Stop Xray/routing; fence automation, leave daemons & vpn-only block running
 /opt/vpn-director/vpn-director.sh restart             # Restart Xray, rebuild all in place without a stop
 /opt/vpn-director/vpn-director.sh update              # Update ipsets + reapply; --force also accepts a list that shrank
 /opt/vpn-director/vpn-director.sh update --accept CC=FP  # Take the refused file of CC the bot asked about (its button runs this; FP: pending[].fingerprint in freshness.json)
 /opt/vpn-director/vpn-director.sh platform            # Platform facts as JSON (tunnels, WAN, password file)
 /opt/vpn-director/vpn-director.sh cron install        # Schedule the daily update (S99 does this)
-/opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route a tunnel lost, or the fuse a WAN event blew (its cron job runs it every minute)
+/opt/vpn-director/vpn-director.sh ensure-routes       # Put back a route a tunnel lost, the fuse a WAN event blew, or drifted vpn-only rules (cron, every minute)
 /opt/vpn-director/vpn-director.sh hooks               # Merlin: our line into each of the five /jffs/scripts hooks, the rest kept (install and update run it)
 /opt/vpn-director/vpn-director.sh --wait apply        # Queue for a running instance (120 s) instead of skipping
 /opt/vpn-director/vpn-director.sh --unless-stopped apply  # Skip once "stop" has run (watchd's subscription watch)
 
 # Component-specific commands
 /opt/vpn-director/vpn-director.sh status tunnel       # Tunnel Director status only
+/opt/vpn-director/vpn-director.sh status vpn-only     # VPN-only direct-WAN block status (--json for live kernel JSON)
+/opt/vpn-director/vpn-director.sh apply vpn-only      # Apply VPN-only direct-WAN block alone (leaves stopped marker intact)
+/opt/vpn-director/vpn-director.sh stop vpn-only       # Config-independent teardown of VPN-only direct-WAN block
 /opt/vpn-director/vpn-director.sh restart xray        # Restart the Xray process, TPROXY applied again in place
 /opt/vpn-director/vpn-director.sh restart xray-process  # Restart the Xray process, TPROXY rules kept
 
@@ -71,9 +74,11 @@ cd server && go run ./cmd/watchd --dev
 | `router/opt/vpn-director/lib/ipset.sh` | IPSet module: ensure, update, status |
 | `router/opt/vpn-director/lib/tunnel.sh` | Tunnel Director module: apply, stop, status |
 | `router/opt/vpn-director/lib/tproxy.sh` | Xray TPROXY module: apply, stop, status |
+| `router/opt/vpn-director/lib/vpnonly.sh` | VPN-Only Services direct-WAN IPv4 block (`filter` `VPD_VPN_ONLY` + guarded `proto 199` `table main` routes): apply, config-independent stop, drift check, status |
+| `router/opt/vpn-director/lib/vpnonly-services.json` | Static VPN-only service catalog (single source of truth; Go parity tested in `server/internal/vpnconfig/vpnonly.go`) |
 | `router/opt/vpn-director/lib/guard.sh` | ip rule guards by source and LAN interface (16895-16898) and the direct rule (`fwmark 0x200/0x200 lookup main`, 16894): what keeps protected clients off the WAN while a firmware rebuild has taken our chains away; the fuse at pref 0 and its anchor at pref 1: what refuses them while a WAN event on Merlin has flushed the ip rules |
-| `router/opt/vpn-director/lib/fwsnap.sh` | Snapshot of our mangle and nat rules after every apply (`/tmp/vpn-director/fwsnap/`), removed by a full `stop`; a component's stop leaves one of what keeps running |
-| `router/opt/vpn-director/lib/fwsnap-restore.sh` | POSIX sh the firmware hooks run before their apply: puts the snapshot back (`iptables-restore --noflush`) unless the table still holds our rules |
+| `router/opt/vpn-director/lib/fwsnap.sh` | Snapshot of our mangle, nat, and filter (`VPD_VPN_ONLY`) rules after every apply (`/tmp/vpn-director/fwsnap/`); full `stop` removes `mangle.rules` and `nat.rules` while keeping `filter.rules` until `stop vpn-only` |
+| `router/opt/vpn-director/lib/fwsnap-restore.sh` | POSIX sh the firmware hooks run before their apply: puts the snapshot back (`iptables-restore --noflush`) unless the table still holds our rules; `filter` restores even while stopped |
 | `router/opt/vpn-director/lib/xrayconf.sh` | Xray config.json from a server's stored outbound (legacy VLESS records built), `xray run -test` before it replaces the live one |
 | `router/opt/vpn-director/lib/subscription.sh` | Subscription decoder: share links (vless, vmess, trojan, ss, hysteria2), base64 or plain, and Xray JSON, into servers with a ready outbound |
 | `testdata/subscription/` | Cases both subscription decoders (shell and Go) must decode alike |
@@ -95,7 +100,8 @@ cd server && go run ./cmd/watchd --dev
 | `server/internal/monitor/` | Endpoint checks, `vpn-director-probe`, schedule, WAN guard and fresh failover evidence |
 | `server/internal/subwatch/` | Watchd's SOCKS probe, subscription walk, failover, preferred return, pending restore, periodic subscription refresh, and the keeper that holds Xray on a working server |
 | `server/internal/watchcompat/` | Read-only capability gate for installed and running bot executables |
-| `server/internal/notifications/` | Watchd's durable events, per-chat delivery progress, subscription-health and country-list transitions |
+| `server/internal/notifications/` | Watchd's durable events, per-chat delivery progress, subscription-health, country-list and VPN-only drift transitions |
+| `server/internal/vpnonlydrift/` | Read-only daily ARIN RDAP + RIPEstat IPv4 prefix drift checker for enabled VPN-only services (`watchd`) |
 | `server/internal/countrylists/` | The country lists' verdict (`<data_dir>/ipsets/freshness.json`, written by `update`): its contract, and watchd's rule that a week without one means the daily update is not running; `pending`, the refused files waiting for the owner, which the bot reads |
 | `server/internal/listasks/` | The bot's question about a country list the size check refused, once per file and chat; its button (`handler/lists.go`) runs `update --accept` |
 | `server/internal/watchdapi/` | Unix IPC: independent monitor/watch status, recipient sync, pending events and ack |
@@ -159,6 +165,8 @@ shutdown, durable notification and recovery contracts.
   fills the tunnel's own table (2000+idx, never the firmware's `ovpncN`/`wgcN`); without it the
   peer of a point-to-point address, else the subnet's first host.
 
+**VPN-Only Services**: Opt-in direct-WAN IPv4 block (`vpn_only.services`, e.g. `["anthropic"]`) backed by the static catalog `lib/vpnonly-services.json` (zero network calls in `apply`/`update`/hooks; daily read-only drift alerts in `watchd`). Blocks direct ISP WAN IPv4 egress from all LAN devices and the router itself via Layer 1 (`ipset VPD_VPN_ONLY` + `filter FORWARD`/`OUTPUT` pos 1 `VPD_VPN_ONLY` chain, snapshotted in `fwsnap/filter.rules`) and Layer 2 (guarded `ip route add prohibit ... proto 199 table main`, bounded by optional `advanced.vpn_only.route_max`, default `64`, `0` disables Layer 2). Persists across `vpn-director.sh stop`, `S99vpn-director stop`/`restart`, and firmware firewall rebuilds; disarmed only by an explicit disable (`"vpn_only": {"services": []}` + apply) or config-independent `vpn-director.sh stop vpn-only` — a missing `.vpn_only` key while `/tmp/vpn-director/vpn_only.state` is active preserves live enforcement with a `WARN` to protect against older daemons dropping the key. IPv4 only; warns when router IPv6 is enabled. See `packet-flow.md`, `webui.md`, `telegram-bot.md`, and `watchd.md`.
+
 **IPSet Types**: Country sets — 2-letter ISO codes from multi-source download
 
 **IPSet Sources** (priority order; `ipset-builder.md` has the checks and the verdict):
@@ -171,7 +179,7 @@ shutdown, durable notification and recovery contracts.
 
 | Path | Purpose |
 |------|---------|
-| `/opt/vpn-director/vpn-director.json` | Unified config (Xray + Tunnel Director) |
+| `/opt/vpn-director/vpn-director.json` | Unified config (Xray + Tunnel Director + VPN-Only Services) |
 | `/opt/etc/xray/config.json` | Xray server configuration |
 | `/opt/vpn-director/telegram-bot.json` | Telegram bot config (token, allowed users) |
 | `/opt/vpn-director/certs/server.{crt,key}` | Self-signed TLS certificate for the Web UI |

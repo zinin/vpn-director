@@ -86,6 +86,20 @@ write_subscriptions() {
     assert_output '[["192.168.50.30"],["203.0.113.7"]]'
 }
 
+@test "step_generate_configs: preserves existing vpn_only section untouched" {
+    load_wizard
+    write_daemon_config
+    jq '.vpn_only = {"services": ["anthropic"]}' \
+        "$VPD_DIR/vpn-director.json" > "$VPD_DIR/vpn-director.json.new"
+    mv "$VPD_DIR/vpn-director.json.new" "$VPD_DIR/vpn-director.json"
+
+    run step_generate_configs
+
+    assert_success
+    run jq -c '.vpn_only' "$VPD_DIR/vpn-director.json"
+    assert_output '{"services":["anthropic"]}'
+}
+
 @test "step_generate_configs: still overwrites the fields the wizard owns" {
     load_wizard
     write_daemon_config

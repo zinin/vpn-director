@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unicode"
 
 	"github.com/zinin/vpn-director/server/internal/watchdapi"
 )
@@ -34,6 +35,9 @@ type savedState struct {
 	// CountryLists is optional: a file an earlier version saved has none, and the state is
 	// unknown until the first observation.
 	CountryLists *countryListsRecord `json:"country_lists,omitempty"`
+	// VPNOnlyDrift is optional: a file an earlier version saved has none, and no drift is
+	// recorded until observed.
+	VPNOnlyDrift map[string]string `json:"vpn_only_drift,omitempty"`
 }
 
 func decodeSubscriptionHealth(raw json.RawMessage) (available, known bool) {
@@ -109,6 +113,12 @@ func (s *Store) restore() error {
 		stale := state.CountryLists.Stale
 		s.countryLists = &stale
 	}
+	if state.VPNOnlyDrift != nil {
+		s.vpnOnlyDrift = make(map[string]string, len(state.VPNOnlyDrift))
+		for id, val := range state.VPNOnlyDrift {
+			s.vpnOnlyDrift[id] = val
+		}
+	}
 	s.savedRevision = s.revision
 	if state.Sequence != s.sequence || info.Mode().Perm() != 0600 {
 		s.revision++
@@ -165,7 +175,21 @@ func validSavedState(state savedState) bool {
 			}
 		}
 	}
+	for id, val := range state.VPNOnlyDrift {
+		if id == "" || val == "" || hasControlChar(id) || hasControlChar(val) {
+			return false
+		}
+	}
 	return true
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) Flush() error {
@@ -273,6 +297,12 @@ func (s *Store) snapshotLocked() savedState {
 	}
 	if s.countryLists != nil {
 		state.CountryLists = &countryListsRecord{Stale: *s.countryLists}
+	}
+	if len(s.vpnOnlyDrift) > 0 {
+		state.VPNOnlyDrift = make(map[string]string, len(s.vpnOnlyDrift))
+		for id, val := range s.vpnOnlyDrift {
+			state.VPNOnlyDrift[id] = val
+		}
 	}
 	return state
 }

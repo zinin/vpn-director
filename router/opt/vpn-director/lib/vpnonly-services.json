@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "services": [
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "description": "Official Anthropic IPv4 subnets (AS399358 / ARIN AP-2440)",
+      "asn": "AS399358",
+      "arin_org": "AP-2440",
+      "cidrs": [
+        "153.61.0.0/16",
+        "160.79.104.0/21",
+        "216.73.216.0/22"
+      ]
+    }
+  ]
+}

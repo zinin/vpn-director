@@ -73,3 +73,110 @@ load '../test_helper'
     refute_line --partial 'from 192.168.1.3'
     assert_line $'0:\tfrom 192.168.1.8 iif br0 goto 1'
 }
+
+@test "ip mock: multiple prohibit routes coexist, filter by proto, and delete independently" {
+    load_common
+    ip -4 route add prohibit 153.61.0.0/16 proto 199 table main
+    ip -4 route add prohibit 160.79.104.0/21 proto 199 table main
+    ip -4 route add 192.168.50.0/24 dev br0 proto kernel scope link table main
+
+    # Unfiltered show keeps "proto 199" in the printed route.
+    run ip -4 route show table main
+    assert_success
+    assert_line "prohibit 153.61.0.0/16 proto 199"
+    assert_line "prohibit 160.79.104.0/21 proto 199"
+
+    # Filtered show omits the matched selector pair, as real iproute2 does.
+    run ip -4 route show table main proto 199
+    assert_success
+    assert_line "prohibit 153.61.0.0/16"
+    assert_line "prohibit 160.79.104.0/21"
+    refute_output --partial "proto 199"
+    [ "${#lines[@]}" -eq 2 ]
+
+    # Stripping a middle selector preserves clean single-space separation.
+    run ip -4 route show table main dev br0
+    assert_success
+    assert_output "192.168.50.0/24 proto kernel scope link"
+
+    ip -4 route del prohibit 153.61.0.0/16 proto 199 table main
+
+    run ip -4 route show table main proto 199
+    assert_success
+    assert_output "prohibit 160.79.104.0/21"
+
+    # Deleting with proto 199 leaves a foreign prohibit route with a different proto intact.
+    ip -4 route add prohibit 216.73.216.0/22 proto static table main
+    ip -4 route del prohibit 216.73.216.0/22 proto 199 table main
+    run ip -4 route show table main
+    assert_success
+    assert_line "prohibit 160.79.104.0/21 proto 199"
+    assert_line "prohibit 216.73.216.0/22 proto static"
+}
+
+@test "ip mock: route show table <T> default returns explicit route or main fallback" {
+    load_common
+    ip -4 route add prohibit 153.61.0.0/16 proto 199 table main
+
+    # No explicit default route in main: falls back to BATS_IP_DEFAULT_ROUTE4.
+    run ip -4 route show table main default
+    assert_success
+    assert_output "default via 192.168.100.1 dev eth2.4  metric 1000"
+
+    BATS_IP_DEFAULT_ROUTE4="default dev wgc1" run ip -4 route show table main default
+    assert_success
+    assert_output "default dev wgc1"
+
+    BATS_IP_DEFAULT_ROUTE4="" run ip -4 route show table main default
+    assert_success
+    refute_output
+
+    # Non-main table with no default route stays empty (no main fallback).
+    run ip -4 route show table ovpnc1 default
+    assert_success
+    refute_output
+
+    # Explicit default route stored in ROUTES_FILE wins over fallback.
+    ip -4 route add default via 10.8.0.1 dev tun11 table main
+    run ip -4 route show table main default
+    assert_success
+    assert_output "default via 10.8.0.1 dev tun11"
+
+    ip -4 route add default via 10.9.0.1 dev tun12 table ovpnc1
+    run ip -4 route show table ovpnc1 default
+    assert_success
+    assert_output "default via 10.9.0.1 dev tun12"
+}
+
+@test "ip mock: route flush proto <N> table <T> leaves non-matching routes intact" {
+    load_common
+    ip -4 route add default via 10.8.0.1 dev tun11 table ovpnc1
+    ip -4 route add 10.8.0.0/24 dev tun11 proto kernel scope link table ovpnc1
+    ip -4 route add prohibit 153.61.0.0/16 proto 199 table ovpnc1
+    ip -4 route add prohibit 160.79.104.0/21 proto 199 table ovpnc1
+    ip -4 route add prohibit 153.61.0.0/16 proto 199 table main
+
+    ip route flush proto 199 table ovpnc1
+
+    run ip -4 route show table ovpnc1
+    assert_success
+    assert_line "default via 10.8.0.1 dev tun11"
+    assert_line "10.8.0.0/24 dev tun11 proto kernel scope link"
+    refute_line --partial "proto 199"
+    [ "${#lines[@]}" -eq 2 ]
+
+    # main table untouched by flushing ovpnc1
+    run ip -4 route show table main proto 199
+    assert_success
+    assert_output "prohibit 153.61.0.0/16"
+    run ip -4 route show table main
+    assert_success
+    assert_line "prohibit 153.61.0.0/16 proto 199"
+
+    # Reversed argument order: flush table <T> proto <N>
+    ip -4 route add 192.168.50.0/24 dev br0 proto kernel scope link table main
+    ip -4 route flush table main proto 199
+    run ip -4 route show table main
+    assert_success
+    assert_output "192.168.50.0/24 dev br0 proto kernel scope link"
+}

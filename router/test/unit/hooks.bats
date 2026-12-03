@@ -19,6 +19,7 @@ setup_hook_env() {
     cat > "$BATS_TEST_TMPDIR/fakes.sh" <<EOF
 nohup() { echo "\$*" >> "$BATS_TEST_TMPDIR/nohup.log"; }
 logger() { echo "logger \$*" >> "$BATS_TEST_TMPDIR/logger.log"; }
+ip() { echo "ip \$*" >> "$BATS_TEST_TMPDIR/ip.log"; }
 EOF
     printf '#!/bin/bash\n' > "$BATS_TEST_TMPDIR/vpn-director.sh"
     chmod +x "$BATS_TEST_TMPDIR/vpn-director.sh"
@@ -97,6 +98,14 @@ $VPD_SCRIPT --wait apply"
     wait_for_apply
     run cat "$BATS_TEST_TMPDIR/nohup.log"
     assert_output "restore nat
+$VPD_SCRIPT --wait apply"
+
+    rm -f "$BATS_TEST_TMPDIR/nohup.log"
+    type=iptables table=filter run_hook "$HOOKS/netfilter.d/50-vpn-director.sh" start
+    assert_success
+    wait_for_apply
+    run cat "$BATS_TEST_TMPDIR/nohup.log"
+    assert_output "restore filter
 $VPD_SCRIPT --wait apply"
 }
 
@@ -235,15 +244,15 @@ assert_no_merlin_apply() {
     assert_line "--wait apply"
 }
 
-# The firewall start has emptied every mangle chain. The restore refills ours
-# from the last apply's snapshot first: the apply after it takes seconds.
-@test "firewall-start: restores mangle, then queues the apply" {
+# The firewall start has emptied filter and mangle chains. The restore refills
+# filter first (closing VPN-only direct-WAN egress), then mangle, before queuing apply.
+@test "firewall-start: restores filter before mangle, then queues the apply" {
     setup_merlin_hook_env
     run_hook "$MERLIN_HOOKS/firewall-start" eth0 3>&-
     assert_success
     wait_for_merlin_applies 1
     run cat "$BATS_TEST_TMPDIR/apply.log"
-    assert_output $'restore mangle\n--wait apply'
+    assert_output $'restore filter\nrestore mangle\n--wait apply'
 }
 
 @test "wan-event: re-applies when a WAN connection comes up, queued behind a running apply" {
@@ -291,7 +300,7 @@ assert_no_merlin_apply() {
     run_hook "$MERLIN_HOOKS/firewall-start" eth0 3>&-
     assert_success
     run cat "$BATS_TEST_TMPDIR/apply.log"
-    assert_output "restore mangle"
+    assert_output $'restore filter\nrestore mangle'
     wait_for_merlin_applies 1
 
     rm -f "$BATS_TEST_TMPDIR/apply.log"
@@ -529,6 +538,49 @@ EOF
     run_hook "$MERLIN_HOOKS/wgclient-start" 1 3>&-
     assert_success
     wait_for_merlin_line "--unless-stopped --wait apply"
+}
+
+@test "openvpn-event: client route-up flushes proto 199 routes from ovpncN table" {
+    setup_merlin_hook_env
+    export script_type=route-up
+    run_hook "$MERLIN_HOOKS/openvpn-event" tun11 1500 1553 10.8.0.6 10.8.0.5 init 3>&-
+    assert_success
+    wait_for_merlin_line "--unless-stopped --wait apply"
+    run cat "$BATS_TEST_TMPDIR/ip.log"
+    assert_output "ip route flush proto 199 table ovpnc1"
+
+    rm -f "$BATS_TEST_TMPDIR/ip.log" "$BATS_TEST_TMPDIR/apply.log"
+    run_hook "$MERLIN_HOOKS/openvpn-event" tun15 1500 1553 10.8.0.6 10.8.0.5 init 3>&-
+    assert_success
+    wait_for_merlin_line "--unless-stopped --wait apply"
+    run cat "$BATS_TEST_TMPDIR/ip.log"
+    assert_output "ip route flush proto 199 table ovpnc5"
+
+    # Non-client or non-route-up events must not flush any table.
+    rm -f "$BATS_TEST_TMPDIR/ip.log"
+    export script_type=route-pre-down
+    run_hook "$MERLIN_HOOKS/openvpn-event" tun11 1500 1553 10.8.0.6 10.8.0.5 init 3>&-
+    assert_success
+    export script_type=route-up
+    run_hook "$MERLIN_HOOKS/openvpn-event" tun21 1500 1553 10.8.0.1 10.8.0.2 init 3>&-
+    assert_success
+    [ ! -e "$BATS_TEST_TMPDIR/ip.log" ]
+}
+
+@test "wgclient-start: flushes proto 199 routes from wgcN table" {
+    setup_merlin_hook_env
+    run_hook "$MERLIN_HOOKS/wgclient-start" 1 3>&-
+    assert_success
+    wait_for_merlin_line "--unless-stopped --wait apply"
+    run cat "$BATS_TEST_TMPDIR/ip.log"
+    assert_output "ip route flush proto 199 table wgc1"
+
+    rm -f "$BATS_TEST_TMPDIR/ip.log" "$BATS_TEST_TMPDIR/apply.log"
+    run_hook "$MERLIN_HOOKS/wgclient-start" 2 3>&-
+    assert_success
+    wait_for_merlin_line "--unless-stopped --wait apply"
+    run cat "$BATS_TEST_TMPDIR/ip.log"
+    assert_output "ip route flush proto 199 table wgc2"
 }
 
 # The fuse's anchor is checked once more a few seconds after an apply a firmware hook queued: the

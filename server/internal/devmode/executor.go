@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/zinin/vpn-director/server/internal/service"
@@ -79,7 +80,12 @@ func (e *Executor) isSafe(baseName string) bool {
 // mockVPNDirector returns mock responses for vpn-director.sh commands
 func (e *Executor) mockVPNDirector(args ...string) (*shell.Result, error) {
 	// Options such as --wait precede the command; the mock ignores them.
+	// Remember --json in case a caller placed it before the command.
+	hasJSON := false
 	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+		if args[0] == "--json" {
+			hasJSON = true
+		}
 		args = args[1:]
 	}
 
@@ -96,6 +102,12 @@ func (e *Executor) mockVPNDirector(args ...string) (*shell.Result, error) {
 
 	switch cmd {
 	case "status":
+		if len(args) >= 2 && args[1] == "vpn-only" && (hasJSON || slices.Contains(args[2:], "--json")) {
+			return &shell.Result{
+				Output:   `{"active":false,"services":[],"prefixes":[],"layer1_ok":false,"layer2_active":false,"layer2_routes":0,"ipv6_enabled":false,"last_error":""}` + "\n",
+				ExitCode: 0,
+			}, nil
+		}
 		return &shell.Result{
 			Output:   "[DEV MODE] VPN Director Status\n  Xray: running (mock)\n  Tunnel Director: running (mock)",
 			ExitCode: 0,

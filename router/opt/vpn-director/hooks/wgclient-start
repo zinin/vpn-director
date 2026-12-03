@@ -16,6 +16,11 @@ PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
 VPD_SCRIPT="${VPD_SCRIPT:-/opt/vpn-director/vpn-director.sh}"
 
 if [ -x "$VPD_SCRIPT" ]; then
+    # Flush any VPN-only prohibit routes (proto 199) the firmware copied from table main
+    # into wgcN so non-Tunnel-Director WireGuard clients can still reach VPN-only services.
+    case "${1:-}" in
+        [1-9]|[1-9][0-9]) ip route flush proto 199 table "wgc$1" 2>/dev/null || true ;;
+    esac
     # The apply waits for the shell running the shared hook - VPD_HOOK_SHELL,
     # which our line there passes - a minute at most, as the other hooks do.
     # VPD_FUSE_RECHECK: the apply checks the fuse's anchor once more after its

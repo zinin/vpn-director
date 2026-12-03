@@ -279,3 +279,102 @@ load 'test_helper'
     load_config
     [ -z "$TUN_DIR_INTERFACES" ]
 }
+
+# ============================================================================
+# config.sh: vpn_only
+# ============================================================================
+
+@test "config.sh: VPN_ONLY_* defaults when vpn_only is absent" {
+    load_config
+    [ "$VPN_ONLY_CONFIG_PRESENT" = "0" ]
+    [ -z "$VPN_ONLY_SERVICES" ]
+    [ -z "$VPN_ONLY_ROUTE_MAX" ]
+}
+
+@test "config.sh: VPN_ONLY_CONFIG_PRESENT=1 and empty services when vpn_only.services is []" {
+    local tmp_cfg="$BATS_TEST_TMPDIR/vpn-director-vpnonly-empty.json"
+    jq '.vpn_only = {"services": []}' "$TEST_ROOT/fixtures/vpn-director.json" > "$tmp_cfg"
+    export VPD_CONFIG_FILE="$tmp_cfg"
+    source "$LIB_DIR/config.sh"
+    [ "$VPN_ONLY_CONFIG_PRESENT" = "1" ]
+    [ -z "$VPN_ONLY_SERVICES" ]
+}
+
+@test "config.sh: loads enabled vpn_only.services into VPN_ONLY_SERVICES" {
+    local tmp_cfg="$BATS_TEST_TMPDIR/vpn-director-vpnonly-on.json"
+    jq '.vpn_only = {"services": ["anthropic"]}' "$TEST_ROOT/fixtures/vpn-director.json" > "$tmp_cfg"
+    export VPD_CONFIG_FILE="$tmp_cfg"
+    source "$LIB_DIR/config.sh"
+    [ "$VPN_ONLY_CONFIG_PRESENT" = "1" ]
+    [ "$VPN_ONLY_SERVICES" = "anthropic" ]
+}
+
+@test "config.sh: vpn_only.services lowercases and sanitizes whitespace/control chars" {
+    local tmp_cfg="$BATS_TEST_TMPDIR/vpn-director-vpnonly-ws.json"
+    jq '.vpn_only = {"services": ["Anthropic", "Foo Bar", "Tab\tx", "", 42]}' \
+        "$TEST_ROOT/fixtures/vpn-director.json" > "$tmp_cfg"
+    export VPD_CONFIG_FILE="$tmp_cfg"
+    source "$LIB_DIR/config.sh"
+    [ "$VPN_ONLY_CONFIG_PRESENT" = "1" ]
+    [ "$VPN_ONLY_SERVICES" = 'anthropic foo?bar tab?x ""' ]
+}
+
+@test "config.sh: malformed vpn_only shape sets VPN_ONLY_CONFIG_PRESENT=0 without aborting" {
+    local shape tmp_cfg
+    for shape in '"oops"' '{}' '{"services": "anthropic"}' '[]'; do
+        tmp_cfg="$BATS_TEST_TMPDIR/vpn-director-vpnonly-bad.json"
+        jq --argjson v "$shape" '.vpn_only = $v' "$TEST_ROOT/fixtures/vpn-director.json" > "$tmp_cfg"
+        run bash -c '
+            set -euo pipefail
+            export VPD_CONFIG_FILE="$1"
+            source "$2"
+            printf "%s|%s|%s\n" "$VPN_ONLY_CONFIG_PRESENT" "$VPN_ONLY_SERVICES" "$TUN_DIR_CHAIN"
+        ' _ "$tmp_cfg" "$LIB_DIR/config.sh"
+        assert_success
+        assert_output "0||TUN_DIR"
+    done
+}
+
+@test "config.sh: VPN_ONLY_ROUTE_MAX preserves explicit 0 and other raw values" {
+    local tmp_cfg="$BATS_TEST_TMPDIR/vpn-director-vpnonly-rmax.json"
+    jq '.advanced.vpn_only = {"route_max": 0}' "$TEST_ROOT/fixtures/vpn-director.json" > "$tmp_cfg"
+    export VPD_CONFIG_FILE="$tmp_cfg"
+    source "$LIB_DIR/config.sh"
+    [ "$VPN_ONLY_ROUTE_MAX" = "0" ]
+
+    local val expected
+    for val in 64 false '"bad"'; do
+        expected="${val//\"/}"
+        jq --argjson v "$val" '.advanced.vpn_only = {"route_max": $v}' \
+            "$TEST_ROOT/fixtures/vpn-director.json" > "$tmp_cfg"
+        run bash -c '
+            set -euo pipefail
+            export VPD_CONFIG_FILE="$1"
+            source "$2"
+            printf "%s\n" "$VPN_ONLY_ROUTE_MAX"
+        ' _ "$tmp_cfg" "$LIB_DIR/config.sh"
+        assert_success
+        assert_output "$expected"
+    done
+}
+
+@test "config.sh: VPN_ONLY_* variables are readonly" {
+    local var
+    for var in VPN_ONLY_CONFIG_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTE_MAX; do
+        run bash -c '
+            set -euo pipefail
+            export VPD_CONFIG_FILE="$1"
+            source "$2"
+            eval "$3=mutated"
+        ' _ "$TEST_ROOT/fixtures/vpn-director.json" "$LIB_DIR/config.sh" "$var"
+        assert_failure
+    done
+}
+
+@test "vpnonly-services.json: ships valid static Anthropic catalog" {
+    local catalog="$LIB_DIR/vpnonly-services.json"
+    [ -f "$catalog" ]
+    run jq -c '{version, services}' "$catalog"
+    assert_success
+    assert_output '{"version":1,"services":[{"id":"anthropic","name":"Anthropic","description":"Official Anthropic IPv4 subnets (AS399358 / ARIN AP-2440)","asn":"AS399358","arin_org":"AP-2440","cidrs":["153.61.0.0/16","160.79.104.0/21","216.73.216.0/22"]}]}'
+}

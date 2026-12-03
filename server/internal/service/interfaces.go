@@ -63,6 +63,12 @@ type VPNDirector interface {
 	Status() (string, error)
 	Apply() error
 	ApplyUnlessStopped() error
+	// ApplyVPNOnly applies only the VPN-only direct-WAN block rules
+	// (vpn-director.sh --wait apply vpn-only) without touching Xray or Tunnel Director.
+	ApplyVPNOnly() error
+	// VPNOnlyStatus runs `vpn-director.sh status vpn-only --json` and decodes
+	// live kernel enforcement state.
+	VPNOnlyStatus() (vpnconfig.VPNOnlyRuntimeStatus, error)
 	Restart() error
 	RestartXray() error
 	Stop() error
