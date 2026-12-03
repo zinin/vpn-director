@@ -61,6 +61,7 @@ pub struct Strings {
     pub error_unexpected_server: &'static str,
     pub error_http_prefix: &'static str,
     pub error_no_router: &'static str,
+    pub error_router_changed: &'static str,
 }
 
 static RU: Strings = Strings {
@@ -108,6 +109,7 @@ static RU: Strings = Strings {
     error_unexpected_server: "По этому адресу отвечает не VPN Director",
     error_http_prefix: "Роутер вернул ошибку",
     error_no_router: "Адрес роутера не задан, и шлюз по умолчанию не найден",
+    error_router_changed: "Адрес роутера изменился — откройте меню ещё раз",
 };
 
 static EN: Strings = Strings {
@@ -155,6 +157,7 @@ static EN: Strings = Strings {
     error_unexpected_server: "The router address does not answer as VPN Director",
     error_http_prefix: "The router returned an error",
     error_no_router: "No router address is set and no default gateway was found",
+    error_router_changed: "The router address has changed; open the menu again",
 };
 
 pub fn resolve_lang(pref: LanguagePref, os_lang: Lang) -> Lang {
@@ -232,6 +235,7 @@ mod tests {
                 error_unexpected_server,
                 error_http_prefix,
                 error_no_router,
+                error_router_changed,
             } = *s;
             vec![
                 ("app_title", app_title, false),
@@ -282,6 +286,7 @@ mod tests {
                 ("error_unexpected_server", error_unexpected_server, true),
                 ("error_http_prefix", error_http_prefix, true),
                 ("error_no_router", error_no_router, true),
+                ("error_router_changed", error_router_changed, true),
             ]
         }
 

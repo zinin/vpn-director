@@ -69,12 +69,24 @@ impl Backend for HttpBackend {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCommand {
-    Poll { force_refresh: bool },
-    Pause,
-    Resume,
-    SetRoute(String),
+    Poll {
+        force_refresh: bool,
+    },
+    Pause {
+        expected_authority: Option<String>,
+    },
+    Resume {
+        expected_authority: Option<String>,
+    },
+    SetRoute {
+        route: String,
+        expected_authority: Option<String>,
+    },
     SetRouterAddr(String),
-    TrustCert { host: String, sha256: String },
+    TrustCert {
+        host: String,
+        sha256: String,
+    },
     SetLanguage(LanguagePref),
     Shutdown,
 }
@@ -88,6 +100,7 @@ pub enum WorkerEvent {
 #[derive(Debug, Clone)]
 pub struct WorkerSnapshot {
     pub state: AppState,
+    pub state_authority: Option<String>,
     pub menu: MenuModel,
     pub busy: bool,
     pub lang: Lang,
@@ -119,6 +132,7 @@ struct WorkerRuntime<B: Backend> {
     cfg: WorkerConfig,
     user: UserConfig,
     state: AppState,
+    state_authority: Option<String>,
     snapshot: Arc<Mutex<WorkerSnapshot>>,
     busy: Arc<AtomicBool>,
     last_updated: Option<Instant>,
@@ -166,6 +180,7 @@ impl<B: Backend> WorkerRuntime<B> {
 
         let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         snap.state = self.state.clone();
+        snap.state_authority = self.state_authority.clone();
         snap.menu = menu;
         snap.busy = busy;
         snap.lang = lang;
@@ -210,6 +225,7 @@ impl<B: Backend> WorkerRuntime<B> {
             self.state = AppState::Offline {
                 message: "No router address or default gateway found".into(),
             };
+            self.state_authority = None;
             self.last_updated = Some(Instant::now());
             let busy = if clear_busy {
                 self.busy.store(false, Ordering::Release);
@@ -251,6 +267,7 @@ impl<B: Backend> WorkerRuntime<B> {
         };
 
         self.state = derive_state(mapped, &authority);
+        self.state_authority = Some(authority);
         self.last_updated = Some(Instant::now());
         let busy = if clear_busy {
             self.busy.store(false, Ordering::Release);
@@ -261,7 +278,7 @@ impl<B: Backend> WorkerRuntime<B> {
         self.publish_snapshot(&machine, gw, busy);
     }
 
-    fn run_mutation<F>(&mut self, action_name: &str, f: F)
+    fn run_mutation<F>(&mut self, action_name: &str, expected_authority: Option<&str>, f: F)
     where
         F: FnOnce(&B, &RouterTarget, Option<&str>) -> Result<(), ApiError>,
     {
@@ -284,6 +301,23 @@ impl<B: Backend> WorkerRuntime<B> {
             ));
             return;
         };
+
+        let current_authority = target.authority();
+        let authority_matches =
+            expected_authority.is_some_and(|exp| exp.eq_ignore_ascii_case(&current_authority));
+        if !authority_matches {
+            self.cfg.logger.log(
+                "WARN",
+                &format!(
+                    "{action_name} aborted: expected router {expected_authority:?}, current is {current_authority}"
+                ),
+            );
+            (self.cfg.on_event)(WorkerEvent::MutationError(
+                strings(self.lang()).error_router_changed.to_string(),
+            ));
+            self.poll(false, true);
+            return;
+        }
 
         let result = f(&self.backend, &target, eff.pinned_sha256.as_deref());
         if let Err(err) = result {
@@ -385,6 +419,7 @@ impl WorkerHandle {
         let initial_menu = build_menu(&initial_state, false, lang);
         let initial_snapshot = WorkerSnapshot {
             state: initial_state.clone(),
+            state_authority: None,
             menu: initial_menu,
             busy: false,
             lang,
@@ -403,6 +438,7 @@ impl WorkerHandle {
             cfg,
             user,
             state: initial_state,
+            state_authority: None,
             snapshot: Arc::clone(&snapshot),
             busy: Arc::clone(&busy),
             last_updated: None,
@@ -432,15 +468,30 @@ impl WorkerHandle {
                         }
                         rt.poll(force_refresh, false);
                     }
-                    Ok(WorkerCommand::Pause) => {
-                        rt.run_mutation("pause", |b, target, pin| b.pause(target, pin));
+                    Ok(WorkerCommand::Pause { expected_authority }) => {
+                        rt.run_mutation(
+                            "pause",
+                            expected_authority.as_deref(),
+                            |b, target, pin| b.pause(target, pin),
+                        );
                     }
-                    Ok(WorkerCommand::Resume) => {
-                        rt.run_mutation("resume", |b, target, pin| b.resume(target, pin));
+                    Ok(WorkerCommand::Resume { expected_authority }) => {
+                        rt.run_mutation(
+                            "resume",
+                            expected_authority.as_deref(),
+                            |b, target, pin| b.resume(target, pin),
+                        );
                     }
-                    Ok(WorkerCommand::SetRoute(route)) => {
+                    Ok(WorkerCommand::SetRoute {
+                        route,
+                        expected_authority,
+                    }) => {
                         let action = format!("set_route({route})");
-                        rt.run_mutation(&action, |b, target, pin| b.set_route(target, pin, &route));
+                        rt.run_mutation(
+                            &action,
+                            expected_authority.as_deref(),
+                            |b, target, pin| b.set_route(target, pin, &route),
+                        );
                     }
                     Ok(WorkerCommand::SetRouterAddr(addr)) => {
                         rt.handle_set_router_addr(addr);
@@ -470,7 +521,9 @@ impl WorkerHandle {
     pub fn send(&self, cmd: WorkerCommand) -> bool {
         let is_mutation = matches!(
             cmd,
-            WorkerCommand::Pause | WorkerCommand::Resume | WorkerCommand::SetRoute(_)
+            WorkerCommand::Pause { .. }
+                | WorkerCommand::Resume { .. }
+                | WorkerCommand::SetRoute { .. }
         );
         if is_mutation
             && self
@@ -972,10 +1025,17 @@ mod tests {
 
         // Initial poll complete.
         assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
-        assert!(!handle.snapshot().busy);
+        let init_snap = handle.snapshot();
+        assert!(!init_snap.busy);
+        assert_eq!(
+            init_snap.state_authority.as_deref(),
+            Some("192.168.50.1:8444")
+        );
 
         // Trigger Pause; wait until backend.pause() is in flight.
-        assert!(handle.send(WorkerCommand::Pause));
+        assert!(handle.send(WorkerCommand::Pause {
+            expected_authority: init_snap.state_authority.clone(),
+        }));
         assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
         enter.wait();
 
@@ -983,7 +1043,10 @@ mod tests {
         let mid = handle.snapshot();
         assert!(mid.busy);
         assert!(!mid.menu.toggle_enabled);
-        assert!(!handle.send(WorkerCommand::SetRoute("wgc1".into())));
+        assert!(!handle.send(WorkerCommand::SetRoute {
+            route: "wgc1".into(),
+            expected_authority: mid.state_authority.clone(),
+        }));
 
         // Release backend.pause() -> refreshes status -> busy=false, state=Paused.
         release.wait();
@@ -1190,7 +1253,9 @@ mod tests {
         assert!(handle.send(WorkerCommand::Poll {
             force_refresh: false,
         }));
-        assert!(handle.send(WorkerCommand::Pause));
+        assert!(handle.send(WorkerCommand::Pause {
+            expected_authority: Some("192.168.50.1:8444".into()),
+        }));
         release.wait();
 
         // 1) initial poll, 2) single coalesced poll, 3) mutation busy, 4) post-mutation poll.
@@ -1369,7 +1434,9 @@ mod tests {
         );
         assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
 
-        assert!(handle.send(WorkerCommand::Pause));
+        assert!(handle.send(WorkerCommand::Pause {
+            expected_authority: None,
+        }));
         assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // busy=true
         assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // busy=false
         assert_eq!(
@@ -1381,6 +1448,118 @@ mod tests {
         assert_eq!(
             wait_event(&rx),
             WorkerEvent::MutationError(strings(Lang::Ru).dialog_router_invalid.into())
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_rejects_mutation_when_router_authority_changed() {
+        let dir = tempdir().unwrap();
+        let machine_path = dir.path().join("machine.json");
+        let user_path = dir.path().join("user.json");
+        let log_path = dir.path().join("tray.log");
+
+        let gateway = Arc::new(Mutex::new(Some(Ipv4Addr::new(192, 168, 50, 1))));
+        let gw_reader = Arc::clone(&gateway);
+
+        let (tx, rx) = mpsc::channel();
+        let backend = Arc::new(MockBackend::new(vec![
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(false, "xray"),
+                observed_cert_sha256: None,
+            }),
+            Ok(StatusOutcome {
+                status: sample_status(false, "wgc1"),
+                observed_cert_sha256: None,
+            }),
+        ]));
+        backend.push_mutation(Ok(()));
+
+        let handle = WorkerHandle::spawn(
+            backend.clone(),
+            WorkerConfig {
+                machine_config: Arc::new(move || load_machine_config(&machine_path)),
+                user_config_path: user_path,
+                os_lang: Lang::Ru,
+                poll_interval: Duration::from_secs(60),
+                logger: Logger::new(log_path),
+                gateway_fn: Arc::new(move || *gw_reader.lock().unwrap()),
+                on_event: Arc::new(move |ev| {
+                    let _ = tx.send(ev);
+                }),
+            },
+        );
+
+        // Initial poll records 192.168.50.1:8444 in snapshot.state_authority.
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated);
+        let initial_snap = handle.snapshot();
+        assert_eq!(
+            initial_snap.state_authority.as_deref(),
+            Some("192.168.50.1:8444")
+        );
+
+        // Network changes to another router before the user clicks Pause on the stale menu.
+        *gateway.lock().unwrap() = Some(Ipv4Addr::new(192, 168, 1, 1));
+        assert!(handle.send(WorkerCommand::Pause {
+            expected_authority: initial_snap.state_authority.clone(),
+        }));
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // busy=true
+        assert_eq!(
+            wait_event(&rx),
+            WorkerEvent::MutationError(strings(Lang::Ru).error_router_changed.into())
+        );
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // post-abort poll clears busy
+
+        let after_abort = handle.snapshot();
+        assert!(!after_abort.busy);
+        assert_eq!(
+            after_abort.state_authority.as_deref(),
+            Some("192.168.1.1:8444")
+        );
+
+        // Expected None also counts as mismatch and sends no request.
+        assert!(handle.send(WorkerCommand::Resume {
+            expected_authority: None,
+        }));
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // busy=true
+        assert_eq!(
+            wait_event(&rx),
+            WorkerEvent::MutationError(strings(Lang::Ru).error_router_changed.into())
+        );
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // poll clears busy
+        assert!(!handle.snapshot().busy);
+
+        // Matching authority sends the mutation to the current router.
+        assert!(handle.send(WorkerCommand::SetRoute {
+            route: "wgc1".into(),
+            expected_authority: handle.snapshot().state_authority,
+        }));
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // busy=true
+        assert_eq!(wait_event(&rx), WorkerEvent::StateUpdated); // post-mutation poll
+        assert!(!handle.snapshot().busy);
+
+        let calls: Vec<(String, String)> = backend
+            .calls()
+            .into_iter()
+            .map(|c| (c.kind, c.authority))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("get_status(false)".into(), "192.168.50.1:8444".into()),
+                ("get_status(false)".into(), "192.168.1.1:8444".into()),
+                ("get_status(false)".into(), "192.168.1.1:8444".into()),
+                ("set_route(wgc1)".into(), "192.168.1.1:8444".into()),
+                ("get_status(false)".into(), "192.168.1.1:8444".into()),
+            ]
         );
         handle.shutdown();
     }

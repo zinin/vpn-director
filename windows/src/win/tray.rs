@@ -352,9 +352,13 @@ fn dispatch_menu_command(
         CMD_TOGGLE => {
             if snap.menu.toggle_enabled {
                 if snap.menu.toggle_action_is_pause {
-                    app.send_cmd(WorkerCommand::Pause);
+                    app.send_cmd(WorkerCommand::Pause {
+                        expected_authority: snap.state_authority.clone(),
+                    });
                 } else {
-                    app.send_cmd(WorkerCommand::Resume);
+                    app.send_cmd(WorkerCommand::Resume {
+                        expected_authority: snap.state_authority.clone(),
+                    });
                 }
             }
         }
@@ -407,14 +411,20 @@ fn dispatch_menu_command(
                 match route_click_decision(&snap.state, &route.id) {
                     RouteClickDecision::NoOp => {}
                     RouteClickDecision::MoveNow(target) => {
-                        app.send_cmd(WorkerCommand::SetRoute(target));
+                        app.send_cmd(WorkerCommand::SetRoute {
+                            route: target,
+                            expected_authority: snap.state_authority.clone(),
+                        });
                     }
                     RouteClickDecision::ConfirmDownThenMove(target) => {
                         app.dialog_open.set(true);
                         let ok = confirm_down_tunnel(hwnd, &target, s);
                         app.dialog_open.set(false);
                         if ok {
-                            app.send_cmd(WorkerCommand::SetRoute(target));
+                            app.send_cmd(WorkerCommand::SetRoute {
+                                route: target,
+                                expected_authority: snap.state_authority.clone(),
+                            });
                         }
                         drain_mutation_errors(hwnd, app);
                     }
