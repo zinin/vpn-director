@@ -1281,4 +1281,93 @@ EOF
     [ -n "$restore_line" ]
     [ -n "$first_del_line" ]
     (( restore_line < first_del_line ))
+    # Deletion must match rule identity (-j VPD_VPN_ONLY), never numeric rule indices.
+    refute grep -qE '^iptables -t filter -D (FORWARD|OUTPUT) [0-9]+$' /tmp/bats_iptables_calls.log
+}
+
+@test "fwsnap-restore: filter never deletes unrelated firmware DROP rule when racing _vpnonly_chain_cutover" {
+    load_fwsnap
+    vpn_only_applied
+    fwsnap_save
+
+    # (a) Race between listing and deletion: concurrent cutover shifts terminal DROP to pos 3.
+    iptables -t filter -I FORWARD 1 -i br0 -j ACCEPT
+    iptables -t filter -A FORWARD -j DROP
+
+    local race_bin="$BATS_TEST_TMPDIR/race_post"
+    mkdir -p "$race_bin"
+    local orig_path="$RESTORE_PATH"
+    cat > "$race_bin/iptables" <<EOF
+#!/bin/bash
+real="$TEST_ROOT/mocks/stateful/iptables"
+if [[ \$* == "-t filter -S FORWARD" ]]; then
+    out="\$("\$real" "\$@")"
+    printf '%s\n' "\$out"
+    # If two VPD_VPN_ONLY jumps appear (post-restore listing), simulate cutover completing before -D runs.
+    if [[ \$(printf '%s\n' "\$out" | grep -cFx -- '-A FORWARD -j VPD_VPN_ONLY') -ge 2 ]]; then
+        "\$real" -t filter -D FORWARD -j VPD_VPN_ONLY
+        "\$real" -t filter -D FORWARD -j VPD_VPN_ONLY
+        "\$real" -t filter -I FORWARD 1 -j VPD_VPN_ONLY
+    fi
+    exit 0
+fi
+exec "\$real" "\$@"
+EOF
+    chmod +x "$race_bin/iptables"
+    RESTORE_PATH="$race_bin:$orig_path"
+    : > /tmp/bats_iptables_calls.log
+
+    restore filter
+    assert_success
+    refute_output
+    run iptables -t filter -S FORWARD
+    assert_output $'-P FORWARD ACCEPT\n-A FORWARD -j VPD_VPN_ONLY\n-A FORWARD -i br0 -j ACCEPT\n-A FORWARD -j DROP'
+    refute grep -qE '^iptables -t filter -D (FORWARD|OUTPUT) [0-9]+$' /tmp/bats_iptables_calls.log
+
+    # (b) Race between initial listing and iptables-restore: concurrent cutover finishes before restore commits.
+    iptables -t filter -D FORWARD -j VPD_VPN_ONLY
+    iptables -t filter -I FORWARD 2 -j VPD_VPN_ONLY
+    local race_pre="$BATS_TEST_TMPDIR/race_pre_done"
+    mkdir -p "$race_pre"
+    cat > "$race_pre/iptables-restore" <<EOF
+#!/bin/bash
+real_ipt="$TEST_ROOT/mocks/stateful/iptables"
+real_res="$TEST_ROOT/mocks/stateful/iptables-restore"
+# Simulate _vpnonly_chain_cutover finishing right before iptables-restore acquires the xtables lock.
+"\$real_ipt" -t filter -D FORWARD -j VPD_VPN_ONLY
+"\$real_ipt" -t filter -I FORWARD 1 -j VPD_VPN_ONLY
+exec "\$real_res" "\$@"
+EOF
+    chmod +x "$race_pre/iptables-restore"
+    RESTORE_PATH="$race_pre:$orig_path"
+
+    restore filter
+    assert_success
+    run iptables -t filter -S FORWARD
+    assert_output $'-P FORWARD ACCEPT\n-A FORWARD -j VPD_VPN_ONLY\n-A FORWARD -i br0 -j ACCEPT\n-A FORWARD -j DROP'
+
+    # (c) Race between initial listing and iptables-restore: concurrent cutover mid-swap (VPD_VPN_ONLY_NEW only).
+    iptables -t filter -D FORWARD -j VPD_VPN_ONLY
+    iptables -t filter -I FORWARD 2 -j VPD_VPN_ONLY
+    local race_mid="$BATS_TEST_TMPDIR/race_pre_mid"
+    mkdir -p "$race_mid"
+    cat > "$race_mid/iptables-restore" <<EOF
+#!/bin/bash
+real_ipt="$TEST_ROOT/mocks/stateful/iptables"
+real_res="$TEST_ROOT/mocks/stateful/iptables-restore"
+# Simulate _vpnonly_chain_cutover mid-swap: VPD_VPN_ONLY_NEW installed and old VPD_VPN_ONLY jumps removed.
+"\$real_ipt" -t filter -N VPD_VPN_ONLY_NEW
+"\$real_ipt" -t filter -A VPD_VPN_ONLY_NEW -j REJECT --reject-with icmp-admin-prohibited
+"\$real_ipt" -t filter -I FORWARD 1 -j VPD_VPN_ONLY_NEW
+"\$real_ipt" -t filter -D FORWARD -j VPD_VPN_ONLY
+exec "\$real_res" "\$@"
+EOF
+    chmod +x "$race_mid/iptables-restore"
+    RESTORE_PATH="$race_mid:$orig_path"
+
+    restore filter
+    assert_success
+    # Restore must abort atomically without touching VPD_VPN_ONLY_NEW or the terminal DROP rule.
+    run iptables -t filter -S FORWARD
+    assert_output $'-P FORWARD ACCEPT\n-A FORWARD -j VPD_VPN_ONLY_NEW\n-A FORWARD -i br0 -j ACCEPT\n-A FORWARD -j DROP'
 }

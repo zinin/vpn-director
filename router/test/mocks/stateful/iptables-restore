@@ -8,7 +8,7 @@
 #   *<table>       starts a table, and its chains are copied aside
 #   :<chain> ...   flushes a user chain that exists, creates one that does not
 #                  (a builtin chain's policy is not kept)
-#   -A|-I ...      the stateful "iptables -t <table>" with the line's words
+#   -A|-I|-D ...   the stateful "iptables -t <table>" with the line's words
 #   COMMIT         ends the table
 #
 # Only --noflush: a restore that flushes every table it names is not one this
@@ -66,7 +66,7 @@ while IFS= read -r line; do
             rm -rf "${dir:?}/.restore.$table"
             table=""
             ;;
-        '-A '*|'-I '*)
+        '-A '*|'-I '*|'-D '*)
             [[ -n $table ]] || fail "no table"
             read -ra args <<< "$line"
             "$iptables" -t "$table" "${args[@]}" || fail "$line"

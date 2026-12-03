@@ -31,8 +31,8 @@
 #   filter  iptables-restore --noflush of $FWSNAP_DIR/filter.rules (VPD_VPN_ONLY and its pos-1
 #           FORWARD/OUTPUT jumps) even when $VPD_STOPPED_FILE exists: VPN-only direct-WAN blocking
 #           survives full stop. No-op while FORWARD #1 and OUTPUT #1 equal "-j VPD_VPN_ONLY" and
-#           VPD_VPN_ONLY is non-empty; installs pos-1 jump first (make-before-break) and only after
-#           iptables-restore succeeds prunes any displaced duplicate jump at index >= 2.
+#           VPD_VPN_ONLY is non-empty; when a jump is displaced, removes the old "-j VPD_VPN_ONLY"
+#           by rule specification and inserts the pos-1 jump inside the same atomic COMMIT.
 #   Nothing for any other table, without the table's snapshot, or for mangle/nat once a full stop
 #   has left its marker; a full stop removes mangle.rules and nat.rules while keeping filter.rules.
 #   A component's stop leaves no marker, and leaves the snapshot of what keeps running.
@@ -213,34 +213,17 @@ EOF
     return 1
 }
 
-# prune_dup_jumps <hook> <chain> - delete any duplicate bare "-A <hook> -j <chain>" rule beyond
-# the first occurrence, in descending rule-number order so earlier indices never shift beneath us.
-# Only runs after iptables-restore succeeded and placed the jump at rule 1.
-# shellcheck disable=SC2086  # $pd_nums holds space-separated descending rule indices (set -f)
-prune_dup_jumps() {
-    pd_listing="$(iptables -t filter -S "$1" 2>/dev/null)" || return 0
-    pd_idx=0
-    pd_seen=0
-    pd_nums=""
-    while IFS= read -r pd_line; do
-        case "$pd_line" in
-            "-A $1 "*)
-                pd_idx=$((pd_idx + 1))
-                if [ "$pd_line" = "-A $1 -j $2" ]; then
-                    if [ "$pd_seen" -eq 1 ]; then
-                        pd_nums="$pd_idx $pd_nums"
-                    else
-                        pd_seen=1
-                    fi
-                fi
-                ;;
-        esac
+# count_jumps <listing> <hook> <chain> - sets jump_count to the number of exact
+# "-A <hook> -j <chain>" lines in <listing>.
+count_jumps() {
+    jump_count=0
+    while IFS= read -r cj_line; do
+        if [ "$cj_line" = "-A $2 -j $3" ]; then
+            jump_count=$((jump_count + 1))
+        fi
     done <<EOF
-$pd_listing
+$1
 EOF
-    for pd_num in $pd_nums; do
-        iptables -t filter -D "$1" "$pd_num" 2>/dev/null || break
-    done
 }
 
 # restore_filter - restore filter VPD_VPN_ONLY and position-1 FORWARD/OUTPUT jumps from
@@ -285,14 +268,35 @@ restore_filter() {
         return 0
     fi
 
+    fwd_jumps=0
+    if [ "$fwd_ok" -eq 0 ]; then
+        count_jumps "$fwd_listing" FORWARD "$chain"
+        fwd_jumps=$jump_count
+    fi
+    out_jumps=0
+    if [ "$out_ok" -eq 0 ]; then
+        count_jumps "$out_listing" OUTPUT "$chain"
+        out_jumps=$jump_count
+    fi
+
     out=""
     while IFS= read -r line; do
         case "$line" in
             "-I FORWARD "*" -j $chain")
                 [ "$fwd_ok" -eq 0 ] || continue
+                while [ "$fwd_jumps" -gt 0 ]; do
+                    out="$out-D FORWARD -j $chain
+"
+                    fwd_jumps=$((fwd_jumps - 1))
+                done
                 ;;
             "-I OUTPUT "*" -j $chain")
                 [ "$out_ok" -eq 0 ] || continue
+                while [ "$out_jumps" -gt 0 ]; do
+                    out="$out-D OUTPUT -j $chain
+"
+                    out_jumps=$((out_jumps - 1))
+                done
                 ;;
         esac
         out="$out$line
@@ -306,13 +310,12 @@ restore_filter() {
         return 0
     fi
 
-    # Make-before-break: install the position-1 jump(s) atomically via iptables-restore FIRST,
-    # and only after it succeeds prune any displaced duplicate jump(s) at rule index >= 2.
-    # If iptables-restore fails (e.g. busy xtables lock rc 4), any displaced jump stays intact.
+    # Atomic single-transaction replace via iptables-restore --noflush: removes any displaced
+    # -j VPD_VPN_ONLY jump(s) by rule specification (never by rule index) and inserts the pos-1
+    # jump(s) in the same kernel COMMIT. If a concurrent cutover removed a jump or holds the
+    # xtables lock, iptables-restore aborts atomically and leaves live rules untouched.
     if iptables-restore --noflush < "$copy"; then
         rm -f "$copy"
-        [ "$fwd_ok" -eq 1 ] || prune_dup_jumps FORWARD "$chain"
-        [ "$out_ok" -eq 1 ] || prune_dup_jumps OUTPUT "$chain"
         logger -t vpn-director "Restored the filter rules from the snapshot"
     else
         rm -f "$copy"
