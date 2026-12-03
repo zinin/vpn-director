@@ -144,7 +144,12 @@ impl RouterClient {
             });
         }
 
-        Err(map_error_response(status_code, &body, observed, true))
+        Err(map_error_response(
+            status_code,
+            &body,
+            observed,
+            self.pinned_sha256.is_none(),
+        ))
     }
 
     pub fn pause(&self) -> Result<(), ApiError> {
@@ -754,5 +759,33 @@ mod tests {
         );
         let mut r3 = BufReader::new(Cursor::new(big.into_bytes()));
         assert!(read_http11_response(&mut r3).is_err());
+    }
+
+    #[test]
+    fn get_status_500_without_service_marker_is_http_error_when_pinned_and_unexpected_when_unpinned(
+    ) {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let srv = TestTlsServer::spawn(cert, 2, |_, _, _| {
+            (
+                500,
+                "application/json",
+                r#"{"error":"failed to load configuration"}"#.into(),
+            )
+        });
+
+        let pinned_client = RouterClient::new(srv.target(), Some(srv.fp.clone()));
+        assert_eq!(
+            pinned_client.get_status(false).unwrap_err(),
+            ApiError::HttpError {
+                status: 500,
+                message: "failed to load configuration".into(),
+            }
+        );
+
+        let unpinned_client = RouterClient::new(srv.target(), None);
+        assert!(matches!(
+            unpinned_client.get_status(false).unwrap_err(),
+            ApiError::UnexpectedServer(_)
+        ));
     }
 }

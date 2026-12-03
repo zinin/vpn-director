@@ -30,6 +30,7 @@ pub enum AppState {
     },
     Offline {
         message: String,
+        cause: Option<ApiError>,
     },
 }
 
@@ -46,6 +47,7 @@ pub struct MenuModel {
     pub icon: TrayIconKind,
     pub tooltip: String,
     pub header: String,
+    pub header_detail: Option<String>,
     pub toggle_label: Option<String>,
     pub toggle_enabled: bool,
     pub toggle_action_is_pause: bool,
@@ -105,7 +107,30 @@ pub fn derive_state(res: Result<SelfStatus, ApiError>, host: &str) -> AppState {
         }),
         Err(err) => AppState::Offline {
             message: err.to_string(),
+            cause: Some(err),
         },
+    }
+}
+
+pub fn format_api_error(err: &ApiError, lang: Lang) -> String {
+    let s = strings(lang);
+    match err {
+        ApiError::NotAllowed { ip, .. } => {
+            if ip.is_empty() {
+                s.status_not_allowed_prefix.to_string()
+            } else {
+                format!("{} ({ip})", s.status_not_allowed_prefix)
+            }
+        }
+        ApiError::RouterStopped => s.status_router_stopped.to_string(),
+        ApiError::Ipv4Required => s.status_ipv4_required.to_string(),
+        ApiError::CertMismatch(_) => s.status_cert_changed.to_string(),
+        ApiError::Transport(_) => s.status_offline.to_string(),
+        ApiError::RateLimited => s.error_rate_limited.to_string(),
+        ApiError::UnexpectedServer(_) => s.error_unexpected_server.to_string(),
+        ApiError::HttpError { status, message } => {
+            format!("{} (HTTP {status}): {message}", s.error_http_prefix)
+        }
     }
 }
 
@@ -332,6 +357,15 @@ pub fn build_menu(state: &AppState, busy: bool, lang: Lang) -> MenuModel {
         ),
     };
 
+    let header_detail = match state {
+        AppState::Offline { cause, .. } => match cause {
+            Some(ApiError::Transport(_)) => None,
+            Some(err) => Some(format_api_error(err, lang)),
+            None => Some(s.error_no_router.to_string()),
+        },
+        _ => None,
+    };
+
     let header = if busy {
         format!("⏳ {}", s.status_busy)
     } else {
@@ -343,6 +377,7 @@ pub fn build_menu(state: &AppState, busy: bool, lang: Lang) -> MenuModel {
         icon,
         tooltip,
         header,
+        header_detail,
         toggle_label,
         toggle_enabled: can_toggle && !busy,
         toggle_action_is_pause,
@@ -558,5 +593,130 @@ mod tests {
         assert_eq!(escape_menu_mnemonics("Germany"), "Germany");
         assert_eq!(escape_menu_mnemonics("US & Canada"), "US && Canada");
         assert_eq!(escape_menu_mnemonics("A && B &"), "A &&&& B &&");
+    }
+
+    #[test]
+    fn format_api_error_localizes_all_variants_in_both_languages() {
+        let cert_mismatch = CertMismatch {
+            expected: "aa".repeat(32),
+            actual: "bb".repeat(32),
+        };
+        let cases: Vec<(ApiError, String, String)> = vec![
+            (
+                ApiError::NotAllowed {
+                    ip: "192.168.50.10".into(),
+                    observed_cert_sha256: None,
+                },
+                "Управление не разрешено (192.168.50.10)".into(),
+                "Not allowed on router (192.168.50.10)".into(),
+            ),
+            (
+                ApiError::RouterStopped,
+                strings(Lang::Ru).status_router_stopped.into(),
+                strings(Lang::En).status_router_stopped.into(),
+            ),
+            (
+                ApiError::Ipv4Required,
+                strings(Lang::Ru).status_ipv4_required.into(),
+                strings(Lang::En).status_ipv4_required.into(),
+            ),
+            (
+                ApiError::CertMismatch(cert_mismatch),
+                strings(Lang::Ru).status_cert_changed.into(),
+                strings(Lang::En).status_cert_changed.into(),
+            ),
+            (
+                ApiError::Transport("connection refused".into()),
+                strings(Lang::Ru).status_offline.into(),
+                strings(Lang::En).status_offline.into(),
+            ),
+            (
+                ApiError::RateLimited,
+                "Слишком много запросов, повторите чуть позже".into(),
+                "Too many requests, try again shortly".into(),
+            ),
+            (
+                ApiError::UnexpectedServer("not vpn-director".into()),
+                "По этому адресу отвечает не VPN Director".into(),
+                "The router address does not answer as VPN Director".into(),
+            ),
+            (
+                ApiError::HttpError {
+                    status: 500,
+                    message: "apply failed".into(),
+                },
+                "Роутер вернул ошибку (HTTP 500): apply failed".into(),
+                "The router returned an error (HTTP 500): apply failed".into(),
+            ),
+        ];
+
+        for (err, want_ru, want_en) in cases {
+            assert_eq!(format_api_error(&err, Lang::Ru), want_ru);
+            assert_eq!(format_api_error(&err, Lang::En), want_en);
+        }
+    }
+
+    #[test]
+    fn build_menu_header_detail_covers_offline_causes_and_other_states() {
+        // Offline with HttpError has localized header_detail in both languages (and stays when busy).
+        let st_http = derive_state(
+            Err(ApiError::HttpError {
+                status: 500,
+                message: "failed to load configuration".into(),
+            }),
+            "192.168.50.1:8444",
+        );
+        let menu_ru = build_menu(&st_http, false, Lang::Ru);
+        assert_eq!(
+            menu_ru.header_detail.as_deref(),
+            Some("Роутер вернул ошибку (HTTP 500): failed to load configuration")
+        );
+        let menu_en = build_menu(&st_http, false, Lang::En);
+        assert_eq!(
+            menu_en.header_detail.as_deref(),
+            Some("The router returned an error (HTTP 500): failed to load configuration")
+        );
+        let menu_busy = build_menu(&st_http, true, Lang::En);
+        assert_eq!(menu_busy.header_detail, menu_en.header_detail);
+
+        // Offline with Transport has no header_detail.
+        let st_transport = derive_state(
+            Err(ApiError::Transport("timed out".into())),
+            "192.168.50.1:8444",
+        );
+        assert_eq!(
+            build_menu(&st_transport, false, Lang::En).header_detail,
+            None
+        );
+        assert_eq!(
+            build_menu(&st_transport, false, Lang::Ru).header_detail,
+            None
+        );
+
+        // Offline without a cause (no router / gateway) uses error_no_router.
+        let st_no_router = AppState::Offline {
+            message: "No router address or default gateway found".into(),
+            cause: None,
+        };
+        assert_eq!(
+            build_menu(&st_no_router, false, Lang::Ru)
+                .header_detail
+                .as_deref(),
+            Some(strings(Lang::Ru).error_no_router)
+        );
+        assert_eq!(
+            build_menu(&st_no_router, false, Lang::En)
+                .header_detail
+                .as_deref(),
+            Some(strings(Lang::En).error_no_router)
+        );
+
+        // Other states have no header_detail.
+        assert_eq!(
+            build_menu(&AppState::Loading, false, Lang::En).header_detail,
+            None
+        );
+        let st_active = derive_state(Ok(base_status()), "192.168.50.1:8444");
+        assert_eq!(build_menu(&st_active, false, Lang::En).header_detail, None);
     }
 }

@@ -13,7 +13,7 @@ use crate::config::{
 };
 use crate::i18n::{resolve_lang, strings, Lang, LanguagePref};
 use crate::platform::Logger;
-use crate::state::{build_menu, derive_state, AppState, MenuModel};
+use crate::state::{build_menu, derive_state, format_api_error, AppState, MenuModel};
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -146,28 +146,6 @@ fn default_router_label(machine: &MachineConfig, gw: Option<Ipv4Addr>, lang: Lan
         .unwrap_or_else(|| strings(lang).dialog_router_auto_none.to_string())
 }
 
-fn format_api_error(err: &ApiError, lang: Lang) -> String {
-    let s = strings(lang);
-    match err {
-        ApiError::NotAllowed { ip, .. } => {
-            if ip.is_empty() {
-                s.status_not_allowed_prefix.to_string()
-            } else {
-                format!("{} ({ip})", s.status_not_allowed_prefix)
-            }
-        }
-        ApiError::RouterStopped => s.status_router_stopped.to_string(),
-        ApiError::Ipv4Required => s.status_ipv4_required.to_string(),
-        ApiError::CertMismatch(_) => s.status_cert_changed.to_string(),
-        ApiError::Transport(_) => s.status_offline.to_string(),
-        ApiError::RateLimited => s.error_rate_limited.to_string(),
-        ApiError::UnexpectedServer(_) => s.error_unexpected_server.to_string(),
-        ApiError::HttpError { status, message } => {
-            format!("{} (HTTP {status}): {message}", s.error_http_prefix)
-        }
-    }
-}
-
 impl<B: Backend> WorkerRuntime<B> {
     fn lang(&self) -> Lang {
         resolve_lang(self.user.language, self.cfg.os_lang)
@@ -224,6 +202,7 @@ impl<B: Backend> WorkerRuntime<B> {
         let Some(target) = eff.target else {
             self.state = AppState::Offline {
                 message: "No router address or default gateway found".into(),
+                cause: None,
             };
             self.state_authority = None;
             self.last_updated = Some(Instant::now());
@@ -1353,66 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn format_api_error_localizes_all_variants_in_both_languages() {
-        let cert_mismatch = CertMismatch {
-            expected: "aa".repeat(32),
-            actual: "bb".repeat(32),
-        };
-        let cases: Vec<(ApiError, String, String)> = vec![
-            (
-                ApiError::NotAllowed {
-                    ip: "192.168.50.10".into(),
-                    observed_cert_sha256: None,
-                },
-                "Управление не разрешено (192.168.50.10)".into(),
-                "Not allowed on router (192.168.50.10)".into(),
-            ),
-            (
-                ApiError::RouterStopped,
-                strings(Lang::Ru).status_router_stopped.into(),
-                strings(Lang::En).status_router_stopped.into(),
-            ),
-            (
-                ApiError::Ipv4Required,
-                strings(Lang::Ru).status_ipv4_required.into(),
-                strings(Lang::En).status_ipv4_required.into(),
-            ),
-            (
-                ApiError::CertMismatch(cert_mismatch),
-                strings(Lang::Ru).status_cert_changed.into(),
-                strings(Lang::En).status_cert_changed.into(),
-            ),
-            (
-                ApiError::Transport("connection refused".into()),
-                strings(Lang::Ru).status_offline.into(),
-                strings(Lang::En).status_offline.into(),
-            ),
-            (
-                ApiError::RateLimited,
-                "Слишком много запросов, повторите чуть позже".into(),
-                "Too many requests, try again shortly".into(),
-            ),
-            (
-                ApiError::UnexpectedServer("not vpn-director".into()),
-                "По этому адресу отвечает не VPN Director".into(),
-                "The router address does not answer as VPN Director".into(),
-            ),
-            (
-                ApiError::HttpError {
-                    status: 500,
-                    message: "apply failed".into(),
-                },
-                "Роутер вернул ошибку (HTTP 500): apply failed".into(),
-                "The router returned an error (HTTP 500): apply failed".into(),
-            ),
-        ];
-
-        for (err, want_ru, want_en) in cases {
-            assert_eq!(format_api_error(&err, Lang::Ru), want_ru);
-            assert_eq!(format_api_error(&err, Lang::En), want_en);
-        }
-
-        // Verify worker emits localized MutationError for missing router and invalid address.
+    fn worker_emits_localized_mutation_errors_for_missing_and_invalid_router() {
         let dir = tempdir().unwrap();
         let machine_path = dir.path().join("machine.json");
         let user_path = dir.path().join("user.json");

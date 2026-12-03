@@ -217,6 +217,10 @@ fn show_context_menu(hwnd: HWND, app: &TrayApp) {
         // Status header (disabled info row).
         let header_w = to_wide(&escape_menu_mnemonics(&menu.header));
         AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, header_w.as_ptr());
+        if let Some(ref detail) = menu.header_detail {
+            let detail_w = to_wide(&escape_menu_mnemonics(detail));
+            AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, detail_w.as_ptr());
+        }
 
         // Primary VPN toggle.
         if let Some(ref label) = menu.toggle_label {
