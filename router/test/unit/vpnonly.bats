@@ -1424,3 +1424,984 @@ load_routes_vars() {
     ' _ "$cfg" "$LIB_DIR"
     assert_failure
 }
+
+# ============================================================================
+# Forced-tunnel helpers & test fixtures
+# ============================================================================
+
+# Helper: create a two-service catalog with an overlapping CIDR (203.0.113.0/24).
+make_two_service_catalog() {
+    local out="$BATS_TEST_TMPDIR/two-services.json"
+    cat > "$out" <<'EOF'
+{
+  "version": 1,
+  "services": [
+    {
+      "id": "svc_a",
+      "name": "Service A",
+      "description": "First catalog service",
+      "cidrs": [
+        "198.51.100.0/24",
+        "203.0.113.0/24"
+      ]
+    },
+    {
+      "id": "svc_b",
+      "name": "Service B",
+      "description": "Second catalog service",
+      "cidrs": [
+        "203.0.113.0/24",
+        "192.0.2.0/24"
+      ]
+    }
+  ]
+}
+EOF
+    printf '%s\n' "$out"
+}
+
+# Helper: isolate stopped markers inside $BATS_TEST_TMPDIR for forced-route tests.
+isolate_stopped_markers() {
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/vpd_stopped"
+    export TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/tun_stopped"
+    export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
+}
+
+# Helper: simulate tunnel.sh installing svcroute rules, svcroute.tables, and default route for anthropic.
+install_mock_svcroute_for_anthropic() {
+    local tunnel="${1:-ovpnc1}" table="${2:-2000}" with_default="${3:-1}"
+    local rules_lines
+    if [[ $table == "-" ]]; then
+        rules_lines="$(cat <<'EOF'
+from all to 153.61.0.0/16 prohibit
+from all to 160.79.104.0/21 prohibit
+from all to 216.73.216.0/22 prohibit
+EOF
+)"
+    else
+        rules_lines="$(cat <<EOF
+from all to 153.61.0.0/16 lookup $table
+from all to 153.61.0.0/16 prohibit
+from all to 160.79.104.0/21 lookup $table
+from all to 160.79.104.0/21 prohibit
+from all to 216.73.216.0/22 lookup $table
+from all to 216.73.216.0/22 prohibit
+EOF
+)"
+    fi
+    guard_sync_svcroute "$rules_lines"
+    mkdir -p "$GUARD_STATE_DIR"
+    printf 'anthropic %s %s\n' "$tunnel" "$table" > "$GUARD_STATE_DIR/svcroute.tables"
+    if [[ $with_default == 1 && $table != "-" ]]; then
+        ip -4 route replace default via 10.8.0.1 dev tun11 table "$table"
+    fi
+}
+
+# ============================================================================
+# §5.1 Recovery Matrix (Cases 1-4)
+# ============================================================================
+
+@test "vpnonly_apply: §5.1 Case 1 - both absent recovers SERVICES, ROUTES, ROUTE_MAX from state with WARN" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX="0"
+
+    run vpnonly_apply
+    assert_success
+
+    # Simulate pre-v0.27.0 daemon saving config without .vpn_only and without .advanced.vpn_only,
+    # and firmware flushing filter + VPD_VPN_ONLY_FORCED.
+    VPN_ONLY_CONFIG_PRESENT=0
+    VPN_ONLY_ROUTES_PRESENT=0
+    VPN_ONLY_SERVICES=""
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+    iptables -t filter -F
+    iptables -t filter -X VPD_VPN_ONLY
+    ipset flush VPD_VPN_ONLY_FORCED
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+
+    run grep -E "WARN.*vpn_only" "$LOG_FILE"
+    assert_success
+    run grep -Fx "SERVICES=anthropic" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run grep -Fx "ROUTES=anthropic=ovpnc1" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run grep -Fx "ROUTE_MAX=0" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run ip -4 route show table main proto 199
+    assert_output ""
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN"
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -j REJECT --reject-with icmp-admin-prohibited"
+
+    # Shared resolver helpers agree with recovered policy
+    run vpnonly_route_tunnels
+    assert_success
+    assert_output "ovpnc1"
+    run vpnonly_forced_cidrs
+    assert_success
+    assert_line "153.61.0.0/16"
+    assert_line "160.79.104.0/21"
+    assert_line "216.73.216.0/22"
+}
+
+@test "vpnonly_apply: §5.1 Case 2 - routes-only enables valid service; unknown-only refuses to disarm when active" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # Hand-edited routes-only without services array enables valid catalog service
+    VPN_ONLY_CONFIG_PRESENT=0
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES=""
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    run grep -Fx "SERVICES=anthropic" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run grep -Fx "ROUTES=anthropic=ovpnc1" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN"
+
+    # Now routes-only contains ONLY an unknown service while active -> must refuse to disarm (rc 1)
+    VPN_ONLY_ROUTES="no_such_service=ovpnc1"
+    : > "$LOG_FILE"
+    run vpnonly_apply
+    assert_failure 1
+
+    run grep -E "ERROR" "$LOG_FILE"
+    assert_success
+    run vpnonly_active
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN"
+
+    # Empty routes-only without services while active -> also refuses to disarm (rc 1)
+    VPN_ONLY_ROUTES=""
+    run vpnonly_apply
+    assert_failure 1
+    run vpnonly_active
+    assert_success
+}
+
+@test "vpnonly_apply: §5.1 Case 3 - services without routes preserves active forced route with WARN+LAST_ERROR; empty services disarms" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Simulate v0.27.0 watchd save: .services preserved, .routes stripped
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=0
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES=""
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+
+    run grep -E "WARN.*routes" "$LOG_FILE"
+    assert_success
+    run grep -Fx "ROUTES=anthropic=ovpnc1" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run grep -E "^LAST_ERROR=.+" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN"
+    refute_output --partial "-o wgc+ -j RETURN"
+
+    # Shared helpers see the preserved forced route too
+    run vpnonly_route_tunnels
+    assert_success
+    assert_output "ovpnc1"
+
+    # Explicit {"services": []} without routes disarms cleanly
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=0
+    VPN_ONLY_SERVICES=""
+    VPN_ONLY_ROUTES=""
+    : > /tmp/bats_ipset_calls.log
+
+    run vpnonly_apply
+    assert_success
+
+    run vpnonly_active
+    assert_failure
+    run ipset list -n VPD_VPN_ONLY_FORCED
+    assert_success
+    run ipset list VPD_VPN_ONLY_FORCED
+    assert_output --partial "Number of entries: 0"
+    run grep -Fx "ipset destroy VPD_VPN_ONLY_FORCED" /tmp/bats_ipset_calls.log
+    assert_failure
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+}
+
+@test "vpnonly_apply: §5.1 Case 4 - explicit empty routes {} switches tunnel to block and flushes VPD_VPN_ONLY_FORCED" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+
+    # Authoritative switch to block mode: services=["anthropic"], routes={}
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES=""
+    : > /tmp/bats_ipset_calls.log
+
+    run vpnonly_apply
+    assert_success
+
+    # VPD_VPN_ONLY_FORCED flushed (never destroyed!)
+    run grep -F "ipset flush VPD_VPN_ONLY_FORCED" /tmp/bats_ipset_calls.log
+    assert_success
+    run grep -E "^ipset destroy VPD_VPN_ONLY_FORCED$" /tmp/bats_ipset_calls.log
+    assert_failure
+    run ipset list VPD_VPN_ONLY_FORCED
+    assert_success
+    assert_output --partial "Number of entries: 0"
+
+    # Chain switches back to general any-VPN allow rules
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    local expected_chain
+    expected_chain="$(cat <<'EOF'
+-N VPD_VPN_ONLY
+-A VPD_VPN_ONLY -m set ! --match-set VPD_VPN_ONLY dst -j RETURN
+-A VPD_VPN_ONLY -o wgc+ -j RETURN
+-A VPD_VPN_ONLY -o tun1+ -j RETURN
+-A VPD_VPN_ONLY -j REJECT --reject-with icmp-admin-prohibited
+EOF
+)"
+    assert_output "$expected_chain"
+
+    # State file clears ROUTES, ROUTE_IFACES, FORCED_CIDRS, LAST_ERROR
+    run grep -Fx "ROUTES=" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run grep -Fx "ROUTE_IFACES=" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run grep -Fx "FORCED_CIDRS=" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run grep -Fx "LAST_ERROR=" "$VPN_ONLY_STATE_FILE"
+    assert_success
+}
+
+# ============================================================================
+# Strict Layer 1 filter chain on Merlin & Keenetic
+# ============================================================================
+
+@test "vpnonly_apply: strict Layer 1 chain on Merlin for ovpnc1, wgc1, and dotted wg0.5" {
+    export VPD_PLATFORM=merlin
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # 1. ovpnc1 -> tun11 (forced-only: NO general -o wgc+ / -o tun1+ rules)
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    [ ! -e "$BATS_IPT_DIR/live_flushes" ]
+
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    local expected_ovpn
+    expected_ovpn="$(cat <<'EOF'
+-N VPD_VPN_ONLY
+-A VPD_VPN_ONLY -m set ! --match-set VPD_VPN_ONLY dst -j RETURN
+-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN
+-A VPD_VPN_ONLY -d 153.61.0.0/16 -j REJECT --reject-with icmp-admin-prohibited
+-A VPD_VPN_ONLY -d 160.79.104.0/21 -o tun11 -j RETURN
+-A VPD_VPN_ONLY -d 160.79.104.0/21 -j REJECT --reject-with icmp-admin-prohibited
+-A VPD_VPN_ONLY -d 216.73.216.0/22 -o tun11 -j RETURN
+-A VPD_VPN_ONLY -d 216.73.216.0/22 -j REJECT --reject-with icmp-admin-prohibited
+-A VPD_VPN_ONLY -j REJECT --reject-with icmp-admin-prohibited
+EOF
+)"
+    assert_output "$expected_ovpn"
+
+    # 2. wgc1 -> wgc1
+    VPN_ONLY_ROUTES="anthropic=wgc1"
+    run vpnonly_apply
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o wgc1 -j RETURN"
+    refute_output --partial "-o wgc+ -j RETURN"
+    refute_output --partial "-o tun1+ -j RETURN"
+
+    # 3. dotted interface tunnel wg0.5 -> wg0.5
+    TUN_DIR_INTERFACES="wg0.5"
+    VPN_ONLY_ROUTES="anthropic=wg0.5"
+    run vpnonly_apply
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o wg0.5 -j RETURN"
+    run grep -Fx "ROUTE_IFACES=anthropic=wg0.5" "$VPN_ONLY_STATE_FILE"
+    assert_success
+}
+
+@test "vpnonly_apply: strict Layer 1 chain on Keenetic for OpenVPN0 (ovpn_br0) and Wireguard0 (nwg0)" {
+    export VPD_PLATFORM=keenetic
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # Stub vpd_tunnels and vpd_tunnel_iface via Keenetic RCI-like inventory
+    vpd_tunnels() { printf 'OpenVPN0\nWireguard0\nmain\n'; }
+    vpd_tunnel_iface() {
+        case "$1" in
+            OpenVPN0)   printf 'ovpn_br0\n' ;;
+            Wireguard0) printf 'nwg0\n' ;;
+            *)          return 1 ;;
+        esac
+    }
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=OpenVPN0"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o ovpn_br0 -j RETURN"
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -j REJECT --reject-with icmp-admin-prohibited"
+    refute_output --partial "-o ovpn_br+ -j RETURN"
+    refute_output --partial "-o nwg+ -j RETURN"
+
+    VPN_ONLY_ROUTES="anthropic=Wireguard0"
+    run vpnonly_apply
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o nwg0 -j RETURN"
+    refute_output --partial "-o nwg+ -j RETURN"
+}
+
+@test "vpnonly_apply: mixed forced + block-only services includes general -o rules AFTER forced per-CIDR REJECTs" {
+    export VPD_PLATFORM=merlin
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CATALOG_FILE="$(make_two_service_catalog)"
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="svc_a svc_b"
+    VPN_ONLY_ROUTES="svc_a=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    local expected_chain
+    expected_chain="$(cat <<'EOF'
+-N VPD_VPN_ONLY
+-A VPD_VPN_ONLY -m set ! --match-set VPD_VPN_ONLY dst -j RETURN
+-A VPD_VPN_ONLY -d 198.51.100.0/24 -o tun11 -j RETURN
+-A VPD_VPN_ONLY -d 198.51.100.0/24 -j REJECT --reject-with icmp-admin-prohibited
+-A VPD_VPN_ONLY -d 203.0.113.0/24 -o tun11 -j RETURN
+-A VPD_VPN_ONLY -d 203.0.113.0/24 -j REJECT --reject-with icmp-admin-prohibited
+-A VPD_VPN_ONLY -o wgc+ -j RETURN
+-A VPD_VPN_ONLY -o tun1+ -j RETURN
+-A VPD_VPN_ONLY -j REJECT --reject-with icmp-admin-prohibited
+EOF
+)"
+    assert_output "$expected_chain"
+
+    # VPD_VPN_ONLY holds all 3 CIDRs; VPD_VPN_ONLY_FORCED holds only svc_a's 2 CIDRs
+    run ipset test VPD_VPN_ONLY 192.0.2.0/24
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 198.51.100.0/24
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 203.0.113.0/24
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 192.0.2.0/24
+    assert_failure
+}
+
+# ============================================================================
+# Target iface resolution via vpd_* only (unlisted reason, RCI silence, invalid/retired)
+# ============================================================================
+
+@test "vpnonly_apply: Merlin ovpnc1 out of policy mode emits REJECT-only, keeps VPD_VPN_ONLY_FORCED, records LAST_ERROR" {
+    export VPD_PLATFORM=merlin
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # Simulate ovpnc1 out of VPN Director policy mode (even if it were the only tunnel!)
+    vpd_tunnels() { printf 'main\n'; }
+    vpd_tunnel_unlisted_reason() {
+        [[ $1 == "ovpnc1" ]] || return 1
+        printf 'OpenVPN client 1 is not in VPN Director mode ("Redirect Internet traffic through tunnel" is "No")\n'
+        return 0
+    }
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    # Filter chain has NO -o tun11 allow rule, only per-CIDR REJECT
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    refute_output --partial "-o tun11"
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -j REJECT --reject-with icmp-admin-prohibited"
+    assert_line "-A VPD_VPN_ONLY -d 160.79.104.0/21 -j REJECT --reject-with icmp-admin-prohibited"
+    assert_line "-A VPD_VPN_ONLY -d 216.73.216.0/22 -j REJECT --reject-with icmp-admin-prohibited"
+
+    # CIDRs STILL in VPD_VPN_ONLY_FORCED so Xray never carries them
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run grep -Fx "ROUTE_IFACES=anthropic=" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run grep -E "^LAST_ERROR=.*ovpnc1" "$VPN_ONLY_STATE_FILE"
+    assert_success
+}
+
+@test "vpnonly_apply: Keenetic RCI silence (vpd_tunnels prints only main) keeps -o nwg0 via vpd_tunnel_iface" {
+    export VPD_PLATFORM=keenetic
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    vpd_tunnels() { printf 'main\n'; }
+    vpd_tunnel_unlisted_reason() { return 1; }
+    vpd_tunnel_retired() { return 1; }
+    vpd_tunnel_iface() {
+        [[ $1 == "Wireguard0" ]] || return 1
+        printf 'nwg0\n'
+    }
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=Wireguard0"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o nwg0 -j RETURN"
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -j REJECT --reject-with icmp-admin-prohibited"
+    run grep -Fx "ROUTE_IFACES=anthropic=nwg0" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run grep -Fx "LAST_ERROR=" "$VPN_ONLY_STATE_FILE"
+    assert_success
+}
+
+@test "vpnonly_apply: invalid targets ('', main, xray, retired interface) emit REJECT-only, populate VPD_VPN_ONLY_FORCED, record LAST_ERROR" {
+    export VPD_PLATFORM=merlin
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # Record awg_old as a retired interface tunnel (recorded in state file, absent from TUN_DIR_INTERFACES)
+    printf 'awg_old 2000\n' > "$IFTUNNEL_STATE_FILE"
+    TUN_DIR_INTERFACES=""
+
+    local bad_target
+    for bad_target in "" "main" "xray" "awg_old" "bad?tun"; do
+        : > "$LOG_FILE"
+        VPN_ONLY_CONFIG_PRESENT=1
+        VPN_ONLY_ROUTES_PRESENT=1
+        VPN_ONLY_SERVICES="anthropic"
+        VPN_ONLY_ROUTES="anthropic=${bad_target}"
+        VPN_ONLY_ROUTE_MAX=""
+
+        run vpnonly_apply
+        assert_success
+
+        # Strict REJECT-only (zero -o allow rules)
+        run iptables -t filter -S VPD_VPN_ONLY
+        assert_success
+        refute_output --partial " -o "
+        assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -j REJECT --reject-with icmp-admin-prohibited"
+
+        # CIDRs MUST still be in VPD_VPN_ONLY_FORCED (fail-closed: Xray cannot carry them)
+        run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+        assert_success
+        run grep -Fx "ROUTE_IFACES=anthropic=" "$VPN_ONLY_STATE_FILE"
+        assert_success
+        run grep -E "^LAST_ERROR=.+" "$VPN_ONLY_STATE_FILE"
+        assert_success
+        run grep -E "ERROR" "$LOG_FILE"
+        assert_success
+    done
+
+    # vpnonly_route_tunnels excludes "", main, xray, malformed names
+    VPN_ONLY_ROUTES="anthropic=main"
+    run vpnonly_route_tunnels
+    assert_success
+    assert_output ""
+
+    VPN_ONLY_ROUTES="anthropic=xray"
+    run vpnonly_route_tunnels
+    assert_success
+    assert_output ""
+
+    VPN_ONLY_ROUTES="anthropic="
+    run vpnonly_route_tunnels
+    assert_success
+    assert_output ""
+
+    # vpnonly_forced_entries still emits 3-field lines even when tunnel is empty ""
+    VPN_ONLY_ROUTES="anthropic="
+    run vpnonly_forced_entries
+    assert_success
+    assert_line --index 0 "anthropic ? 153.61.0.0/16"
+}
+
+# ============================================================================
+# Overlapping CIDRs across two services (catalog order wins, zero duplicates)
+# ============================================================================
+
+@test "vpnonly: overlapping CIDRs across two services - first catalog service wins with zero duplicate rules" {
+    export VPD_PLATFORM=merlin
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CATALOG_FILE="$(make_two_service_catalog)"
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    # Intentionally reversed in config to prove catalog order wins
+    VPN_ONLY_SERVICES="svc_b svc_a"
+    VPN_ONLY_ROUTES="svc_b=ovpnc2 svc_a=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_forced_entries
+    assert_success
+    local expected_entries
+    expected_entries="$(cat <<'EOF'
+svc_a ovpnc1 198.51.100.0/24
+svc_a ovpnc1 203.0.113.0/24
+svc_b ovpnc2 192.0.2.0/24
+EOF
+)"
+    assert_output "$expected_entries"
+
+    run vpnonly_route_tunnels
+    assert_success
+    assert_line --index 0 "ovpnc1"
+    assert_line --index 1 "ovpnc2"
+    [ "$(printf '%s\n' "$output" | wc -l)" -eq 2 ]
+
+    run vpnonly_apply
+    assert_success
+
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_success
+    local expected_chain
+    expected_chain="$(cat <<'EOF'
+-N VPD_VPN_ONLY
+-A VPD_VPN_ONLY -m set ! --match-set VPD_VPN_ONLY dst -j RETURN
+-A VPD_VPN_ONLY -d 198.51.100.0/24 -o tun11 -j RETURN
+-A VPD_VPN_ONLY -d 198.51.100.0/24 -j REJECT --reject-with icmp-admin-prohibited
+-A VPD_VPN_ONLY -d 203.0.113.0/24 -o tun11 -j RETURN
+-A VPD_VPN_ONLY -d 203.0.113.0/24 -j REJECT --reject-with icmp-admin-prohibited
+-A VPD_VPN_ONLY -d 192.0.2.0/24 -o tun12 -j RETURN
+-A VPD_VPN_ONLY -d 192.0.2.0/24 -j REJECT --reject-with icmp-admin-prohibited
+-A VPD_VPN_ONLY -j REJECT --reject-with icmp-admin-prohibited
+EOF
+)"
+    assert_output "$expected_chain"
+    # Confirm 203.0.113.0/24 has zero -o tun12 rule
+    refute_output --partial "-d 203.0.113.0/24 -o tun12"
+}
+
+# ============================================================================
+# VPD_VPN_ONLY_FORCED flush-never-destroy invariant & _vpnonly_has_state
+# ============================================================================
+
+@test "vpnonly_stop: flushes (never destroys) VPD_VPN_ONLY_FORCED and calls guard_clear_svcroute" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Leftover shadow ipset too
+    ipset create VPD_VPN_ONLY_FORCED_NEW hash:net family inet
+    : > /tmp/bats_ipset_calls.log
+
+    # Config-independent stop
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    run vpnonly_stop
+    assert_success
+
+    # VPD_VPN_ONLY_FORCED flushed and still exists (NEVER destroyed); _NEW shadow destroyed
+    run grep -F "ipset flush VPD_VPN_ONLY_FORCED" /tmp/bats_ipset_calls.log
+    assert_success
+    run grep -E "^ipset destroy VPD_VPN_ONLY_FORCED$" /tmp/bats_ipset_calls.log
+    assert_failure
+    run ipset list VPD_VPN_ONLY_FORCED
+    assert_success
+    assert_output --partial "Number of entries: 0"
+    run ipset list -n VPD_VPN_ONLY_FORCED_NEW
+    assert_failure
+
+    # svcroute rules and records cleared
+    run guard_list_svcroute
+    assert_success
+    assert_output ""
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+}
+
+@test "_vpnonly_has_state: detects non-empty VPD_VPN_ONLY_FORCED (not empty) and GUARD_STATE_DIR/svcroute" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+
+    # Clean start -> false
+    run _vpnonly_has_state
+    assert_failure
+
+    # Empty VPD_VPN_ONLY_FORCED -> still false (kept alive by design!)
+    ipset create VPD_VPN_ONLY_FORCED hash:net family inet
+    run _vpnonly_has_state
+    assert_failure
+
+    # Non-empty VPD_VPN_ONLY_FORCED -> true
+    ipset add VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    run _vpnonly_has_state
+    assert_success
+
+    # Flush -> false again
+    ipset flush VPD_VPN_ONLY_FORCED
+    run _vpnonly_has_state
+    assert_failure
+
+    # Leftover $GUARD_STATE_DIR/svcroute -> true
+    mkdir -p "$GUARD_STATE_DIR"
+    printf '16382 16383\n' > "$GUARD_STATE_DIR/svcroute"
+    run _vpnonly_has_state
+    assert_success
+}
+
+@test "lib/vpnonly.sh: never calls platform_tunnels/platform_tunnel_* directly and never destroys VPD_VPN_ONLY_FORCED" {
+    local src="$LIB_DIR/vpnonly.sh"
+    [ -f "$src" ]
+    run grep -E 'platform_tunnels|platform_tunnel_' "$src"
+    assert_failure
+    run grep -E 'ipset destroy[[:space:]]+["'\'']?(\$VPN_ONLY_FORCED_IPSET|\$\{VPN_ONLY_FORCED_IPSET\}|VPD_VPN_ONLY_FORCED)["'\'']?([[:space:]]|$)' "$src"
+    assert_failure
+}
+
+# ============================================================================
+# vpnonly_routes_needs_repair (config-independent fast drift check)
+# ============================================================================
+
+@test "vpnonly_routes_needs_repair: detects ipset/svcroute drift and respects stopped markers and missing svcroute.lines" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Unset all config vars to verify config-independence
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    # 1. Healthy -> rc 1
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 2. Simulated Merlin WAN ip rule flush wipes svcroute -> rc 0 (needs repair)
+    ip rule flush
+    run vpnonly_routes_needs_repair
+    assert_success
+
+    # 3. With VPD_STOPPED_FILE present, even drifted routes return rc 1
+    : > "$VPD_STOPPED_FILE"
+    run vpnonly_routes_needs_repair
+    assert_failure
+    rm -f "$VPD_STOPPED_FILE"
+
+    # 4. With TUN_DIR_STOPPED_FILE present, even drifted routes return rc 1
+    : > "$TUN_DIR_STOPPED_FILE"
+    run vpnonly_routes_needs_repair
+    assert_failure
+    rm -f "$TUN_DIR_STOPPED_FILE"
+
+    # 5. Missing svcroute.lines (e.g. after stop tunnel cleared svcroute) -> rc 1
+    rm -f "$GUARD_STATE_DIR/svcroute.lines"
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 6. Restore healthy svcroute, then drop one CIDR from VPD_VPN_ONLY_FORCED -> rc 0
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+    run vpnonly_routes_needs_repair
+    assert_failure
+    ipset del VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    run vpnonly_routes_needs_repair
+    assert_success
+}
+
+# ============================================================================
+# vpnonly_status_json & vpnonly_status for forced routes
+# ============================================================================
+
+@test "vpnonly_status_json: reports active, stopped (VPD and TUN_DIR), tunnel_down, and degraded states" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Config-independent status checks
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    # 1. Healthy active state
+    run vpnonly_status_json
+    assert_success
+    [ "$(printf '%s\n' "$output" | wc -l)" -eq 1 ]
+    assert_equal "$(printf '%s' "$output" | jq -r '.active')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.stopped')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.tunnel')" "ovpnc1"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.iface')" "tun11"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.route_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" ""
+
+    # 2. Empty ovpnc1 table at pref 10001 (Merlin "No" mode) MUST NOT trigger false degradation
+    ip rule add pref 10001 from all lookup ovpnc1
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" ""
+
+    # 3. Pre-empting from all lookup ovpnc2 at pref 10002 WITH a default route -> degraded!
+    ip rule add pref 10002 from all lookup ovpnc2
+    ip -4 route replace default via 10.9.0.1 dev tun12 table ovpnc2
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"ovpnc2"* ]]
+    # Clean up pre-empting rule
+    ip -4 route flush table ovpnc2
+    ip rule del pref 10002 from all lookup ovpnc2
+    ip rule del pref 10001 from all lookup ovpnc1
+
+    # 4. Live XRAY_TPROXY exists WITHOUT Rule 4b -> bypass_ok: false, degraded
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    # Adding Rule 4b restores bypass_ok: true and active
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+
+    # 5. Missing CIDR from VPD_VPN_ONLY_FORCED -> bypass_ok: false, degraded
+    ipset del VPD_VPN_ONLY_FORCED 216.73.216.0/22
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    ipset add VPD_VPN_ONLY_FORCED 216.73.216.0/22
+
+    # 6. tunnel_down: table 2000 exists in svcroute.tables but holds no default route
+    ip -4 route flush table 2000
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.route_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "tunnel_down"
+
+    # 7. Missing svcroute line in live ip rule show -> rules_ok: false, degraded
+    ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2000
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+
+    # 8. Stopped via TUN_DIR_STOPPED_FILE (VPN Director not stopped, Tunnel Director stopped)
+    : > "$TUN_DIR_STOPPED_FILE"
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.stopped')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "stopped"
+    rm -f "$TUN_DIR_STOPPED_FILE"
+
+    # 9. Stopped via VPD_STOPPED_FILE (full stop)
+    : > "$VPD_STOPPED_FILE"
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.stopped')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "stopped"
+
+    # 9b. Stopped with broken Layer 1 -> degraded (not stopped!)
+    iptables -t filter -D FORWARD -j VPD_VPN_ONLY
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.stopped')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.layer1_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    iptables -t filter -I FORWARD 1 -j VPD_VPN_ONLY
+    rm -f "$VPD_STOPPED_FILE"
+
+    # 10. Stale svcroute.tables pointing at a different tunnel -> rules_ok: false, degraded
+    install_mock_svcroute_for_anthropic ovpnc2 2001 1
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.route_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"ovpnc2"* ]]
+}
+
+@test "vpnonly_status_json: invalid target iface reports degraded with empty iface" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=main"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic main - 0
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.tunnel')" "main"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.iface')" ""
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [ -n "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" ]
+}
+
+@test "vpnonly_status: full and brief modes distinguish 'any VPN' vs 'forced -> <tunnel> (<iface>): <state>'" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CATALOG_FILE="$(make_two_service_catalog)"
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="svc_a svc_b"
+    VPN_ONLY_ROUTES="svc_a=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    local rules_lines
+    rules_lines="$(cat <<'EOF'
+from all to 198.51.100.0/24 lookup 2000
+from all to 198.51.100.0/24 prohibit
+from all to 203.0.113.0/24 lookup 2000
+from all to 203.0.113.0/24 prohibit
+EOF
+)"
+    guard_sync_svcroute "$rules_lines"
+    mkdir -p "$GUARD_STATE_DIR"
+    printf 'svc_a ovpnc1 2000\n' > "$GUARD_STATE_DIR/svcroute.tables"
+    ip -4 route replace default via 10.8.0.1 dev tun11 table 2000
+
+    # Full status
+    run vpnonly_status
+    assert_success
+    assert_output --partial "svc_a"
+    assert_output --partial "forced -> ovpnc1 (tun11): active"
+    assert_output --partial "svc_b"
+    assert_output --partial "any VPN"
+
+    # Brief status (single line when IPv6 disabled)
+    VPN_ONLY_STATUS_BRIEF=1 run vpnonly_status
+    assert_success
+    [ "$(printf '%s\n' "$output" | wc -l)" -eq 1 ]
+    assert_output --partial "forced -> ovpnc1 (tun11): active"
+    assert_output --partial "any VPN"
+}
