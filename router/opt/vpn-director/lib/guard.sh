@@ -57,11 +57,11 @@
 #   - common.sh (log, rt_table_label, ensure_owned_dir)
 #   - firewall.sh (fw_chain_exists)
 #   - config.sh (TUN_DIR_PREF_BASE, TUN_DIR_MARK_MASK, TUN_DIR_MARK_SHIFT, TUN_DIR_DIRECT_MARK,
-#                TUN_DIR_CHAIN; XRAY_CHAIN, XRAY_FWMARK_MASK and XRAY_RULE_PREF). Read when a
-#                function runs, never when this file is sourced. Each TUN_DIR_* setting has its
-#                default here - TUN_DIR_DIRECT_MARK the bit _guard_direct_mark picks outside the
-#                mark masks - so a test that skips config.sh can call everything; an XRAY_* one
-#                that is unset or empty is no Xray to look at.
+#                TUN_DIR_CHAIN; XRAY_CHAIN, XRAY_FWMARK_MASK and XRAY_RULE_PREF; VPN_ONLY_ROUTES).
+#                Read when a function runs, never when this file is sourced. Each TUN_DIR_* setting
+#                has its default here - TUN_DIR_DIRECT_MARK the bit _guard_direct_mark picks outside
+#                the mark masks - so a test that skips config.sh can call everything; an XRAY_* or
+#                VPN_ONLY_ROUTES one that is unset or empty is nothing to look at.
 #   - GUARD_STATE_DIR: the directory of the records, /tmp/vpn-director/guards unless set. /tmp
 #     goes at a reboot, as the ip rules do. It and its parent are held to watchd's OwnedDir policy
 #     (ensure_owned_dir), and a record is read only when it is this user's own (_guard_record).
@@ -69,9 +69,10 @@
 # Public API:
 #   guard_direct_pref          - the preference of the direct rule
 #   guard_owner_prefs <owner>  - the two preferences of an owner's guards (tunnel, xray)
+#   guard_svcroute_prefs       - the two preferences of VPN-only forced service routes (pref_base-2..1)
 #   guard_direct_mark_hex      - the direct mark as ip prints it
-#   guard_layout_check         - refuse a direct mark, guard preferences or an Xray rule_pref that
-#                                cannot work
+#   guard_layout_check         - refuse a direct mark, guard/svcroute preferences or an Xray rule_pref
+#                                that cannot work
 #   guard_layout_moved <chain> - has the direct rule's preference moved since the last apply, with
 #                                <chain> (the other component's) in mangle?
 #   guard_direct_mark_moved <chain>
@@ -82,6 +83,10 @@
 #   guard_sync <owner> <lines> - make an owner's guards exactly <lines>, make before break
 #   guard_clear <owner>        - remove an owner's guards, at its former preferences too
 #   guard_list <owner>         - print an owner's guards as "ip rule show" lists them
+#   guard_sync_svcroute <lines>
+#                              - make VPN-only forced service routes exactly <lines>, make before break
+#   guard_clear_svcroute       - remove VPN-only forced service routes and records (config-independent)
+#   guard_list_svcroute        - print live VPN-only forced service routes as "ip rule show" lists them
 #   guard_status <owner>       - the guards section of a status: the direct rule and the owner's
 #                                guards, listed, or counted per preference (GUARD_STATUS_BRIEF=1)
 #   guard_held_reset <part>    - forget the rules held for a part, and mark it touched
@@ -103,7 +108,7 @@
 #   _guard_direct_mark()       - the direct mark as a number, direct_mark or the bit picked without
 #                                it; rc 1 for a value that is none, or no bit free
 #   _guard_norm()              - an ip rule's selectors as they compare
-#   _guard_is()                - is a rule of a shape this layer owns: the direct rule's, a guard?
+#   _guard_is()                - is a rule of a shape this layer owns: direct, guard, fuse, svcroute?
 #   _guard_client()            - the client a guard is for: its from and its iif
 #   _guard_listed()            - the rules of a shape a listing holds at one preference
 #   _guard_in_order()          - are the rules of one list rules of another, in its order?
@@ -111,6 +116,8 @@
 #   _guard_record()            - the preferences a kind's rules last went in at
 #   _guard_record_set()        - record them
 #   _guard_record_drop()       - remove a kind's record
+#   _guard_svcroute_lines_write()
+#                              - atomically record normalized active svcroute lines (0644 OwnedDir)
 #   _guard_release_former()    - delete what a kind left at the preferences its record names
 #   _guard_fuse_record*()      - the fuse's records, a file per part under GUARD_STATE_DIR/fuse
 #   _guard_fuse_clients()      - the protected clients, from the guards held or recorded
@@ -211,13 +218,17 @@ _guard_norm() {
     printf -v "$1" '%s' "$_gn_out"
 }
 
-# _guard_is <shape> <selectors> - is the rule of <shape>, one of the two this layer owns? direct:
-# "from all fwmark <m>/<m> lookup main", value and mask equal, the shape of the direct rule. guard:
-# a rule with iif and without fwmark. main's, default's and local's rules carry no iif, so
+# _guard_is <shape> <selectors> - is the rule of <shape>, one of the shapes this layer owns?
+# direct: "from all fwmark <m>/<m> lookup main", value and mask equal, the shape of the direct rule.
+# guard: a rule with iif and without fwmark. main's, default's and local's rules carry no iif, so
 # "from all lookup main" is no guard, while the "from all iif br0 ..." of a /0 client is one.
-# <selectors> as listed or as _guard_norm writes them: neither shape rests on what it changes.
+# fuse: a client's goto to the anchor or refusal at pref 0.
+# svcroute: "from all to <dst> lookup <table>" or "from all to <dst> prohibit", disjoint from
+# direct, guard, fuse, TD fwmark rules, and kernel built-ins.
+# <selectors> as listed or as _guard_norm writes them: no shape rests on what it changes.
 _guard_is() {
     local rule direct_re='^from all fwmark (0x[0-9a-f]+)/(0x[0-9a-f]+) lookup main$'
+    local svcroute_re='^from all to [^ ]+ (lookup [^ ]+|prohibit)$'
     local -a words=()
     read -ra words <<< "$2"
     [[ ${#words[@]} -gt 0 ]] || return 1
@@ -232,6 +243,9 @@ _guard_is() {
         fuse)
             # A rule of the fuse at pref 0: a client's goto to the anchor, or its refusal.
             [[ $rule =~ ^from\ [^\ ]+\ iif\ [^\ ]+\ (goto\ $GUARD_ANCHOR_PREF|prohibit)$ ]]
+            ;;
+        svcroute)
+            [[ $rule =~ $svcroute_re ]]
             ;;
         *)
             return 1
@@ -364,8 +378,35 @@ _guard_record_set() {
 
 # _guard_record_drop <kind> - remove the record of <kind>, its rules gone.
 _guard_record_drop() {
-    local file="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/$1"
-    [[ ! -e $file ]] || rm -f "$file" 2>/dev/null || true
+    local dir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}" file
+    [[ ! -L $dir ]] || return 0
+    file="$dir/$1"
+    [[ ! -e $file && ! -L $file ]] || rm -f "$file" 2>/dev/null || true
+}
+
+# _guard_svcroute_lines_write <lines> - atomically write the active normalized svcroute rules
+# ("<pref>: <norm>" per line) to $GUARD_STATE_DIR/svcroute.lines under watchd's OwnedDir policy
+# (umask 077 -> chmod 644 -> mv). Empty <lines> removes the file.
+_guard_svcroute_lines_write() {
+    local dir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}" file tmp
+    file="$dir/svcroute.lines"
+    if [[ -z ${1:-} ]]; then
+        _guard_record_drop svcroute.lines
+        return 0
+    fi
+    if ! { ensure_owned_dir "${dir%/*}" && ensure_owned_dir "$dir"; }; then
+        log -l WARN "Guards: cannot record svcroute lines in $file"
+        return 0
+    fi
+    tmp="$( ( umask 077; mktemp "$dir/.svcroute.lines.XXXXXX" ) 2>/dev/null )" || {
+        log -l WARN "Guards: cannot record svcroute lines in $file"
+        return 0
+    }
+    if ! { printf '%s\n' "${1%$'\n'}" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$file"; } 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
+        log -l WARN "Guards: cannot record svcroute lines in $file"
+    fi
+    return 0
 }
 
 # _guard_fuse_dir - the directory of the fuse's records: what the minute check compares the
@@ -575,11 +616,11 @@ _guard_release_former() {
     local live p
     local -a recorded=()
     read -ra recorded <<< "$(_guard_record "$1")"
-    if [[ $2 == guard ]]; then
-        live=" $(guard_owner_prefs tunnel) $(guard_owner_prefs xray) "
-    else
-        live=" $(guard_direct_pref) "
-    fi
+    case "$2" in
+        guard)    live=" $(guard_owner_prefs tunnel) $(guard_owner_prefs xray) " ;;
+        svcroute) live=" $(guard_svcroute_prefs 2>/dev/null || true) " ;;
+        *)        live=" $(guard_direct_pref) " ;;
+    esac
     for p in ${recorded[@]+"${recorded[@]}"}; do
         [[ $live == *" $p "* ]] || _guard_pref_clear "$p" "$3" "$2"
     done
@@ -618,6 +659,18 @@ guard_owner_prefs() {
         xray)   printf '%d %d\n' $((direct + 3)) $((direct + 4)) ;;
         *)      return 1 ;;
     esac
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_svcroute_prefs - the two preferences of VPN-only forced service routes, on one line
+# -------------------------------------------------------------------------------------------------
+# Immediately ahead of Tunnel Director's lookup range (pref_base): 16382 16383 with the default
+# pref_base (16384).
+# -------------------------------------------------------------------------------------------------
+guard_svcroute_prefs() {
+    local base="${TUN_DIR_PREF_BASE:-16384}"
+    [[ $base =~ ^[0-9]+$ ]] || return 1
+    printf '%d %d\n' $((10#$base - 2)) $((10#$base - 1))
 }
 
 # -------------------------------------------------------------------------------------------------
@@ -707,7 +760,7 @@ guard_held_touched() {
 # -------------------------------------------------------------------------------------------------
 guard_layout_check() {
     local raw="${TUN_DIR_DIRECT_MARK:-}" td_mask="${TUN_DIR_MARK_MASK:-0x00ff0000}" mark hex direct
-    local masks held="" warning
+    local masks held="" warning svc_p0 svc_p1
     if [[ -z $raw ]]; then
         if ! mark=$(_guard_direct_mark); then
             masks="Tunnel Director's mark field (mark_mask $td_mask)"
@@ -755,6 +808,10 @@ guard_layout_check() {
         log -l ERROR "advanced.tunnel_director.pref_base ${TUN_DIR_PREF_BASE:-16384} must be above $GUARD_ANCHOR_PREF, the fuse's anchor; rules not applied"
         return 1
     fi
+    if [[ -n ${VPN_ONLY_ROUTES:-} && ${TUN_DIR_PREF_BASE:-16384} =~ ^[0-9]+$ ]] && (( 10#${TUN_DIR_PREF_BASE:-16384} - 2 <= GUARD_ANCHOR_PREF )); then
+        log -l ERROR "advanced.tunnel_director.pref_base ${TUN_DIR_PREF_BASE:-16384} leaves no room above $GUARD_ANCHOR_PREF (the fuse's anchor) for VPN-only service routes (pref $((10#${TUN_DIR_PREF_BASE:-16384} - 2))-$((10#${TUN_DIR_PREF_BASE:-16384} - 1))); rules not applied"
+        return 1
+    fi
     direct=$(guard_direct_pref)
     if (( direct + 4 >= 32766 )); then
         log -l ERROR "Guards: the direct rule and the guards would take preferences $direct-$((direct + 4)) and reach main's rule (32766) with pref_base ${TUN_DIR_PREF_BASE:-16384}; rules not applied"
@@ -771,6 +828,13 @@ guard_layout_check() {
     if [[ ${XRAY_RULE_PREF:-} =~ ^[0-9]{1,10}$ ]] && (( 10#$XRAY_RULE_PREF >= direct )); then
         log -l ERROR "advanced.xray.rule_pref $XRAY_RULE_PREF must be below $direct, the direct rule's preference: what TPROXY takes carries the direct mark too, and would be routed to main and dropped instead of reaching Xray; rules not applied"
         return 1
+    fi
+    if [[ -n ${VPN_ONLY_ROUTES:-} && ${XRAY_RULE_PREF:-} =~ ^[0-9]{1,10}$ && ${TUN_DIR_PREF_BASE:-16384} =~ ^[0-9]+$ ]]; then
+        read -r svc_p0 svc_p1 <<< "$(guard_svcroute_prefs)"
+        if (( 10#$XRAY_RULE_PREF == svc_p0 || 10#$XRAY_RULE_PREF == svc_p1 )); then
+            log -l ERROR "advanced.xray.rule_pref $XRAY_RULE_PREF collides with VPN-only service routes ($svc_p0-$svc_p1); rules not applied"
+            return 1
+        fi
     fi
     return 0
 }
@@ -1105,6 +1169,176 @@ guard_list() {
         [[ $line == "$p0:"* || $line == "$p1:"* ]] || continue
         (( ${line%%:*} < 32766 )) || continue
         _guard_is guard "${line#*:}" || continue
+        printf '%s\n' "$line"
+    done <<< "$rules"
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_sync_svcroute <lines> - make VPN-only forced service routes exactly <lines>, make before break
+# -------------------------------------------------------------------------------------------------
+# <lines>: ip rule selectors, one per line, in the order they are to match - such as
+# "from all to 153.61.0.0/16 lookup 2000" followed by "from all to 153.61.0.0/16 prohibit".
+# Uses the same 2-pref make-before-break swap as guard_sync across guard_svcroute_prefs (default
+# 16382 and 16383). Deduplicates lines after _guard_norm (preserving first occurrence order).
+# Records the active preference pair in $GUARD_STATE_DIR/svcroute and exact "<pref>: <norm>"
+# lines in $GUARD_STATE_DIR/svcroute.lines, then releases any former prefs recorded in svcroute.
+# Deliberately excluded from the Merlin fuse (_GUARD_FUSE_PARTS / guard_held).
+# On partial ip rule add failure: logs ERROR, rolls back rules added in this call (in reverse
+# order) so the live preference stays intact and unshadowed, keeps records untouched, and returns 1.
+# An empty <lines> clears both current prefs and any former recorded prefs, and drops svcroute
+# and svcroute.lines.
+# -------------------------------------------------------------------------------------------------
+guard_sync_svcroute() {
+    local lines="${1:-}" prefs p0 p1 rules want="" norm line rec_lines=""
+    local l0 l1 n0 n1 t o
+    local i=0 k=0 rc=0 pre0=0 pre1=0 sub0=0 sub1=0 first=0
+    local -a add=() norms=() sel=() added_now=()
+    prefs=$(guard_svcroute_prefs) || return 1
+    read -r p0 p1 <<< "$prefs"
+    if ! rules=$(ip rule show 2>/dev/null); then
+        log -l ERROR "Guards (svcroute): cannot list the ip rules; service routes stay as they are"
+        return 1
+    fi
+    while IFS= read -r line; do
+        _guard_norm norm "$line"
+        [[ -n $norm && $'\n'$want != *$'\n'"$norm"$'\n'* ]] || continue
+        want+="$norm"$'\n'
+        add+=("$line")
+        norms+=("$norm")
+    done <<< "$lines"
+
+    if [[ -n $want ]] && (( p0 <= GUARD_ANCHOR_PREF || p1 >= 32766 )); then
+        log -l WARN "Guards (svcroute) not installed: prefs $p0-$p1 are outside safe range ($((GUARD_ANCHOR_PREF + 1))-32765)"
+        return 1
+    fi
+
+    _guard_listed l0 "$p0" "$rules" svcroute
+    _guard_listed l1 "$p1" "$rules" svcroute
+
+    if [[ $l0 == "$want" ]]; then
+        # 1. In place already: the first preference...
+        t=$p0 o=$p1 i=${#add[@]}
+    elif [[ $l1 == "$want" ]]; then
+        # ...or the second.
+        t=$p1 o=$p0 i=${#add[@]}
+    else
+        n0=${l0//[!$'\n']/} n1=${l1//[!$'\n']/}
+        n0=${#n0} n1=${#n1}
+        if [[ $want == "$l0"* ]]; then
+            pre0=1
+        fi
+        if [[ $want == "$l1"* ]]; then
+            pre1=1
+        fi
+        if (( pre0 && (!pre1 || n0 >= n1) )); then
+            # 2. The rest appended where the start is: the first preference...
+            t=$p0 o=$p1 i=$n0
+        elif (( pre1 )); then
+            # ...or the second.
+            t=$p1 o=$p0 i=$n1
+        else
+            # 3. Written anew where a part of it is, or where fewer rules are.
+            if _guard_in_order "$l0" "$want"; then
+                sub0=1
+            fi
+            if _guard_in_order "$l1" "$want"; then
+                sub1=1
+            fi
+            if (( sub0 != sub1 )); then
+                first=$sub0
+            elif (( n0 < n1 )); then
+                first=1
+            fi
+            if (( first )); then
+                t=$p0 o=$p1
+            else
+                t=$p1 o=$p0
+            fi
+            _guard_pref_clear "$t" "$rules" svcroute
+        fi
+    fi
+
+    for (( ; i < ${#add[@]}; i++ )); do
+        read -ra sel <<< "${add[i]}"
+        if ! ip rule add pref "$t" "${sel[@]}" 2>/dev/null; then
+            log -l ERROR "Guard (svcroute) not installed at pref $t: ${sel[*]}"
+            rc=1
+            break
+        fi
+        added_now+=("${add[i]}")
+    done
+
+    if [[ $rc -ne 0 ]]; then
+        for (( k = ${#added_now[@]} - 1; k >= 0; k-- )); do
+            read -ra sel <<< "${added_now[k]}"
+            ip rule del pref "$t" "${sel[@]}" 2>/dev/null || true
+        done
+        return 1
+    fi
+
+    _guard_pref_clear "$o" "$rules" svcroute
+    _guard_release_former svcroute svcroute "$rules"
+    if [[ -z $want ]]; then
+        _guard_record_drop svcroute
+        _guard_record_drop svcroute.lines
+        return 0
+    fi
+    _guard_record_set svcroute "$p0 $p1"
+    for norm in ${norms[@]+"${norms[@]}"}; do
+        rec_lines+="$t: $norm"$'\n'
+    done
+    _guard_svcroute_lines_write "$rec_lines"
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_clear_svcroute - remove all VPN-only forced service route rules and records
+# -------------------------------------------------------------------------------------------------
+# Deletes every rule of shape svcroute at current guard_svcroute_prefs and at any former prefs
+# recorded in $GUARD_STATE_DIR/svcroute, then drops svcroute, svcroute.lines, and svcroute.tables.
+# Does not require config.sh (defaults TUN_DIR_PREF_BASE to 16384 and honors recorded prefs).
+# A listing that fails removes nothing and keeps the records so a later retry can still find them.
+# Returns 0.
+# -------------------------------------------------------------------------------------------------
+guard_clear_svcroute() {
+    local prefs="" p0="" p1="" rules
+    if prefs=$(guard_svcroute_prefs 2>/dev/null); then
+        read -r p0 p1 <<< "$prefs"
+    fi
+    if ! rules=$(ip rule show 2>/dev/null); then
+        log -l WARN "Guards (svcroute): cannot list the ip rules; none removed"
+        return 0
+    fi
+    if [[ -n $p0 ]] && (( p0 > GUARD_ANCHOR_PREF )); then
+        _guard_pref_clear "$p0" "$rules" svcroute
+    fi
+    if [[ -n $p1 ]] && (( p1 > GUARD_ANCHOR_PREF )); then
+        _guard_pref_clear "$p1" "$rules" svcroute
+    fi
+    _guard_release_former svcroute svcroute "$rules"
+    _guard_record_drop svcroute
+    _guard_record_drop svcroute.lines
+    _guard_record_drop svcroute.tables
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# guard_list_svcroute - print live VPN-only service route rules as "ip rule show" lists them
+# -------------------------------------------------------------------------------------------------
+# The svcroute rules at guard_svcroute_prefs, in the order listed, for status output: rules of
+# another shape there are omitted, and nothing at or below GUARD_ANCHOR_PREF or from 32766 on
+# is listed.
+# -------------------------------------------------------------------------------------------------
+guard_list_svcroute() {
+    local prefs p0 p1 rules line
+    prefs=$(guard_svcroute_prefs) || return 1
+    read -r p0 p1 <<< "$prefs"
+    rules=$(ip rule show 2>/dev/null) || return 0
+    while IFS= read -r line; do
+        [[ $line == "$p0:"* || $line == "$p1:"* ]] || continue
+        (( ${line%%:*} > GUARD_ANCHOR_PREF && ${line%%:*} < 32766 )) || continue
+        _guard_is svcroute "${line#*:}" || continue
         printf '%s\n' "$line"
     done <<< "$rules"
     return 0

@@ -1289,3 +1289,123 @@ EOF
     run grep -E 'jq.*(\btest\(|\bmatch\(|\bsub\(|\bgsub\(|\bscan\(|\bsplits\()' "$src"
     assert_failure
 }
+
+# ============================================================================
+# config.sh: VPN_ONLY_ROUTES_PRESENT and VPN_ONLY_ROUTES
+# ============================================================================
+
+# Helper: source config.sh in a fresh bash subshell and print VPN_ONLY_ROUTES_PRESENT and VPN_ONLY_ROUTES.
+load_routes_vars() {
+    local cfg="$1"
+    bash -c '
+        export VPD_CONFIG_FILE="$1"
+        source "$2/config.sh"
+        printf "%s\n%s\n" "$VPN_ONLY_ROUTES_PRESENT" "$VPN_ONLY_ROUTES"
+    ' _ "$cfg" "$LIB_DIR"
+}
+
+@test "config.sh: VPN_ONLY_ROUTES_PRESENT is 0 when routes absent/non-object and 1 for empty or populated object" {
+    local cfg
+
+    # .vpn_only absent entirely
+    cfg="$(make_config 'del(.vpn_only)')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "0"
+    assert_line --index 1 ""
+
+    # .vpn_only present with services only (v0.27.0 format)
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"]}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "0"
+    assert_line --index 1 ""
+
+    # .vpn_only.routes is non-object (array / string / null)
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"], "routes": ["ovpnc1"]}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "0"
+    assert_line --index 1 ""
+
+    # .vpn_only.routes is empty object {}
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"], "routes": {}}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "1"
+    assert_line --index 1 ""
+
+    # .vpn_only.routes is populated object
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "1"
+    assert_line --index 1 "anthropic=ovpnc1"
+}
+
+@test "config.sh: VPN_ONLY_ROUTES preserves tunnel case, lowercases service ID, preserves empty values, and sanitizes control chars" {
+    local cfg
+
+    # Preserves tunnel case (OpenVPN0, wg0.5, my-awg_1), lowercases service ID, preserves empty value
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"], "routes": {"Anthropic": "OpenVPN0", "Foo": "wg0.5", "BAR": "my-awg_1", "empty_svc": ""}}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "1"
+    assert_line --index 1 "anthropic=OpenVPN0 bar=my-awg_1 empty_svc= foo=wg0.5"
+
+    # Sanitizes whitespace/control chars (and '=' in keys) to ?, non-string values become ?
+    cfg="$(make_config '.vpn_only = {"services": [], "routes": {"svc a": "ovpn\tc1", "svc\nb": "bad\u007fval", "anthropic=extra": "ovpnc1", "num_svc": 123, "null_svc": null}}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "1"
+    assert_line --index 1 "anthropic?extra=ovpnc1 null_svc=? num_svc=? svc?a=ovpn?c1 svc?b=bad?val"
+}
+
+@test "config.sh: VPN_ONLY_ROUTES resolves case-variant duplicate keys deterministically" {
+    local cfg
+
+    # Exact lowercase key beats mixed-case key regardless of order
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"], "routes": {"Anthropic": "ovpnc2", "anthropic": "ovpnc1"}}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "1"
+    assert_line --index 1 "anthropic=ovpnc1"
+
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1", "Anthropic": "ovpnc2"}}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "1"
+    assert_line --index 1 "anthropic=ovpnc1"
+
+    # Without exact lowercase key, lexicographically first raw key by byte order wins ("ANTHROPIC" < "Anthropic")
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"], "routes": {"ANTHROPIC": "ovpnc2", "Anthropic": "ovpnc1"}}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "1"
+    assert_line --index 1 "anthropic=ovpnc2"
+
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"], "routes": {"Anthropic": "ovpnc1", "ANTHROPIC": "ovpnc2"}}')"
+    run load_routes_vars "$cfg"
+    assert_success
+    assert_line --index 0 "1"
+    assert_line --index 1 "anthropic=ovpnc2"
+}
+
+@test "config.sh: VPN_ONLY_ROUTES_PRESENT and VPN_ONLY_ROUTES are readonly" {
+    local cfg
+    cfg="$(make_config '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}')"
+
+    run bash -c '
+        export VPD_CONFIG_FILE="$1"
+        source "$2/config.sh"
+        VPN_ONLY_ROUTES_PRESENT=0
+    ' _ "$cfg" "$LIB_DIR"
+    assert_failure
+
+    run bash -c '
+        export VPD_CONFIG_FILE="$1"
+        source "$2/config.sh"
+        VPN_ONLY_ROUTES=""
+    ' _ "$cfg" "$LIB_DIR"
+    assert_failure
+}

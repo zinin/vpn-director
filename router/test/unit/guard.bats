@@ -1777,3 +1777,294 @@ fuse_layout() {
     assert_failure
     assert_output --partial "advanced.xray.rule_pref 1 must be above 1, the fuse's anchor; rules not applied"
 }
+
+# ============================================================================
+# VPN-only forced service routes (svcroute)
+# ============================================================================
+
+@test "guard_svcroute_prefs: defaults to 16382 16383 and follows TUN_DIR_PREF_BASE" {
+    load_guard
+    assert_equal "$(guard_svcroute_prefs)" "16382 16383"
+    TUN_DIR_PREF_BASE=20000
+    assert_equal "$(guard_svcroute_prefs)" "19998 19999"
+    TUN_DIR_PREF_BASE=4
+    assert_equal "$(guard_svcroute_prefs)" "2 3"
+}
+
+@test "_guard_is svcroute: matches only destination lookup/prohibit rules without iif or fwmark" {
+    load_guard
+    run _guard_is svcroute "from all to 153.61.0.0/16 lookup 2000"
+    assert_success
+    run _guard_is svcroute "from all to 153.61.0.0/16 lookup wg0.5"
+    assert_success
+    run _guard_is svcroute "from all to 160.79.104.0/21 prohibit"
+    assert_success
+    run _guard_is svcroute "from all to 1.2.3.4 lookup ovpnc1 "
+    assert_success
+
+    local bad
+    for bad in \
+        "from all lookup local" \
+        "from all lookup main" \
+        "from all nop" \
+        "from all fwmark 0x200/0x200 lookup main" \
+        "from all fwmark 0x10000/0xff0000 lookup 2000" \
+        "from all fwmark 0x10000/0xff0000 prohibit" \
+        "from 192.168.1.5 to 153.61.0.0/16 lookup 2000" \
+        "from 192.168.1.5 iif br0 lookup wgc1" \
+        "from all to 153.61.0.0/16 iif br0 lookup 2000" \
+        "from 192.168.1.5 iif br0 goto 1"; do
+        run _guard_is svcroute "$bad"
+        assert_failure
+    done
+}
+
+@test "guard_layout_check: enforces svcroute bounds and Xray pref separation only when VPN_ONLY_ROUTES is non-empty" {
+    load_guard
+
+    # Defaults accepted when VPN_ONLY_ROUTES is configured
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    XRAY_RULE_PREF=200
+    run guard_layout_check
+    assert_success
+    refute_output
+
+    # pref_base=3 puts svcroute at 1-2, colliding with GUARD_ANCHOR_PREF=1
+    TUN_DIR_PREF_BASE=3
+    XRAY_RULE_PREF=""
+    run guard_layout_check
+    assert_failure
+    assert_output --partial "ERROR"
+    assert_output --partial "pref_base 3"
+
+    # pref_base=4 puts svcroute at 2-3 (above anchor 1) -> accepted
+    TUN_DIR_PREF_BASE=4
+    run guard_layout_check
+    assert_success
+    refute_output
+
+    # XRAY_RULE_PREF colliding with svcroute prefs 16382 or 16383 -> refused
+    TUN_DIR_PREF_BASE=16384
+    XRAY_RULE_PREF=16382
+    run guard_layout_check
+    assert_failure
+    assert_output --partial "ERROR"
+    assert_output --partial "16382"
+
+    XRAY_RULE_PREF=16383
+    run guard_layout_check
+    assert_failure
+    assert_output --partial "ERROR"
+    assert_output --partial "16383"
+
+    # Without VPN_ONLY_ROUTES, existing bounds stay untouched
+    VPN_ONLY_ROUTES=""
+    TUN_DIR_PREF_BASE=3
+    XRAY_RULE_PREF=""
+    run guard_layout_check
+    assert_success
+    refute_output
+
+    TUN_DIR_PREF_BASE=16384
+    XRAY_RULE_PREF=16382
+    run guard_layout_check
+    assert_success
+    refute_output
+}
+
+@test "guard_sync_svcroute: installs ordered rules (including dotted/numeric tables), is idempotent, and records state" {
+    load_guard
+    local list=$'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit\nfrom all to 160.79.104.0/21 lookup wg0.5\nfrom all to 160.79.104.0/21 prohibit\nfrom all to 216.73.216.0/22 lookup 111\nfrom all to 216.73.216.0/22 prohibit\nfrom all to 153.61.0.0/16 lookup 2000'
+
+    ( umask 0; guard_sync_svcroute "$list" )
+    run ip rule show
+    assert_line --index 1 $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line --index 2 $'16382:\tfrom all to 153.61.0.0/16 prohibit'
+    assert_line --index 3 $'16382:\tfrom all to 160.79.104.0/21 lookup wg0.5'
+    assert_line --index 4 $'16382:\tfrom all to 160.79.104.0/21 prohibit'
+    assert_line --index 5 $'16382:\tfrom all to 216.73.216.0/22 lookup wgc1'
+    assert_line --index 6 $'16382:\tfrom all to 216.73.216.0/22 prohibit'
+    assert_equal "${#lines[@]}" 7
+    refute_line --partial '16383:'
+
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382 16383"
+    assert_equal "$(stat -c '%a' "$GUARD_STATE_DIR/svcroute.lines")" "644"
+    run cat "$GUARD_STATE_DIR/svcroute.lines"
+    assert_output "$(cat <<'EOF'
+16382: from all to 153.61.0.0/16 lookup 2000
+16382: from all to 153.61.0.0/16 prohibit
+16382: from all to 160.79.104.0/21 lookup wg0.5
+16382: from all to 160.79.104.0/21 prohibit
+16382: from all to 216.73.216.0/22 lookup wgc1
+16382: from all to 216.73.216.0/22 prohibit
+EOF
+)"
+
+    # Repeat call is idempotent (zero ip rule add/del calls)
+    : > /tmp/bats_ip_calls.log
+    run guard_sync_svcroute "$list"
+    assert_success
+    refute grep -qE '^ip rule (add|del)' /tmp/bats_ip_calls.log
+
+    # Leaves fuse parts, held rules, and fuse state completely untouched
+    [[ " $_GUARD_FUSE_PARTS " != *" svcroute "* ]]
+    run guard_held
+    refute_output
+    [ ! -e "$GUARD_STATE_DIR/fuse" ]
+}
+
+@test "guard_sync_svcroute: swaps to alternate pref make-before-break on change and updates svcroute.lines" {
+    load_guard
+    guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+
+    log_rule_changes
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2001\nfrom all to 153.61.0.0/16 prohibit'
+    assert_success
+    last_add_before_first_del "$BATS_TEST_TMPDIR/order.log"
+
+    run cat "$BATS_TEST_TMPDIR/order.log"
+    assert_line --index 0 'ip rule add pref 16383 from all to 153.61.0.0/16 lookup 2001'
+    assert_line --index 1 'ip rule add pref 16383 from all to 153.61.0.0/16 prohibit'
+    assert_line --index 2 'ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2000'
+    assert_line --index 3 'ip rule del pref 16382 from all to 153.61.0.0/16 prohibit'
+
+    run ip rule show
+    assert_line --index 1 $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
+    assert_line --index 2 $'16383:\tfrom all to 153.61.0.0/16 prohibit'
+    refute_line --partial '16382:'
+    run cat "$GUARD_STATE_DIR/svcroute.lines"
+    assert_output $'16383: from all to 153.61.0.0/16 lookup 2001\n16383: from all to 153.61.0.0/16 prohibit'
+}
+
+@test "guard_sync_svcroute: cleans up former prefs after TUN_DIR_PREF_BASE moves (distant and overlapping)" {
+    load_guard
+    local list=$'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    guard_sync_svcroute "$list"
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382 16383"
+
+    # Overlapping shift by +1: 16382 16383 -> 16383 16384
+    TUN_DIR_PREF_BASE=16385
+    log_rule_changes
+    run guard_sync_svcroute "$list"
+    assert_success
+    last_add_before_first_del "$BATS_TEST_TMPDIR/order.log"
+    run ip rule show
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 prohibit'
+    refute_line --partial '16382:'
+    refute_line --partial '16384:'
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16383 16384"
+
+    # Distant move: 16383 16384 -> 19998 19999
+    TUN_DIR_PREF_BASE=20000
+    : > "$BATS_TEST_TMPDIR/order.log"
+    run guard_sync_svcroute "$list"
+    assert_success
+    last_add_before_first_del "$BATS_TEST_TMPDIR/order.log"
+    run ip rule show
+    assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'19998:\tfrom all to 153.61.0.0/16 prohibit'
+    refute_line --partial '16383:'
+    refute_line --partial '16384:'
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "19998 19999"
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.lines")" $'19998: from all to 153.61.0.0/16 lookup 2000\n19998: from all to 153.61.0.0/16 prohibit'
+}
+
+@test "guard_sync_svcroute: partial ip rule add failure returns 1 and keeps live pref and records intact" {
+    load_guard
+    guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    # Swap once so live rules sit on 16383 (the higher pref) to also verify p0=16382 does not leave a shadowing rule
+    guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2001\nfrom all to 153.61.0.0/16 prohibit'
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.lines")" $'16383: from all to 153.61.0.0/16 lookup 2001\n16383: from all to 153.61.0.0/16 prohibit'
+
+    ip() {
+        [[ ${1:-} == rule && ${2:-} == add && " $* " == *" 2002 "* ]] && return 2
+        command ip "$@"
+    }
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2002\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    grep -q 'ERROR.*153\.61\.0\.0/16.*2002' "$LOG_FILE"
+
+    unset -f ip
+    run ip rule show
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 prohibit'
+    refute_line --partial '16382:'
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382 16383"
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.lines")" $'16383: from all to 153.61.0.0/16 lookup 2001\n16383: from all to 153.61.0.0/16 prohibit'
+}
+
+@test "guard_sync_svcroute: empty list clears rules and drops svcroute state files" {
+    load_guard
+    guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    run guard_sync_svcroute ""
+    assert_success
+    run ip rule show
+    refute_line --partial '16382:'
+    refute_line --partial '16383:'
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+}
+
+@test "guard_list_svcroute and guard_clear_svcroute: manage svcroute at current and former prefs without touching other shapes or needing config.sh" {
+    load_guard
+    guard_direct_ensure
+    guard_sync tunnel $'from 192.168.1.5 iif br0 lookup wgc1\nfrom 192.168.1.5 iif br0 prohibit'
+    ip rule add pref 16384 fwmark 0x10000/0xff0000 lookup 2000
+    ip rule add pref 16382 fwmark 0x30000/0xff0000 lookup 2003
+
+    # Install svcroute at custom pref_base=20000 (19998/19999) and also place a rule at default 16382
+    TUN_DIR_PREF_BASE=20000
+    guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    printf 'anthropic ovpnc1 2000\n' > "$GUARD_STATE_DIR/svcroute.tables"
+
+    run guard_list_svcroute
+    assert_success
+    assert_output $'19998:\tfrom all to 153.61.0.0/16 lookup 2000\n19998:\tfrom all to 153.61.0.0/16 prohibit'
+
+    # Also add a live svcroute rule at default pref 16382 and unset TUN_DIR_PREF_BASE (no config.sh)
+    ip rule add pref 16382 from all to 160.79.104.0/21 prohibit
+    unset TUN_DIR_PREF_BASE
+
+    run guard_list_svcroute
+    assert_success
+    assert_output $'16382:\tfrom all to 160.79.104.0/21 prohibit'
+
+    run guard_clear_svcroute
+    assert_success
+
+    # Both current (16382) and former recorded (19998) svcroute rules are gone
+    run ip rule show
+    refute_line --partial 'to 153.61.0.0/16'
+    refute_line --partial 'to 160.79.104.0/21'
+    # Non-svcroute rules at 16382, 16384, 16894, 16895 are untouched
+    assert_line $'16382:\tfrom all fwmark 0x30000/0xff0000 lookup 2003'
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+    assert_line $'16894:\tfrom all fwmark 0x200/0x200 lookup main'
+    assert_line $'16895:\tfrom 192.168.1.5 iif br0 lookup wgc1'
+    assert_line $'16895:\tfrom 192.168.1.5 iif br0 prohibit'
+
+    # All three svcroute state files dropped
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+}
+
+@test "guard_sync_svcroute: refuses unsafe prefs and refuses symlinked GUARD_STATE_DIR for svcroute.lines" {
+    load_guard
+    TUN_DIR_PREF_BASE=3
+    : > /tmp/bats_ip_calls.log
+    run guard_sync_svcroute 'from all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    assert_output --partial "WARN"
+    refute grep -qE '^ip rule (add|del)' /tmp/bats_ip_calls.log
+
+    TUN_DIR_PREF_BASE=16384
+    mkdir "$BATS_TEST_TMPDIR/elsewhere"
+    ln -s "$BATS_TEST_TMPDIR/elsewhere" "$GUARD_STATE_DIR"
+    run _guard_svcroute_lines_write '16382: from all to 153.61.0.0/16 prohibit'
+    assert_success
+    assert_output --partial "WARN"
+    run ls -A "$BATS_TEST_TMPDIR/elsewhere"
+    refute_output
+}
