@@ -2405,3 +2405,222 @@ EOF
     assert_output --partial "forced -> ovpnc1 (tun11): active"
     assert_output --partial "any VPN"
 }
+
+# ============================================================================
+# Review round 1: query helper rc propagation, table == "-", guard, dedup & overlap status
+# ============================================================================
+
+@test "vpnonly query helpers: propagate rc 1 on resolver failure vs rc 0 on disable/block-only" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # 1. Explicit disable -> rc 0, empty stdout
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES=""
+    VPN_ONLY_ROUTES=""
+    local fn
+    for fn in vpnonly_route_tunnels vpnonly_forced_entries vpnonly_forced_cidrs; do
+        run "$fn"
+        assert_success
+        assert_output ""
+    done
+
+    # 2. Block-only active config -> rc 0, empty stdout
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES=""
+    for fn in vpnonly_route_tunnels vpnonly_forced_entries vpnonly_forced_cidrs; do
+        run "$fn"
+        assert_success
+        assert_output ""
+    done
+
+    # Apply a forced route so vpnonly_active is true
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    run vpnonly_apply
+    assert_success
+
+    # 3. Case 2 refusal (routes-only with unknown service while active) -> rc 1, empty stdout
+    VPN_ONLY_CONFIG_PRESENT=0
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES=""
+    VPN_ONLY_ROUTES="no_such_service=ovpnc1"
+    for fn in vpnonly_route_tunnels vpnonly_forced_entries vpnonly_forced_cidrs; do
+        run "$fn"
+        assert_failure 1
+        assert_output ""
+    done
+
+    # 4. Missing/invalid catalog while services configured -> rc 1, empty stdout
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_CATALOG_FILE="$BATS_TEST_TMPDIR/missing-catalog.json"
+    for fn in vpnonly_route_tunnels vpnonly_forced_entries vpnonly_forced_cidrs; do
+        run "$fn"
+        assert_failure 1
+        assert_output ""
+    done
+}
+
+@test "vpnonly_status_json: missing svcroute.tables or table '-' with prohibit-only rules reports rules_ok=false and degraded" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # (a) Missing svcroute.tables while svcroute.lines exists -> rules_ok: false, degraded
+    rm -f "$GUARD_STATE_DIR/svcroute.tables"
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.route_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"svcroute.tables"* ]]
+
+    # (b) svcroute.tables records 'anthropic ovpnc1 -' with prohibit-only svcroute.lines -> rules_ok: false, degraded
+    install_mock_svcroute_for_anthropic ovpnc1 - 0
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.route_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"svcroute.tables"* ]]
+
+    # (c) svcroute.tables records table 2000, but svcroute.lines has prohibit-only (no lookup 2000) -> rules_ok: false, degraded
+    printf 'anthropic ovpnc1 2000\n' > "$GUARD_STATE_DIR/svcroute.tables"
+    ip -4 route replace default via 10.8.0.1 dev tun11 table 2000
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+}
+
+@test "vpnonly_routes_needs_repair: safely returns 0 when _guard_listing_norm is undeclared" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Run inside a strict set -euo pipefail subshell (bats `run` disables errexit inside functions)
+    run bash -c '
+        set -euo pipefail
+        source "$1/common.sh"
+        source "$1/firewall.sh"
+        source "$1/vpnonly.sh" --source-only
+        vpnonly_routes_needs_repair
+    ' _ "$LIB_DIR"
+    assert_success
+    assert_output ""
+}
+
+@test "_vpnonly_parse_routes_str: deterministic case-variant dedup and malformed token handling" {
+    setup_vpnonly_stateful
+    : > "$LOG_FILE"
+
+    # Exact lowercase wins over mixed-case regardless of order
+    _vpnonly_parse_routes_str "Anthropic=ovpnc1 anthropic=ovpnc2" 0
+    assert_equal "${#_VPNONLY_PR_KEYS[@]}" "1"
+    assert_equal "${_VPNONLY_PR_KEYS[0]}" "anthropic"
+    assert_equal "${_VPNONLY_PR_VALS[0]}" "ovpnc2"
+
+    _vpnonly_parse_routes_str "anthropic=ovpnc2 Anthropic=ovpnc1" 0
+    assert_equal "${#_VPNONLY_PR_KEYS[@]}" "1"
+    assert_equal "${_VPNONLY_PR_VALS[0]}" "ovpnc2"
+
+    # Without exact lowercase, lexicographically first raw key in C byte order wins ("ANTHROPIC" < "Anthropic")
+    _vpnonly_parse_routes_str "Anthropic=ovpnc2 ANTHROPIC=ovpnc1" 0
+    assert_equal "${#_VPNONLY_PR_KEYS[@]}" "1"
+    assert_equal "${_VPNONLY_PR_KEYS[0]}" "anthropic"
+    assert_equal "${_VPNONLY_PR_VALS[0]}" "ovpnc1"
+
+    _vpnonly_parse_routes_str "ANTHROPIC=ovpnc1 Anthropic=ovpnc2" 0
+    assert_equal "${#_VPNONLY_PR_KEYS[@]}" "1"
+    assert_equal "${_VPNONLY_PR_VALS[0]}" "ovpnc1"
+
+    # Malformed token without '=' is ignored with WARN while valid token is kept
+    : > "$LOG_FILE"
+    _vpnonly_parse_routes_str "bogus_no_equals anthropic=ovpnc1" 0
+    assert_equal "${#_VPNONLY_PR_KEYS[@]}" "1"
+    assert_equal "${_VPNONLY_PR_KEYS[0]}" "anthropic"
+    assert_equal "${_VPNONLY_PR_VALS[0]}" "ovpnc1"
+    run grep -E "WARN.*bogus_no_equals" "$LOG_FILE"
+    assert_success
+}
+
+@test "vpnonly_status_json: two overlapping forced services report independent accurate status" {
+    export VPD_PLATFORM=merlin
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CATALOG_FILE="$(make_two_service_catalog)"
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="svc_a svc_b"
+    VPN_ONLY_ROUTES="svc_a=ovpnc1 svc_b=ovpnc2"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    local rules_lines
+    rules_lines="$(cat <<'EOF'
+from all to 198.51.100.0/24 lookup 2000
+from all to 198.51.100.0/24 prohibit
+from all to 203.0.113.0/24 lookup 2000
+from all to 203.0.113.0/24 prohibit
+from all to 192.0.2.0/24 lookup 2001
+from all to 192.0.2.0/24 prohibit
+EOF
+)"
+    guard_sync_svcroute "$rules_lines"
+    mkdir -p "$GUARD_STATE_DIR"
+    printf 'svc_a ovpnc1 2000\nsvc_b ovpnc2 2001\n' > "$GUARD_STATE_DIR/svcroute.tables"
+    ip -4 route replace default via 10.8.0.1 dev tun11 table 2000
+    ip -4 route replace default via 10.9.0.1 dev tun12 table 2001
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_a.tunnel')" "ovpnc1"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_a.iface')" "tun11"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_a.state')" "active"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_a.rules_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_a.route_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_a.bypass_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.tunnel')" "ovpnc2"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.iface')" "tun12"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.state')" "active"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.rules_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.route_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.bypass_ok')" "true"
+
+    # Drop svc_b's default route: svc_a stays active while svc_b becomes tunnel_down
+    ip -4 route flush table 2001
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_a.state')" "active"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.state')" "tunnel_down"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.rules_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.route_ok')" "false"
+}

@@ -1414,8 +1414,8 @@ _vpnonly_collect_route_statuses() {
         read -r fallback_pref _p1 <<< "$(guard_svcroute_prefs 2>/dev/null || true)" || true
     fi
 
-    local claimed_cidrs=" " tok svc tunnel iface svc_rec_tun svc_table svc_tun_mismatch
-    local cat_cidrs cidr cnorm rline matched_for_cidr active_pref preempt_info
+    local claimed_cidrs=" " tok svc tunnel iface svc_rec_tun svc_table svc_table_label svc_tun_mismatch svc_no_table
+    local cat_cidrs cidr cnorm rline matched_for_cidr has_lookup_for_cidr active_pref preempt_info
     local rules_ok route_ok bypass_ok filter_route_ok preempt_ok r_state r_error
     local -a svc_cidrs=() err_parts=()
 
@@ -1426,9 +1426,12 @@ _vpnonly_collect_route_statuses() {
         iface="$(_vpnonly_kv_get "$ifaces_str" "$svc" || true)"
         read -r svc_rec_tun svc_table <<< "$(_vpnonly_svcroute_table_for "$svcroute_tables_content" "$svc")"
         svc_tun_mismatch=0
+        svc_no_table=0
         if [[ -n $tunnel && $svc_rec_tun != "-" && $svc_rec_tun != "$tunnel" ]]; then
             svc_tun_mismatch=1
             svc_table="-"
+        elif [[ $svc_table == "-" ]]; then
+            svc_no_table=1
         fi
 
         svc_cidrs=()
@@ -1443,14 +1446,19 @@ _vpnonly_collect_route_statuses() {
             read -ra svc_cidrs <<< "$forced_cidrs_str" || true
         fi
 
-        # 1. svcroute ip rules check
+        # 1. svcroute ip rules check: require an assigned lookup table and live lookup + recorded rules
         rules_ok=0
         active_pref=""
-        if (( svc_tun_mismatch == 0 && svcroute_lines_exists == 1 && ${#svc_cidrs[@]} > 0 )); then
+        svc_table_label=""
+        if [[ $svc_table != "-" ]]; then
+            svc_table_label="$(rt_table_label "$svc_table" 2>/dev/null || printf '%s' "$svc_table")"
+        fi
+        if (( svc_tun_mismatch == 0 && svc_no_table == 0 && svcroute_lines_exists == 1 && ${#svc_cidrs[@]} > 0 )); then
             rules_ok=1
             for cidr in "${svc_cidrs[@]}"; do
                 cnorm="${cidr%/32}"
                 matched_for_cidr=0
+                has_lookup_for_cidr=0
                 while IFS= read -r rline; do
                     [[ -n $rline ]] || continue
                     if [[ $rline == *": from all to ${cnorm} "* ]]; then
@@ -1458,10 +1466,12 @@ _vpnonly_collect_route_statuses() {
                         [[ -n $active_pref ]] || active_pref="${rline%%:*}"
                         if [[ $'\n'$norm_rules$'\n' != *$'\n'"$rline"$'\n'* ]]; then
                             rules_ok=0
+                        elif [[ $rline == *": from all to ${cnorm} lookup ${svc_table_label}" ]]; then
+                            has_lookup_for_cidr=1
                         fi
                     fi
                 done <<< "$svcroute_lines_content"
-                if (( matched_for_cidr == 0 )); then
+                if (( matched_for_cidr == 0 || has_lookup_for_cidr == 0 )); then
                     rules_ok=0
                 fi
             done
@@ -1532,6 +1542,8 @@ _vpnonly_collect_route_statuses() {
             if (( rules_ok == 0 )); then
                 if (( svc_tun_mismatch == 1 )); then
                     err_parts+=("Service route ip rules point to tunnel '$svc_rec_tun' instead of '$tunnel' for $svc")
+                elif (( svc_no_table == 1 )); then
+                    err_parts+=("No routing table assigned in svcroute.tables for $svc ($tunnel)")
                 else
                     err_parts+=("Service route ip rules (svcroute) are missing or drifted for $svc")
                 fi
@@ -1621,7 +1633,7 @@ vpnonly_active() {
 # -------------------------------------------------------------------------------------------------
 vpnonly_route_tunnels() {
     local entry tunnel seen=" "
-    _vpnonly_resolve_config --quiet || return 0
+    _vpnonly_resolve_config --quiet || return 1
     [[ $_VPNONLY_RES_ACTION == "apply" ]] || return 0
     for entry in ${_VPNONLY_RES_ROUTES[@]+"${_VPNONLY_RES_ROUTES[@]}"}; do
         tunnel="${entry#*=}"
@@ -1638,7 +1650,7 @@ vpnonly_route_tunnels() {
 # -------------------------------------------------------------------------------------------------
 vpnonly_forced_entries() {
     local entry
-    _vpnonly_resolve_config --quiet || return 0
+    _vpnonly_resolve_config --quiet || return 1
     [[ $_VPNONLY_RES_ACTION == "apply" ]] || return 0
     for entry in ${_VPNONLY_RES_FORCED_ENTRIES[@]+"${_VPNONLY_RES_FORCED_ENTRIES[@]}"}; do
         printf '%s\n' "$entry"
@@ -1651,7 +1663,7 @@ vpnonly_forced_entries() {
 # -------------------------------------------------------------------------------------------------
 vpnonly_forced_cidrs() {
     local cidr
-    _vpnonly_resolve_config --quiet || return 0
+    _vpnonly_resolve_config --quiet || return 1
     [[ $_VPNONLY_RES_ACTION == "apply" ]] || return 0
     for cidr in ${_VPNONLY_RES_FORCED_CIDRS[@]+"${_VPNONLY_RES_FORCED_CIDRS[@]}"}; do
         printf '%s\n' "$cidr"
@@ -1946,6 +1958,7 @@ vpnonly_routes_needs_repair() {
     local lines_file="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/svcroute.lines"
     if [[ -f $lines_file && ! -L $lines_file && -O $lines_file && -s $lines_file ]]; then
         local rules norm_rules rec_line
+        declare -F _guard_listing_norm >/dev/null 2>&1 || return 0
         rules="$(ip rule show 2>/dev/null)" || return 0
         norm_rules="$(_guard_listing_norm "$rules")"
         while IFS= read -r rec_line; do
