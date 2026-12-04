@@ -1,23 +1,57 @@
 package vpnconfig
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+)
+
+// VPN-only service policy modes.
+const (
+	VPNOnlyModeOff    = "off"
+	VPNOnlyModeBlock  = "block"
+	VPNOnlyModeTunnel = "tunnel"
 )
 
 // ErrUnknownVPNOnlyService is returned when a caller names a VPN-only service
 // ID that is not in the static catalog.
 var ErrUnknownVPNOnlyService = errors.New("unknown vpn-only service")
 
-// VPNOnlyConfig holds the configured VPN-only service IDs in vpn-director.json.
-// The field on VPNDirectorConfig is a pointer with omitempty so configs that
-// never configured vpn_only omit the key, whereas an explicit disable writes
-// `"vpn_only":{"services":[]}` (non-nil pointer and non-nil empty slice) so
-// lib/vpnonly.sh can distinguish an explicit disable from an older daemon save
-// that dropped the key.
+// ErrInvalidVPNOnlyMode is returned when a caller specifies an unsupported
+// VPN-only policy mode.
+var ErrInvalidVPNOnlyMode = errors.New("invalid vpn-only mode")
+
+// ErrInvalidVPNOnlyTunnel is returned when a forced-tunnel target is empty,
+// reserved ("xray" or "main"), or contains whitespace/control characters.
+var ErrInvalidVPNOnlyTunnel = errors.New("invalid vpn-only tunnel")
+
+// VPNOnlyConfig holds the configured VPN-only service IDs and optional forced
+// tunnel routes in vpn-director.json. The field on VPNDirectorConfig is a
+// pointer with omitempty so configs that never configured vpn_only omit the key,
+// whereas an explicit disable writes `"vpn_only":{"services":[],"routes":{}}`.
+// MarshalJSON omits "routes" only when Routes == nil (preserving unmigrated
+// v0.27.0 configs across unrelated saves) while writing `"routes":{}` whenever
+// Routes is non-nil empty.
 type VPNOnlyConfig struct {
-	Services []string `json:"services"`
+	Services []string          `json:"services"`
+	Routes   map[string]string `json:"routes,omitempty"`
+}
+
+// MarshalJSON omits "routes" only when Routes is nil, preserving explicit empty
+// maps ("routes": {}) so shell config recovery distinguishes an explicit
+// tunnel -> block transition from an older daemon save.
+func (c VPNOnlyConfig) MarshalJSON() ([]byte, error) {
+	type plain VPNOnlyConfig
+	var routes *map[string]string
+	if c.Routes != nil {
+		r := c.Routes
+		routes = &r
+	}
+	return json.Marshal(struct {
+		plain
+		Routes *map[string]string `json:"routes,omitempty"`
+	}{plain: plain(c), Routes: routes})
 }
 
 // VPNOnlyServiceSpec describes one static service entry in the VPN-only
@@ -31,17 +65,31 @@ type VPNOnlyServiceSpec struct {
 	CIDRs       []string `json:"cidrs"`
 }
 
+// VPNOnlyRouteRuntimeStatus describes live kernel forced-routing enforcement for
+// a single service reported by `vpn-director.sh status vpn-only --json`.
+type VPNOnlyRouteRuntimeStatus struct {
+	Tunnel   string `json:"tunnel"`
+	Iface    string `json:"iface"`
+	State    string `json:"state"` // active, stopped, tunnel_down, degraded
+	RulesOK  bool   `json:"rules_ok"`
+	RouteOK  bool   `json:"route_ok"`
+	BypassOK bool   `json:"bypass_ok"`
+	Error    string `json:"error"`
+}
+
 // VPNOnlyRuntimeStatus is the live kernel enforcement document printed by
 // `vpn-director.sh status vpn-only --json`.
 type VPNOnlyRuntimeStatus struct {
-	Active       bool     `json:"active"`
-	Services     []string `json:"services"`
-	Prefixes     []string `json:"prefixes"`
-	Layer1OK     bool     `json:"layer1_ok"`
-	Layer2Active bool     `json:"layer2_active"`
-	Layer2Routes int      `json:"layer2_routes"`
-	IPv6Enabled  bool     `json:"ipv6_enabled"`
-	LastError    string   `json:"last_error"`
+	Active       bool                                 `json:"active"`
+	Stopped      bool                                 `json:"stopped"`
+	Services     []string                             `json:"services"`
+	Routes       map[string]VPNOnlyRouteRuntimeStatus `json:"routes,omitempty"`
+	Prefixes     []string                             `json:"prefixes"`
+	Layer1OK     bool                                 `json:"layer1_ok"`
+	Layer2Active bool                                 `json:"layer2_active"`
+	Layer2Routes int                                  `json:"layer2_routes"`
+	IPv6Enabled  bool                                 `json:"ipv6_enabled"`
+	LastError    string                               `json:"last_error"`
 }
 
 var knownVPNOnlyServices = []VPNOnlyServiceSpec{
@@ -132,27 +180,87 @@ func VPNOnlyEnabled(cfg *VPNDirectorConfig, id string) bool {
 	return false
 }
 
-// SetVPNOnlyService enables or disables the cataloged service id in cfg.
-// It returns ErrUnknownVPNOnlyService if id is not in the static catalog.
-// Disabling the last service keeps cfg.VPNOnly as &VPNOnlyConfig{Services: []string{}}
-// (never nil) so JSON writes `"vpn_only":{"services":[]}` explicitly.
-func SetVPNOnlyService(cfg *VPNDirectorConfig, id string, enabled bool) error {
-	if cfg == nil {
-		return errors.New("vpn config is nil")
+// lookupCaseInsensitive finds canonicalKey (ASCII lowercase) in m with
+// deterministic tie-breaking: exact canonical lowercase key wins if present,
+// else the lexicographically smallest matching key in byte order.
+func lookupCaseInsensitive[V any](m map[string]V, canonicalKey string) (V, bool) {
+	var zero V
+	if len(m) == 0 {
+		return zero, false
+	}
+	key := asciiLower(canonicalKey)
+	if v, ok := m[key]; ok {
+		return v, true
+	}
+	bestKey := ""
+	var bestVal V
+	found := false
+	for k, v := range m {
+		if asciiLower(k) != key {
+			continue
+		}
+		if !found || k < bestKey {
+			bestKey = k
+			bestVal = v
+			found = true
+		}
+	}
+	return bestVal, found
+}
+
+// ValidateVPNOnlyTunnel checks that tunnel is a valid forced-tunnel target ID:
+// non-empty, neither "xray" nor "main", and free of ASCII whitespace or control
+// characters (<= 32 or == 127).
+func ValidateVPNOnlyTunnel(tunnel string) error {
+	if tunnel == "" || tunnel == "xray" || tunnel == "main" {
+		return fmt.Errorf("%w: %q", ErrInvalidVPNOnlyTunnel, tunnel)
+	}
+	for i := 0; i < len(tunnel); i++ {
+		if tunnel[i] <= 32 || tunnel[i] == 127 {
+			return fmt.Errorf("%w: %q", ErrInvalidVPNOnlyTunnel, tunnel)
+		}
+	}
+	return nil
+}
+
+// VPNOnlyPolicy returns the configured policy mode and tunnel ID for the
+// cataloged service id. A service present in Routes returns ("tunnel", val)
+// even when val is empty, matching the shell fail-closed rule.
+func VPNOnlyPolicy(cfg *VPNDirectorConfig, id string) (mode string, tunnel string) {
+	if cfg == nil || cfg.VPNOnly == nil {
+		return VPNOnlyModeOff, ""
 	}
 	spec, ok := FindVPNOnlyService(id)
 	if !ok {
-		return fmt.Errorf("%w: %q", ErrUnknownVPNOnlyService, id)
+		return VPNOnlyModeOff, ""
+	}
+	if tun, exists := lookupCaseInsensitive(cfg.VPNOnly.Routes, spec.ID); exists {
+		return VPNOnlyModeTunnel, tun
+	}
+	if VPNOnlyEnabled(cfg, spec.ID) {
+		return VPNOnlyModeBlock, ""
+	}
+	return VPNOnlyModeOff, ""
+}
+
+func setVPNOnlyState(cfg *VPNDirectorConfig, spec VPNOnlyServiceSpec, mode, tunnel string) {
+	var existingServices []string
+	var existingRoutes map[string]string
+	if cfg.VPNOnly != nil {
+		existingServices = cfg.VPNOnly.Services
+		existingRoutes = cfg.VPNOnly.Routes
 	}
 
-	if enabled {
-		if cfg.VPNOnly == nil {
-			cfg.VPNOnly = &VPNOnlyConfig{Services: []string{spec.ID}}
-			return nil
+	services := make([]string, 0, len(existingServices)+1)
+	if mode == VPNOnlyModeOff {
+		for _, s := range existingServices {
+			if asciiLower(s) != spec.ID {
+				services = append(services, s)
+			}
 		}
-		services := make([]string, 0, len(cfg.VPNOnly.Services)+1)
+	} else {
 		found := false
-		for _, s := range cfg.VPNOnly.Services {
+		for _, s := range existingServices {
 			if asciiLower(s) == spec.ID {
 				if !found {
 					services = append(services, spec.ID)
@@ -165,18 +273,142 @@ func SetVPNOnlyService(cfg *VPNDirectorConfig, id string, enabled bool) error {
 		if !found {
 			services = append(services, spec.ID)
 		}
-		cfg.VPNOnly.Services = services
-		return nil
 	}
 
-	services := make([]string, 0)
-	if cfg.VPNOnly != nil {
-		for _, s := range cfg.VPNOnly.Services {
-			if asciiLower(s) != spec.ID {
-				services = append(services, s)
-			}
+	routes := make(map[string]string, len(existingRoutes)+1)
+	for k, v := range existingRoutes {
+		if asciiLower(k) != spec.ID {
+			routes[k] = v
 		}
 	}
-	cfg.VPNOnly = &VPNOnlyConfig{Services: services}
+	if mode == VPNOnlyModeTunnel {
+		routes[spec.ID] = tunnel
+	}
+
+	cfg.VPNOnly = &VPNOnlyConfig{
+		Services: services,
+		Routes:   routes,
+	}
+}
+
+// SetVPNOnlyPolicy sets the VPN-only policy for the cataloged service id to
+// "off", "block", or "tunnel". It always leaves cfg.VPNOnly non-nil with
+// non-nil Services and non-nil Routes so JSON marshals "routes": {} explicitly.
+func SetVPNOnlyPolicy(cfg *VPNDirectorConfig, id, mode, tunnel string) error {
+	if cfg == nil {
+		return errors.New("vpn config is nil")
+	}
+	spec, ok := FindVPNOnlyService(id)
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrUnknownVPNOnlyService, id)
+	}
+	switch mode {
+	case VPNOnlyModeOff, VPNOnlyModeBlock:
+	case VPNOnlyModeTunnel:
+		if err := ValidateVPNOnlyTunnel(tunnel); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("%w: %q", ErrInvalidVPNOnlyMode, mode)
+	}
+	setVPNOnlyState(cfg, spec, mode, tunnel)
 	return nil
+}
+
+// SetVPNOnlyService enables or disables the cataloged service id in cfg.
+// Disabling clears both Services and Routes for id. Enabling preserves an
+// existing forced tunnel route if id is already in tunnel mode (ensuring id is
+// in Services) and otherwise sets block mode.
+func SetVPNOnlyService(cfg *VPNDirectorConfig, id string, enabled bool) error {
+	if cfg == nil {
+		return errors.New("vpn config is nil")
+	}
+	spec, ok := FindVPNOnlyService(id)
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrUnknownVPNOnlyService, id)
+	}
+	if !enabled {
+		setVPNOnlyState(cfg, spec, VPNOnlyModeOff, "")
+		return nil
+	}
+	if mode, existing := VPNOnlyPolicy(cfg, spec.ID); mode == VPNOnlyModeTunnel {
+		setVPNOnlyState(cfg, spec, VPNOnlyModeTunnel, existing)
+		return nil
+	}
+	setVPNOnlyState(cfg, spec, VPNOnlyModeBlock, "")
+	return nil
+}
+
+// VPNOnlyServiceView is the reconciled config-vs-runtime view for one
+// cataloged VPN-only service, shared by the Web UI API and Telegram bot.
+type VPNOnlyServiceView struct {
+	Mode          string
+	Tunnel        string
+	Configured    bool
+	Active        bool
+	RuntimeMode   string
+	RuntimeTunnel string
+	RouteState    string
+	RouteIface    string
+	RouteError    string
+}
+
+// ReconcileVPNOnlyService reconciles configured VPN-only policy against live
+// kernel status for spec, flagging any config-vs-runtime mismatch as degraded.
+func ReconcileVPNOnlyService(cfg *VPNDirectorConfig, spec VPNOnlyServiceSpec, status VPNOnlyRuntimeStatus, runtimeKnown bool) VPNOnlyServiceView {
+	mode, tunnel := VPNOnlyPolicy(cfg, spec.ID)
+	view := VPNOnlyServiceView{
+		Mode:       mode,
+		Tunnel:     tunnel,
+		Configured: mode != VPNOnlyModeOff,
+	}
+	if !runtimeKnown {
+		return view
+	}
+
+	targetID := asciiLower(strings.TrimSpace(spec.ID))
+	inRuntimeServices := false
+	for _, s := range status.Services {
+		if asciiLower(strings.TrimSpace(s)) == targetID {
+			inRuntimeServices = true
+			break
+		}
+	}
+	view.Active = status.Active && status.Layer1OK && inRuntimeServices
+
+	rtRoute, hasRtRoute := lookupCaseInsensitive(status.Routes, spec.ID)
+	switch {
+	case hasRtRoute:
+		view.RuntimeMode = VPNOnlyModeTunnel
+		view.RuntimeTunnel = rtRoute.Tunnel
+		view.RouteState = rtRoute.State
+		view.RouteIface = rtRoute.Iface
+		view.RouteError = rtRoute.Error
+	case view.Active:
+		view.RuntimeMode = VPNOnlyModeBlock
+	default:
+		view.RuntimeMode = VPNOnlyModeOff
+	}
+
+	switch mode {
+	case VPNOnlyModeTunnel:
+		if view.RuntimeMode != VPNOnlyModeTunnel {
+			runtimeLabel := view.RuntimeMode
+			if view.RuntimeMode == VPNOnlyModeBlock {
+				runtimeLabel = "block-only"
+			}
+			view.RouteState = "degraded"
+			view.RouteError = fmt.Sprintf("config specifies tunnel %q, but kernel enforces %s", tunnel, runtimeLabel)
+		} else if view.RuntimeTunnel != tunnel {
+			view.RouteState = "degraded"
+			view.RouteError = fmt.Sprintf("config specifies tunnel %q, but kernel enforces %q", tunnel, view.RuntimeTunnel)
+		}
+	case VPNOnlyModeBlock:
+		if view.RuntimeMode == VPNOnlyModeTunnel {
+			view.RouteState = "degraded"
+			view.RouteError = fmt.Sprintf("config specifies block-only, but kernel still enforces tunnel %q", view.RuntimeTunnel)
+		}
+	}
+
+	return view
 }
