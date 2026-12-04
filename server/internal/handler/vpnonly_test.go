@@ -12,16 +12,16 @@ import (
 )
 
 type vpnOnlyTestSender struct {
-	sentChatID   int64
-	sentTexts    []string
-	kbChatID     int64
-	kbTexts      []string
-	kbMarkups    []tgbotapi.InlineKeyboardMarkup
-	editChatID   int64
-	editMsgID    int
-	editTexts    []string
-	editMarkups  []tgbotapi.InlineKeyboardMarkup
-	plainTexts   []string
+	sentChatID  int64
+	sentTexts   []string
+	kbChatID    int64
+	kbTexts     []string
+	kbMarkups   []tgbotapi.InlineKeyboardMarkup
+	editChatID  int64
+	editMsgID   int
+	editTexts   []string
+	editMarkups []tgbotapi.InlineKeyboardMarkup
+	plainTexts  []string
 }
 
 func (m *vpnOnlyTestSender) Send(chatID int64, text string) error {
@@ -857,7 +857,6 @@ func TestVPNOnlyHandler_HandleCallback_IgnoresInvalid(t *testing.T) {
 	}
 }
 
-
 func collectButtonLabels(kb tgbotapi.InlineKeyboardMarkup) []string {
 	var labels []string
 	for _, row := range kb.InlineKeyboard {
@@ -1298,24 +1297,28 @@ func TestVPNOnlyHandler_HandleVPNOnly_TunnelCommands(t *testing.T) {
 	})
 
 	rejectCases := []struct {
-		name     string
-		cmd      string
-		cfg      *vpnconfig.VPNDirectorConfig
-		platform vpnconfig.PlatformInfo
-		platErr  error
+		name           string
+		cmd            string
+		cfg            *vpnconfig.VPNDirectorConfig
+		platform       vpnconfig.PlatformInfo
+		platErr        error
+		wantContains   string
+		wantNotContain string
 	}{
 		{
-			name: "xray rejected",
-			cmd:  "/vpnonly anthropic xray",
-			cfg:  &vpnconfig.VPNDirectorConfig{},
+			name:         "xray rejected",
+			cmd:          "/vpnonly anthropic xray",
+			cfg:          &vpnconfig.VPNDirectorConfig{},
+			wantContains: "cannot use xray or main",
 			platform: vpnconfig.PlatformInfo{
 				Platform: "merlin",
 				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Type: "openvpn", Connected: true}},
 			},
 		},
 		{
-			name: "main rejected even when present in TunnelDirector.Tunnels",
-			cmd:  "/vpnonly anthropic main",
+			name:         "main rejected even when present in TunnelDirector.Tunnels",
+			cmd:          "/vpnonly anthropic main",
+			wantContains: "cannot use xray or main",
 			cfg: &vpnconfig.VPNDirectorConfig{
 				TunnelDirector: vpnconfig.TunnelDirectorConfig{
 					Tunnels: map[string]vpnconfig.TunnelConfig{"main": {Clients: []string{"192.168.1.2"}}},
@@ -1327,19 +1330,28 @@ func TestVPNOnlyHandler_HandleVPNOnly_TunnelCommands(t *testing.T) {
 			},
 		},
 		{
-			name: "unknown tunnel ovpnc9 rejected when platform answered",
-			cmd:  "/vpnonly anthropic ovpnc9",
-			cfg:  &vpnconfig.VPNDirectorConfig{},
+			name:           "control char tunnel syntax rejected without blaming xray or main",
+			cmd:            "/vpnonly anthropic bad\x01tun",
+			cfg:            &vpnconfig.VPNDirectorConfig{},
+			wantContains:   `invalid vpn\-only tunnel`,
+			wantNotContain: "xray or main",
+		},
+		{
+			name:         "unknown tunnel ovpnc9 rejected when platform answered",
+			cmd:          "/vpnonly anthropic ovpnc9",
+			cfg:          &vpnconfig.VPNDirectorConfig{},
+			wantContains: "Unknown tunnel",
 			platform: vpnconfig.PlatformInfo{
 				Platform: "merlin",
 				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Type: "openvpn", Connected: true}},
 			},
 		},
 		{
-			name:    "unlisted tunnel rejected when platform unavailable",
-			cmd:     "/vpnonly anthropic ovpnc9",
-			cfg:     &vpnconfig.VPNDirectorConfig{},
-			platErr: errors.New("platform unavailable"),
+			name:         "unlisted tunnel rejected when platform unavailable",
+			cmd:          "/vpnonly anthropic ovpnc9",
+			cfg:          &vpnconfig.VPNDirectorConfig{},
+			platErr:      errors.New("platform unavailable"),
+			wantContains: "Platform info unavailable",
 		},
 	}
 
@@ -1362,6 +1374,12 @@ func TestVPNOnlyHandler_HandleVPNOnly_TunnelCommands(t *testing.T) {
 				t.Fatalf("expected 1 rejection message, got %d", len(sender.sentTexts))
 			}
 			assertValidMarkdownV2(t, sender.sentTexts[0])
+			if tc.wantContains != "" && !strings.Contains(sender.sentTexts[0], tc.wantContains) {
+				t.Errorf("expected %q in rejection text, got:\n%s", tc.wantContains, sender.sentTexts[0])
+			}
+			if tc.wantNotContain != "" && strings.Contains(sender.sentTexts[0], tc.wantNotContain) {
+				t.Errorf("did not expect %q in rejection text, got:\n%s", tc.wantNotContain, sender.sentTexts[0])
+			}
 		})
 	}
 }
@@ -1755,6 +1773,75 @@ func TestVPNOnlyHandler_HandleCallback_SubmenuAndTunnelSelection(t *testing.T) {
 			if cfg.updateCalls != 0 || vpn.applyVPNOnlyCalls != 0 || len(sender.editTexts) != 0 {
 				t.Errorf("expected no side effects for %q", data)
 			}
+		}
+	})
+
+	t.Run("tunyes rejects unknown unconfigured tunnel when platform answered", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Iface: "tun11", Type: "openvpn", Connected: true}},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "tunyes-unknown",
+			Data:    "vpnonly:tunyes:anthropic:ovpnc9",
+			Message: &tgbotapi.Message{MessageID: 16, Chat: &tgbotapi.Chat{ID: 606}},
+		})
+
+		if cfg.updateCalls != 0 || cfg.savedConfig != nil || vpn.applyVPNOnlyCalls != 0 {
+			t.Fatalf("must not save or apply unknown unconfigured tunnel")
+		}
+		if len(sender.editTexts) != 1 || len(sender.editMarkups) != 1 {
+			t.Fatalf("expected 1 menu edit, got texts=%d markups=%d", len(sender.editTexts), len(sender.editMarkups))
+		}
+		assertValidMarkdownV2(t, sender.editTexts[0])
+		if !strings.Contains(sender.editTexts[0], "no longer available") {
+			t.Errorf("expected no longer available notice, got:\n%s", sender.editTexts[0])
+		}
+		assertCallbackLengthsWithinLimit(t, sender.editMarkups[0])
+	})
+
+	t.Run("sendTunnelConfirm falls back to menu when tunyes exceeds 64-byte limit", func(t *testing.T) {
+		// 40-char tunnel: len("vpnonly:tun:anthropic:"+40) == 62 <= 64,
+		// while len("vpnonly:tunyes:anthropic:"+40) == 65 > 64.
+		borderlineTunnel := strings.Repeat("t", 40)
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels: []vpnconfig.PlatformTunnel{
+					{ID: borderlineTunnel, Iface: "tun99", Type: "interface", Connected: false},
+					{ID: "ovpnc1", Iface: "tun11", Type: "openvpn", Connected: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "tun-overflow",
+			Data:    "vpnonly:tun:anthropic:" + borderlineTunnel,
+			Message: &tgbotapi.Message{MessageID: 17, Chat: &tgbotapi.Chat{ID: 607}},
+		})
+
+		if cfg.updateCalls != 0 || vpn.applyVPNOnlyCalls != 0 {
+			t.Fatalf("must not save or apply on callback limit fallback")
+		}
+		if len(sender.editTexts) != 1 || len(sender.editMarkups) != 1 {
+			t.Fatalf("expected 1 fallback edit, got texts=%d markups=%d", len(sender.editTexts), len(sender.editMarkups))
+		}
+		assertValidMarkdownV2(t, sender.editTexts[0])
+		if !strings.Contains(sender.editTexts[0], "exceeds Telegram button limit") {
+			t.Errorf("expected Telegram button limit fallback notice, got:\n%s", sender.editTexts[0])
+		}
+		assertCallbackLengthsWithinLimit(t, sender.editMarkups[0])
+		if !hasCallback(sender.editMarkups[0], "vpnonly:back") {
+			t.Errorf("expected menu with Back button, got %v", collectCallbackData(sender.editMarkups[0]))
 		}
 	})
 }

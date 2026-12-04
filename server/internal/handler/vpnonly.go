@@ -69,9 +69,15 @@ func (h *VPNOnlyHandler) HandleVPNOnly(msg *tgbotapi.Message) {
 }
 
 func (h *VPNOnlyHandler) handleTunnelCommand(chatID int64, spec vpnconfig.VPNOnlyServiceSpec, tunnel string) {
-	if isForbiddenForcedTunnel(tunnel) || vpnconfig.ValidateVPNOnlyTunnel(tunnel) != nil {
+	if isForbiddenForcedTunnel(tunnel) {
 		h.deps.Sender.Send(chatID, telegram.EscapeMarkdownV2(
 			fmt.Sprintf("Invalid forced tunnel %q: cannot use xray or main.\n%s", tunnel, vpnOnlyUsage()),
+		))
+		return
+	}
+	if err := vpnconfig.ValidateVPNOnlyTunnel(tunnel); err != nil {
+		h.deps.Sender.Send(chatID, telegram.EscapeMarkdownV2(
+			fmt.Sprintf("Invalid forced tunnel %q: %v.\n%s", tunnel, err, vpnOnlyUsage()),
 		))
 		return
 	}
