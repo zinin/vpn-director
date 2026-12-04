@@ -4415,10 +4415,27 @@ tun11_and_tun12_addressed() {
     assert_line $'16387:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
 
     # Shift -2: pref_base=16385 -> slot 0 takes 16385, svcroute moves to 16383 (pref_base - 2);
-    # old svcroute rules at 16385 are cleared without touching slot 0's new fwmark rule at 16385.
+    # old svcroute rules at 16385 are cleared make-before-break (added at 16383 before any delete at 16385)
+    # without touching slot 0's new fwmark rule at 16385.
+    local shift_log="$BATS_TEST_TMPDIR/shift_neg2.log"
+    : > "$shift_log"
+    ip() {
+        if [[ ${1:-} == rule && ( ${2:-} == add || ${2:-} == del ) ]]; then
+            echo "ip $*" >> "$shift_log"
+        fi
+        command ip "$@"
+    }
     export TUN_DIR_PREF_BASE=16385
     run tunnel_apply
     assert_success
+    unset -f ip
+    local last_new_add first_old_del
+    last_new_add=$(grep -n '^ip rule add pref 16383 from all to ' "$shift_log" | tail -n 1 | cut -d: -f1)
+    first_old_del=$(grep -n '^ip rule del pref 16385' "$shift_log" | head -n 1 | cut -d: -f1)
+    [[ -n $last_new_add && -n $first_old_del ]]
+    (( last_new_add < first_old_del ))
+    refute grep -qx 'ip rule del pref 16385' "$shift_log"
+
     run guard_list_svcroute
     assert_equal "${#lines[@]}" 6
     assert_line --index 0 $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
@@ -4441,10 +4458,25 @@ tun11_and_tun12_addressed() {
     refute_line --regexp '^16385:.*fwmark 0x10000'
 
     # Shift -1 again (16384 -> 16383): old svcroute was on 16383 (now slot 0's pref!),
-    # so svcroute moves to 16381 (pref_base - 2) and old svcroute at 16383 is cleared.
+    # so svcroute moves to 16381 (pref_base - 2) make-before-break and old svcroute at 16383 is cleared.
+    local shift_neg1_log="$BATS_TEST_TMPDIR/shift_neg1.log"
+    : > "$shift_neg1_log"
+    ip() {
+        if [[ ${1:-} == rule && ( ${2:-} == add || ${2:-} == del ) ]]; then
+            echo "ip $*" >> "$shift_neg1_log"
+        fi
+        command ip "$@"
+    }
     export TUN_DIR_PREF_BASE=16383
     run tunnel_apply
     assert_success
+    unset -f ip
+    last_new_add=$(grep -n '^ip rule add pref 16381 from all to ' "$shift_neg1_log" | tail -n 1 | cut -d: -f1)
+    first_old_del=$(grep -n '^ip rule del pref 16383' "$shift_neg1_log" | head -n 1 | cut -d: -f1)
+    [[ -n $last_new_add && -n $first_old_del ]]
+    (( last_new_add < first_old_del ))
+    refute grep -qx 'ip rule del pref 16383' "$shift_neg1_log"
+
     run guard_list_svcroute
     assert_equal "${#lines[@]}" 6
     assert_line --index 0 $'16381:\tfrom all to 153.61.0.0/16 lookup 2001'
@@ -4624,10 +4656,111 @@ tun11_and_tun12_addressed() {
     assert_equal "$TUNNEL_SVCROUTE_OK" 0
     [ ! -f "$TUN_DIR_HASH" ]
 
-    # Previous svcroute rules and svcroute.tables stay untouched.
+    # Previous svcroute rules, svcroute.tables, live table 2000 route, and slot 0 stay intact
+    # so rolled-back 16382 rules are never blackholed.
     run guard_list_svcroute
     assert_equal "${#lines[@]}" 6
     assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
     run cat "$GUARD_STATE_DIR/svcroute.tables"
     assert_output 'anthropic ovpnc1 2000'
+    run ip route show table 2000
+    assert_line --partial 'default via 10.8.0.1 dev tun11'
+    run cat "$TUN_DIR_TABLES"
+    assert_line '0 ovpnc1'
+
+    # Once ip rule add succeeds again, the next apply finishes the switch and releases slot 0.
+    unset -f ip
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    [ -f "$TUN_DIR_HASH" ]
+    run cat "$TUN_DIR_TABLES"
+    assert_output '1 ovpnc2'
+    run guard_list_svcroute
+    assert_equal "${#lines[@]}" 6
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output 'anthropic ovpnc2 2001'
+}
+
+@test "tunnel_apply: malformed TUN_DIR_TUNNELS_JSON entries for forced targets allocate route-only slots without crashing" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.5"]},"ovpnc1":"bad","ovpnc2":{"clients":"bad"}}' 'svc1 svc2' 'svc1=ovpnc1 svc2=ovpnc2'
+    use_stateful_iptables
+    tun11_and_tun12_addressed
+    nvram() {
+        case "$*" in
+            "get vpn_client1_rgw"|"get vpn_client2_rgw") printf '2\n' ;;
+            *) command nvram "$@" ;;
+        esac
+    }
+    local cat_file="$BATS_TEST_TMPDIR/catalog-malformed.json"
+    printf '{"version":1,"services":[{"id":"svc1","name":"S1","cidrs":["198.51.100.0/24"]},{"id":"svc2","name":"S2","cidrs":["203.0.113.0/24"]}]}\n' > "$cat_file"
+    export VPN_ONLY_CATALOG_FILE="$cat_file"
+
+    run tunnel_apply
+    assert_success
+    assert_output --partial "Tunnel 'ovpnc1' has invalid config (expected object, got string); allocating route-only slot"
+    assert_output --partial "Tunnel 'ovpnc2' has invalid clients (expected array, got string); allocating route-only slot"
+    refute_output --partial "Tunnel 'ovpnc1' has invalid config (expected object, got string); skipping"
+    refute_output --partial "Tunnel 'ovpnc2' has invalid clients (expected array, got string); skipping"
+    [ -f "$TUN_DIR_HASH" ]
+
+    run cat "$TUN_DIR_TABLES"
+    assert_output $'0 wgc1\n1 ovpnc1\n2 ovpnc2'
+    run guard_list_svcroute
+    assert_equal "${#lines[@]}" 4
+    assert_line $'16382:\tfrom all to 198.51.100.0/24 lookup 2001'
+    assert_line $'16382:\tfrom all to 203.0.113.0/24 lookup 2002'
+
+    # Second apply exercises _tunnel_marks_present on the malformed entries and stays up-to-date.
+    run tunnel_apply
+    assert_success
+    assert_output --partial "Rules are applied and up-to-date"
+}
+
+@test "tunnel_apply: split resolver failure (route_tunnels ok, forced_entries rc 1) allocates no half-resolved slots" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_and_tun12_addressed
+    nvram() {
+        case "$*" in
+            "get vpn_client1_rgw"|"get vpn_client2_rgw") printf '2\n' ;;
+            *) command nvram "$@" ;;
+        esac
+    }
+
+    run tunnel_apply
+    assert_success
+    run cat "$TUN_DIR_TABLES"
+    assert_output '0 ovpnc1'
+
+    # Simulate split failure: vpnonly_route_tunnels succeeds with a new tunnel while vpnonly_forced_entries fails.
+    vpnonly_route_tunnels() { printf 'ovpnc2\n'; return 0; }
+    vpnonly_forced_entries() { return 1; }
+
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 0
+    [ ! -f "$TUN_DIR_HASH" ]
+    run cat "$TUN_DIR_TABLES"
+    assert_output '0 ovpnc1'
+    run guard_list_svcroute
+    assert_equal "${#lines[@]}" 6
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+}
+
+@test "tunnel_apply: VPN_ONLY_FORCED_MAX_PREFIXES=0 logs ERROR, sets TUNNEL_SVCROUTE_OK=0, and omits hash" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+    export VPN_ONLY_FORCED_MAX_PREFIXES=0
+
+    : > "$LOG_FILE"
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 0
+    [ ! -f "$TUN_DIR_HASH" ]
+    grep -q "ERROR.*exceed safety cap (0)" "$LOG_FILE"
+    run guard_list_svcroute
+    refute_output
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output 'anthropic ovpnc1 -'
 }

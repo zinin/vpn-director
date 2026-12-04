@@ -203,7 +203,7 @@ _tunnel_json() {
 # -------------------------------------------------------------------------------------------------
 _tunnel_gateway() {
     local raw gateway o
-    raw="$(_tunnel_json | jq -r --arg t "${1:-}" '.[$t].gateway // empty' 2>/dev/null)"
+    raw="$(_tunnel_json | jq -r --arg t "${1:-}" '.[$t] | if type == "object" then .gateway // empty else empty end' 2>/dev/null)" || raw=""
     [[ -n $raw ]] || return 0
     gateway="$raw"
     if [[ $gateway =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
@@ -493,7 +493,7 @@ _tunnel_failover_rule_present() {
 # through a rebuild before this is asked (_tunnel_marks_present).
 _tunnel_failover_carried() {
     local fo_client fo_on_tunnel
-    fo_on_tunnel=$(printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | jq -r --arg t "${XRAY_FAILOVER_TUNNEL:-}" '.[$t].clients // [] | .[]')
+    fo_on_tunnel="$(_tunnel_clients_of "${XRAY_FAILOVER_TUNNEL:-}")"
     for fo_client in ${XRAY_FAILOVER_CLIENTS:-}; do
         grep -qxF -- "$fo_client" <<< "$fo_on_tunnel" || continue
         is_ipv4_net "$fo_client" || continue
@@ -523,7 +523,7 @@ _tunnel_marks_present() {
     while read -r idx tunnel; do
         [[ -n $tunnel ]] || continue
         mark_hex=$(_tunnel_mark_hex "$idx")
-        clients=$(printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | jq -r --arg t "$tunnel" '.[$t].clients // [] | .[]')
+        clients="$(_tunnel_clients_of "$tunnel")"
         while IFS= read -r client; do
             [[ -n $client ]] || continue
             is_ipv4_net "$client" || continue
@@ -543,7 +543,7 @@ _tunnel_marks_present() {
 _tunnel_failover_needed() {
     [[ -n ${XRAY_FAILOVER_TUNNEL:-} ]] || return 1
     local c
-    c=$(printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | jq -r --arg t "$XRAY_FAILOVER_TUNNEL" '.[$t].clients // [] | .[]')
+    c="$(_tunnel_clients_of "$XRAY_FAILOVER_TUNNEL")"
     [[ -n $c ]]
 }
 
@@ -612,23 +612,25 @@ _tunnel_collect_applied() {
         fi
         tunnel_type=$(_tunnel_json | jq -r --arg t "$tunnel" '.[$t] | type')
         if [[ $tunnel_type != "object" ]]; then
-            log -l WARN "Tunnel '$tunnel' has invalid config (expected object, got $tunnel_type); skipping"
             warnings=1
             if [[ $is_forced -eq 0 ]]; then
+                log -l WARN "Tunnel '$tunnel' has invalid config (expected object, got $tunnel_type); skipping"
                 continue
             fi
+            log -l WARN "Tunnel '$tunnel' has invalid config (expected object, got $tunnel_type); allocating route-only slot for forced VPN-only route"
             clients=""
         else
             clients_type=$(_tunnel_json | jq -r --arg t "$tunnel" '.[$t].clients | type')
             if [[ $clients_type != "array" ]] && [[ $clients_type != "null" ]]; then
-                log -l WARN "Tunnel '$tunnel' has invalid clients (expected array, got $clients_type); skipping"
                 warnings=1
                 if [[ $is_forced -eq 0 ]]; then
+                    log -l WARN "Tunnel '$tunnel' has invalid clients (expected array, got $clients_type); skipping"
                     continue
                 fi
+                log -l WARN "Tunnel '$tunnel' has invalid clients (expected array, got $clients_type); allocating route-only slot for forced VPN-only route"
                 clients=""
             else
-                clients=$(_tunnel_json | jq -r --arg t "$tunnel" '.[$t].clients // [] | .[]')
+                clients="$(_tunnel_clients_of "$tunnel")"
             fi
         fi
         if [[ -z $clients && $is_forced -eq 0 ]]; then
@@ -904,13 +906,13 @@ _tunnel_build_chain() {
         fo_idx=$(awk -v id="$XRAY_FAILOVER_TUNNEL" '$2 == id { print $1; exit }' "$slots_tmp")
         if [[ -n $fo_idx ]]; then
             fo_mark=$(_tunnel_mark_hex "$fo_idx")
-            fo_on_tunnel=$(printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | jq -r --arg t "$XRAY_FAILOVER_TUNNEL" '.[$t].clients // [] | .[]')
+            fo_on_tunnel="$(_tunnel_clients_of "$XRAY_FAILOVER_TUNNEL")"
         fi
     fi
     if [[ -n $fo_mark ]]; then
-        fo_excl_type=$(printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | jq -r --arg t "$XRAY_FAILOVER_TUNNEL" '.[$t].exclude | type')
+        fo_excl_type=$(_tunnel_json | jq -r --arg t "$XRAY_FAILOVER_TUNNEL" '.[$t] | if type == "object" then .exclude | type else "null" end')
         if [[ $fo_excl_type == array ]]; then
-            fo_excludes=$(printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | jq -r --arg t "$XRAY_FAILOVER_TUNNEL" '.[$t].exclude // [] | .[]')
+            fo_excludes=$(_tunnel_json | jq -r --arg t "$XRAY_FAILOVER_TUNNEL" '.[$t] | if type == "object" then (.exclude // [] | .[]) else empty end')
         fi
         for fo_client in $XRAY_FAILOVER_CLIENTS; do
             # DELETE /api/clients drops the address from the tunnel but leaves
@@ -939,16 +941,16 @@ _tunnel_build_chain() {
         [[ -n $tunnel ]] || continue
 
         # Validate exclude is an array (if present)
-        exclude_type=$(printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | jq -r --arg t "$tunnel" '.[$t].exclude | type')
+        exclude_type=$(_tunnel_json | jq -r --arg t "$tunnel" '.[$t] | if type == "object" then .exclude | type else "null" end')
         if [[ $exclude_type != "array" ]] && [[ $exclude_type != "null" ]]; then
             log -l WARN "Tunnel '$tunnel' has invalid exclude (expected array, got $exclude_type); skipping exclusions"
             warnings=1
             exclude_type="null"  # Skip excludes but continue with clients
         fi
 
-        clients=$(printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | jq -r --arg t "$tunnel" '.[$t].clients // [] | .[]')
+        clients="$(_tunnel_clients_of "$tunnel")"
         if [[ $exclude_type == "array" ]]; then
-            excludes=$(printf '%s\n' "$TUN_DIR_TUNNELS_JSON" | jq -r --arg t "$tunnel" '.[$t].exclude // [] | .[]')
+            excludes=$(_tunnel_json | jq -r --arg t "$tunnel" '.[$t] | if type == "object" then (.exclude // [] | .[]) else empty end')
         else
             excludes=""
         fi
@@ -1289,11 +1291,24 @@ _tunnel_svcroute_sync() {
 
     if [[ -z $rule_lines ]]; then
         guard_clear_svcroute
+        if (( cap_exceeded == 1 )); then
+            local table_lines="" rec_tbl
+            for (( idx = 0; idx < ${#svc_order[@]}; idx++ )); do
+                rec_tbl="${svc_tbls[idx]}"
+                (( svc_capped[idx] == 1 )) && rec_tbl="-"
+                table_lines+="${svc_order[idx]} ${svc_tuns[idx]} ${rec_tbl}"$'\n'
+            done
+            _tunnel_svcroute_tables_write "$table_lines" || true
+            TUNNEL_SVCROUTE_OK=0
+            return 1
+        fi
         TUNNEL_SVCROUTE_OK=1
         return 0
     fi
 
     if ! guard_sync_svcroute "$rule_lines"; then
+        # shellcheck disable=SC2034
+        svcroute_rules_synced=0
         TUNNEL_SVCROUTE_OK=0
         return 1
     fi
@@ -1395,12 +1410,15 @@ _tunnel_unroute() {
 # A rule of another slot that TUN_DIR_TABLES holds stays: after a change of pref_base that slot
 # may still route and refuse by its old rules, its new ones not in place yet, and they go with its
 # stale rules once those are (_tunnel_stale_rules_release); on a rebuild the file holds both
-# layouts, so a slot about to be dropped keeps its rules until its release. The new rule then
-# goes in beside it, rules on one preference being tried in turn, and the delete by the
-# preference alone - it takes the first rule there - is left out while one shares it.
+# layouts, so a slot about to be dropped keeps its rules until its release. Live svcroute rules at
+# current or recorded svcroute prefs stay for the same reason: on a negative pref_base shift Step 1
+# places a slot's fwmark rule beside them, and Step 1.5's guard_sync_svcroute clears them by
+# selector only after installing the new svcroute preference. The new rule then goes in beside
+# them, rules on one preference being tried in turn, and the delete by the preference alone - it
+# takes the first rule there - is left out while one shares it.
 _tunnel_pref_make_way() {
     local pref="$1" mark_hex="$2" rules line rest m m_idx i live=" " shared=0 mark_re
-    local lookup_re=' lookup ([^ ]+) '
+    local lookup_re=' lookup ([^ ]+) ' svc_prefs=""
     local -a action
     mark_re=" from all fwmark (0x[0-9a-f]+)/$_tunnel_mark_mask_hex "
     [[ $_tunnel_mark_mask_hex != 0xffffffff ]] || mark_re=' from all fwmark (0x[0-9a-f]+) '
@@ -1409,11 +1427,16 @@ _tunnel_pref_make_way() {
             [[ -z $i ]] || live+="$i "
         done < "$TUN_DIR_TABLES"
     fi
+    svc_prefs=" $(guard_svcroute_prefs 2>/dev/null || true) $(_guard_record svcroute 2>/dev/null || true) "
     rules=$(ip rule show 2>/dev/null) || rules=""
     while IFS= read -r line; do
         [[ $line == "$pref:"* ]] || continue
         rest=" ${line#*:} "
         rest=${rest//$'\t'/ }
+        if [[ $svc_prefs == *" $pref "* ]] && _guard_is svcroute "${line#*:}"; then
+            shared=1
+            continue
+        fi
         [[ $rest =~ $mark_re ]] || continue
         m=${BASH_REMATCH[1]}
         if [[ $m != "$mark_hex" ]]; then
@@ -1842,6 +1865,8 @@ tunnel_apply() {
     fi
     if (( forced_resolve_err == 1 )); then
         log -l ERROR "Tunnel Director: failed to resolve VPN-only forced routes; preserving existing service routes and slots"
+        forced_tunnels_raw=""
+        forced_entries_raw=""
         # shellcheck disable=SC2034
         TUNNEL_SVCROUTE_OK=0
         warnings=1
@@ -2201,7 +2226,7 @@ tunnel_apply() {
 
     # 1.5. Forced VPN-only service routes: installed make-before-break right after
     # Step 1 ensured all new slot tables and routes, and before Step 3 releases old slots.
-    local svcroute_ok=1
+    local svcroute_ok=1 svcroute_rules_synced=1
     if ! _tunnel_svcroute_sync "$slots_tmp"; then
         warnings=1
         incomplete=1
@@ -2270,8 +2295,9 @@ tunnel_apply() {
     fi
 
     # 3. Release the slots the new layout dropped - only once the new chain
-    # carries every interface, since until then the old chain marks with them.
-    if [[ $jumps_ok -eq 1 ]]; then
+    # carries every interface and svcroute rules have switched over (otherwise the
+    # old chain or rolled-back live svcroute rules still route into those tables).
+    if [[ $jumps_ok -eq 1 && $svcroute_rules_synced -eq 1 ]]; then
         local old_idx old_tunnel
         while read -r old_idx old_tunnel; do
             [[ -n $old_tunnel ]] || continue
