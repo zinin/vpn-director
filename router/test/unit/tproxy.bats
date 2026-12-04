@@ -824,6 +824,7 @@ duplicate_last_rule() {
     for failing in \
         "-A XRAY_TPROXY_NEW -j PPE" \
         "-A XRAY_TPROXY_NEW -m set --match-set TPROXY_BYPASS dst -j RETURN" \
+        "-A XRAY_TPROXY_NEW -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN" \
         "-A XRAY_TPROXY_NEW -d 127.0.0.0/8 -j RETURN" \
         "-A XRAY_TPROXY_NEW -d 169.254.0.0/16 -j RETURN" \
         "-A XRAY_TPROXY_NEW -d 224.0.0.0/4 -j RETURN" \
@@ -1048,7 +1049,8 @@ duplicate_last_rule() {
     assert_line --index 2 '-A XRAY_TPROXY -j MARK --set-xmark 0x200/0x200'
     assert_line --index 3 '-A XRAY_TPROXY -j PPE'
     assert_line --index 4 '-A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN'
-    assert_equal "${#lines[@]}" 15
+    assert_line --index 5 '-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN'
+    assert_equal "${#lines[@]}" 16
 }
 
 # Merlin names no target (platform_tunnel_offload_target returns 1), and the
@@ -1062,7 +1064,8 @@ duplicate_last_rule() {
     run iptables -t mangle -S XRAY_TPROXY
     assert_line --index 2 '-A XRAY_TPROXY -j MARK --set-xmark 0x200/0x200'
     assert_line --index 3 '-A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN'
-    assert_equal "${#lines[@]}" 14
+    assert_line --index 4 '-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN'
+    assert_equal "${#lines[@]}" 15
 }
 
 # From the swap on, the chain marks what it lets through direct, and the direct
@@ -1724,4 +1727,84 @@ load_tproxy_module_with_clients() {
     tproxy_apply > /dev/null
     run guard_held xray.rule
     refute_output
+}
+
+# ============================================================================
+# Rule 4b: VPD_VPN_ONLY_FORCED bypass (owned by lib/vpnonly.sh)
+# ============================================================================
+
+@test "tproxy_apply: ensures VPD_VPN_ONLY_FORCED exists without altering existing members" {
+    load_tproxy_module
+    use_stateful_iptables
+    use_stateful_ipset
+    ipset create VPD_VPN_ONLY_FORCED hash:net family inet
+    ipset add VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    ipset add VPD_VPN_ONLY_FORCED 160.79.104.0/21
+    : > /tmp/bats_ipset_calls.log
+
+    run tproxy_apply
+    assert_success
+    [ -f "$XRAY_TPROXY_READY" ]
+
+    run ipset list VPD_VPN_ONLY_FORCED
+    assert_success
+    assert_line '153.61.0.0/16'
+    assert_line '160.79.104.0/21'
+    refute grep -qE 'ipset (flush|destroy|swap).*VPD_VPN_ONLY_FORCED' /tmp/bats_ipset_calls.log
+
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line --index 3 '-A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN'
+    assert_line --index 4 '-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN'
+}
+
+@test "tproxy_stop: neither flushes nor destroys VPD_VPN_ONLY_FORCED" {
+    load_tproxy_module
+    use_stateful_iptables
+    use_stateful_ipset
+    ipset create VPD_VPN_ONLY_FORCED hash:net family inet
+    ipset add VPD_VPN_ONLY_FORCED 153.61.0.0/16
+
+    run tproxy_apply
+    assert_success
+    : > /tmp/bats_ipset_calls.log
+
+    run tproxy_stop
+    assert_success
+    run ipset list VPD_VPN_ONLY_FORCED
+    assert_success
+    assert_line '153.61.0.0/16'
+    refute grep -qE 'ipset (flush|destroy).*VPD_VPN_ONLY_FORCED' /tmp/bats_ipset_calls.log
+}
+
+@test "tproxy_apply: failure to add Rule 4b sets narrow_rc=1 and withholds XRAY_TPROXY_READY" {
+    load_tproxy_module
+    use_stateful_iptables
+    iptables() {
+        [[ $* == *"-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"* ]] && return 4
+        command iptables "$@"
+    }
+    run tproxy_apply
+    assert_success
+    assert_output --partial "A TPROXY exclusion did not go in"
+    [ ! -e "$XRAY_TPROXY_READY" ]
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line '-A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100'
+    refute_line '-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN'
+}
+
+@test "tproxy_apply: failure to ensure VPD_VPN_ONLY_FORCED ipset withholds XRAY_TPROXY_READY" {
+    load_tproxy_module
+    use_stateful_iptables
+    ipset() {
+        if [[ ${1:-} == create && $* == *VPD_VPN_ONLY_FORCED* ]]; then
+            return 1
+        fi
+        command ipset "$@"
+    }
+    run tproxy_apply
+    assert_success
+    assert_output --partial "VPD_VPN_ONLY_FORCED"
+    [ ! -e "$XRAY_TPROXY_READY" ]
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line '-A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100'
 }

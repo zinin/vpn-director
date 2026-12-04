@@ -591,6 +591,18 @@ _tproxy_build_chain() {
     ensure_fw_rule -q mangle "$chain" \
         -m set --match-set "$XRAY_BYPASS_IPSET" dst -j RETURN || narrow_rc=1
 
+    # Rule 4b: Skip destinations forced to a Tunnel Director tunnel by VPN-Only Services.
+    # lib/vpnonly.sh owns the set's members; -exist creates it empty when absent without altering
+    # live entries, keeping fwsnap's mangle snapshot restorable even when vpn_only is inactive.
+    local forced_set="${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
+    if ipset create -exist "$forced_set" hash:net family inet 2>/dev/null; then
+        ensure_fw_rule -q mangle "$chain" \
+            -m set --match-set "$forced_set" dst -j RETURN || narrow_rc=1
+    else
+        log -l WARN "Failed to ensure $forced_set ipset; forced VPN-only destinations may be proxied until the next apply"
+        narrow_rc=1
+    fi
+
     # Rule 5: Skip local destinations (loopback)
     ensure_fw_rule -q mangle "$chain" \
         -d 127.0.0.0/8 -j RETURN || narrow_rc=1
@@ -860,7 +872,8 @@ _tproxy_teardown_iptables() {
     delete_fw_chain -q mangle "$XRAY_CHAIN"
     delete_fw_chain -q mangle "${XRAY_CHAIN}_NEW" || true
 
-    # Remove ipsets, and the shadows an interrupted apply left
+    # Remove ipsets, and the shadows an interrupted apply left.
+    # VPD_VPN_ONLY_FORCED is owned by lib/vpnonly.sh and is NEVER flushed or destroyed here.
     ipset destroy "$XRAY_CLIENTS_IPSET" 2>/dev/null || true
     ipset destroy "$XRAY_BYPASS_IPSET" 2>/dev/null || true
     ipset destroy "${XRAY_CLIENTS_IPSET}_NEW" 2>/dev/null || true
