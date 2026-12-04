@@ -26,6 +26,7 @@ setup() {
     export GUARD_STATE_DIR="$BATS_TEST_TMPDIR/guards"
     export FWSNAP_DIR="$BATS_TEST_TMPDIR/fwsnap"
     export VPN_ONLY_STATE_FILE="$BATS_TEST_TMPDIR/vpn_only.state"
+    export TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/tun_stopped"
     # And the firmware's shared hooks (Asuswrt-Merlin): `hooks` and the full
     # status would write and read the machine's /jffs/scripts, and the line
     # would call the hooks of an install rather than the tree's.
@@ -2546,7 +2547,7 @@ EOF
     run "$SCRIPTS_DIR/vpn-director.sh" status
     assert_success
     assert_line "=== VPN-Only Direct Block ==="
-    assert_line "Active: anthropic (3 prefixes; filter: ok, routes: 3)"
+    assert_line "Active: anthropic (any VPN) (3 prefixes; filter: ok, routes: 3)"
     assert_line "WARN: router IPv6 is enabled (IPv6 traffic is not blocked)"
 
     run "$SCRIPTS_DIR/vpn-director.sh" status vpn-only
@@ -2672,7 +2673,9 @@ EOF
         acquire_lock() { :; }
         cmd_stop
         ! declare -F tunnel_apply >/dev/null
-        ! declare -F guard_fuse_blown >/dev/null
+        ! declare -F tproxy_apply >/dev/null
+        ! declare -F ipset_ensure >/dev/null
+        declare -F guard_clear_svcroute >/dev/null
         [[ -z ${TUN_DIR_TUNNELS_JSON:-} ]]
     ' -- "$SCRIPTS_DIR/vpn-director.sh" "$BATS_TEST_TMPDIR/does-not-exist.json"
     assert_success
@@ -2765,4 +2768,666 @@ EOF
     assert_success
     run grep -F "VPN-only direct block drifted" "$LOG_FILE"
     assert_failure
+}
+
+# ============================================================================
+# VPN-Only Services Forced-Tunnel CLI Orchestration (Task 4)
+# ============================================================================
+
+# forced_env_init - configure stateful iptables/ipset + Merlin ovpnc1/ovpnc2/wgc1 links & addrs.
+forced_env_init() {
+    use_stateful_iptables
+    use_stateful_ipset
+    export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
+    export TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/tun_stopped"
+    export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
+    export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
+    export TUN_DIR_ROUTES="$BATS_TEST_TMPDIR/routes"
+    export BATS_IP_ADDRS_FILE="$BATS_TEST_TMPDIR/ip_addrs"
+    printf 'br0 192.168.50.1/24\ntun11 10.8.1.2/24\ntun12 10.8.2.2/24\n' > "$BATS_IP_ADDRS_FILE"
+    ip_links \
+        "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420" \
+        "tun11 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500" \
+        "tun12 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500"
+}
+
+# forced_cfg <jq_filter> - write test config derived from fixture with <jq_filter>.
+forced_cfg() {
+    local cfg="$BATS_TEST_TMPDIR/vpn-director.json"
+    jq "$1" "$TEST_ROOT/fixtures/vpn-director.json" > "$cfg"
+    export VPD_CONFIG_FILE="$cfg"
+}
+
+# run_cli_apply_vpnonly_no_net - run real `apply vpn-only` with acquire_lock stubbed and with
+# resolve_ip, _ensure_ipsets, and tproxy_apply poisoned to fail loudly if invoked.
+run_cli_apply_vpnonly_no_net() {
+    export VPD_STOPPED_FILE="${VPD_STOPPED_FILE:-$BATS_TEST_TMPDIR/stopped}"
+    export TUN_DIR_STOPPED_FILE="${TUN_DIR_STOPPED_FILE:-$BATS_TEST_TMPDIR/tun_stopped}"
+    export XRAY_INIT_DIR="$BATS_TEST_TMPDIR/init.d"
+    mkdir -p "$XRAY_INIT_DIR"
+    run bash -c '
+        script=$1
+        shift
+        source "$script" --source-only "$@"
+        _load_modules
+        acquire_lock() { :; }
+        resolve_ip() { echo "UNEXPECTED_RESOLVE_IP $*" >&2; return 99; }
+        _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS $*" >&2; return 99; }
+        tproxy_apply() { echo "UNEXPECTED_TPROXY_APPLY $*" >&2; return 99; }
+        "cmd_${COMMAND//-/_}"
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$@"
+}
+
+@test "vpn-director: apply vpn-only transitions off -> block -> ovpnc1 -> ovpnc2 -> block -> off on 0-client router with zero DNS/network calls" {
+    forced_env_init
+    : > /tmp/bats_cru_calls.log
+
+    # 1. off -> block (0-client router)
+    forced_cfg '.tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run ipset test VPD_VPN_ONLY 153.61.0.0/16
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_failure
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line --partial "-o tun1+ -j RETURN"
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    [ ! -e /tmp/tunnel_director/tun_dir_tables ]
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+
+    # 2. block -> ovpnc1 (route-only slot 0, table 2000, svcroute at 16382, no TUN_DIR chain)
+    forced_cfg '.tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 160.79.104.0/21
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 216.73.216.0/22
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN"
+    refute_line --partial "-o tun1+ -j RETURN"
+    run cat /tmp/tunnel_director/tun_dir_tables
+    assert_output "0 ovpnc1"
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+    run ip -4 route show table 2000
+    assert_line "default via 10.8.1.1 dev tun11"
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 prohibit'
+    assert_line $'16382:\tfrom all to 160.79.104.0/21 lookup 2000'
+    assert_line $'16382:\tfrom all to 216.73.216.0/22 lookup 2000'
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.active == true and .stopped == false and .routes.anthropic.tunnel == "ovpnc1" and .routes.anthropic.iface == "tun11" and .routes.anthropic.state == "active" and .routes.anthropic.rules_ok == true and .routes.anthropic.route_ok == true and .routes.anthropic.bypass_ok == true' >/dev/null
+
+    # 3. ovpnc1 -> ovpnc2 (make-before-break swap to 16383, slot 1 -> table 2001, slot 0 released)
+    forced_cfg '.tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc2"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun12 -j RETURN"
+    refute_line --partial "-o tun11"
+    run cat /tmp/tunnel_director/tun_dir_tables
+    assert_output "1 ovpnc2"
+    run ip -4 route show table 2000
+    refute_output
+    run ip -4 route show table 2001
+    assert_line "default via 10.8.2.1 dev tun12"
+    run ip rule show
+    refute_line --partial "16382:"
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 prohibit'
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.tunnel == "ovpnc2" and .routes.anthropic.iface == "tun12" and .routes.anthropic.state == "active"' >/dev/null
+
+    # 4. ovpnc2 -> block (flushes VPD_VPN_ONLY_FORCED, clears svcroute, releases route-only slot)
+    forced_cfg '.tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run ipset list -n VPD_VPN_ONLY_FORCED
+    assert_success
+    run ipset list VPD_VPN_ONLY_FORCED
+    assert_line "Number of entries: 0"
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    [ ! -e /tmp/tunnel_director/tun_dir_tables ]
+    run ip -4 route show table 2001
+    refute_output
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.active == true and .routes == {}' >/dev/null
+
+    # 5. block -> off (clean teardown; VPD_VPN_ONLY_FORCED remains empty, never destroyed)
+    forced_cfg '.tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": [], "routes": {}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_failure
+    run ipset list -n VPD_VPN_ONLY_FORCED
+    assert_success
+    [ ! -e "$FWSNAP_DIR/filter.rules" ]
+    [ ! -e "$VPN_ONLY_STATE_FILE" ]
+
+    # 6. Direct ovpnc1 -> off (verifies had_forced_routes captured BEFORE Step 1 releases slot & cron)
+    forced_cfg '.tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    [ -f /tmp/tunnel_director/tun_dir_tables ]
+    [ -e "$IFTUNNEL_CRON_MARKER" ]
+
+    forced_cfg '.tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": [], "routes": {}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    [ ! -e /tmp/tunnel_director/tun_dir_tables ]
+    [ ! -e "$TUN_DIR_ROUTES" ]
+    [ ! -e "$IFTUNNEL_CRON_MARKER" ]
+    run ip -4 route show table 2000
+    refute_output
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+}
+
+@test "vpn-director: apply vpn-only transitions off -> block -> ovpnc1 -> ovpnc2 -> block -> off on Xray+TD router preserving regular tunnels" {
+    forced_env_init
+
+    # Initial full apply with Xray + wgc1, vpn_only off.
+    forced_cfg '.vpn_only = {"services": [], "routes": {}}'
+    run_cli apply
+    assert_success
+    run cat /tmp/tunnel_director/tun_dir_tables
+    assert_output "0 wgc1"
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+
+    # 1. off -> block
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run cat /tmp/tunnel_director/tun_dir_tables
+    assert_output "0 wgc1"
+    run ip rule show
+    refute_line --partial "16382:"
+
+    # 2. block -> ovpnc1 (wgc1 keeps slot 0, ovpnc1 gets route-only slot 1 -> table 2001)
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run cat /tmp/tunnel_director/tun_dir_tables
+    assert_line "0 wgc1"
+    assert_line "1 ovpnc1"
+    run ip -4 route show table 2001
+    assert_line "default via 10.8.1.1 dev tun11"
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 prohibit'
+    run iptables -t mangle -S TUN_DIR
+    assert_line --partial "192.168.50.0/24"
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "active" and .routes.anthropic.tunnel == "ovpnc1" and .routes.anthropic.bypass_ok == true' >/dev/null
+
+    # 3. ovpnc1 -> ovpnc2 (wgc1 keeps slot 0, ovpnc2 gets slot 2 -> table 2002, ovpnc1 slot 1 released)
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc2"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run cat /tmp/tunnel_director/tun_dir_tables
+    assert_line "0 wgc1"
+    assert_line "2 ovpnc2"
+    refute_line --partial "ovpnc1"
+    run ip -4 route show table 2001
+    refute_output
+    run ip -4 route show table 2002
+    assert_line "default via 10.8.2.1 dev tun12"
+    run ip rule show
+    refute_line --partial "16382:"
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2002'
+
+    # 4. ovpnc2 -> block (releases ovpnc2 slot, clears svcroute, flushes VPD_VPN_ONLY_FORCED, keeps wgc1)
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run cat /tmp/tunnel_director/tun_dir_tables
+    assert_output "0 wgc1"
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    run ipset list VPD_VPN_ONLY_FORCED
+    assert_line "Number of entries: 0"
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_success
+
+    # 5. block -> off
+    forced_cfg '.vpn_only = {"services": [], "routes": {}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_failure
+    run cat /tmp/tunnel_director/tun_dir_tables
+    assert_output "0 wgc1"
+}
+
+@test "vpn-director: pre-upgrade XRAY_TPROXY without Rule 4b gets Rule 4b inserted in-place right after TPROXY_BYPASS with zero DNS and updated mangle.rules" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    # Apply once to build normal state, then simulate a pre-upgrade v0.27.0 XRAY_TPROXY lacking Rule 4b.
+    run_cli apply
+    assert_success
+    iptables -t mangle -D XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    FWSNAP_SKIP_FILTER=1 bash -c '
+        source "$1/lib/common.sh"
+        source "$1/lib/config.sh"
+        source "$1/lib/fwsnap.sh"
+        fwsnap_save
+    ' -- "$SCRIPTS_DIR"
+    run iptables -t mangle -S XRAY_TPROXY
+    refute_line --partial "VPD_VPN_ONLY_FORCED"
+    run cat "$FWSNAP_DIR/mangle.rules"
+    refute_line --partial "VPD_VPN_ONLY_FORCED"
+
+    # apply vpn-only must insert Rule 4b right after TPROXY_BYPASS with zero resolve_ip / tproxy_apply calls.
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_success
+    local bypass_idx=-1 forced_idx=-1 i=0
+    for line in "${lines[@]}"; do
+        if [[ $line == "-A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN" ]]; then
+            bypass_idx=$i
+        elif [[ $line == "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN" ]]; then
+            forced_idx=$i
+        fi
+        i=$((i + 1))
+    done
+    [ "$bypass_idx" -ge 0 ]
+    [ "$forced_idx" -eq $((bypass_idx + 1)) ]
+
+    run cat "$FWSNAP_DIR/mangle.rules"
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.bypass_ok == true and .routes.anthropic.state == "active"' >/dev/null
+
+    # Failure to insert Rule 4b into live XRAY_TPROXY causes apply vpn-only to exit 1.
+    iptables -t mangle -D XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    mkdir -p "$BATS_TEST_TMPDIR/fail_ins"
+    cat > "$BATS_TEST_TMPDIR/fail_ins/iptables" <<EOF
+#!/bin/bash
+if [[ "\$*" == *"-t mangle -I XRAY_TPROXY "* && "\$*" == *"VPD_VPN_ONLY_FORCED"* ]]; then
+    exit 1
+fi
+exec "$TEST_ROOT/mocks/stateful/iptables" "\$@"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/fail_ins/iptables"
+
+    PATH="$BATS_TEST_TMPDIR/fail_ins:$PATH" run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_failure 1
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.bypass_ok == false and .routes.anthropic.state == "degraded"' >/dev/null
+}
+
+@test "vpn-director: Option A full stop clears svcroute and tables while keeping VPD_VPN_ONLY_FORCED and filter; subsequent apply vpn-only and ensure-routes respect VPD_STOPPED_FILE" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+
+    run_cli stop
+    assert_success
+    [ -f "$VPD_STOPPED_FILE" ]
+    [ ! -e "$TUN_DIR_STOPPED_FILE" ]
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+    [ ! -e /tmp/tunnel_director/tun_dir_tables ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    run ip -4 route show table 2001
+    refute_output
+
+    # Direct-WAN block, VPD_VPN_ONLY_FORCED, Layer 2 proto 199, and filter.rules stay active.
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN"
+    run ipset test VPD_VPN_ONLY 153.61.0.0/16
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run ip -4 route show table main proto 199
+    assert_line "prohibit 153.61.0.0/16"
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.active == true and .stopped == true and .routes.anthropic.state == "stopped"' >/dev/null
+
+    # Subsequent apply vpn-only while stopped updates Layer 1 filter only and does NOT remove
+    # VPD_STOPPED_FILE or reinstall svcroute.
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc2"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    [ -f "$VPD_STOPPED_FILE" ]
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun12 -j RETURN"
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    [ ! -e /tmp/tunnel_director/tun_dir_tables ]
+
+    # Subsequent ensure-routes while stopped does NOT reinstall svcroute.
+    run_cli ensure-routes
+    assert_success
+    [ -f "$VPD_STOPPED_FILE" ]
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    [ ! -e /tmp/tunnel_director/tun_dir_tables ]
+}
+
+@test "vpn-director: stop tunnel writes TUN_DIR_STOPPED_FILE, clears svcroute while keeping VPD_VPN_ONLY_FORCED; ensure-routes and apply vpn-only respect it; apply tunnel restores svcroute" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+
+    run_cli stop tunnel
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    [ ! -e "$VPD_STOPPED_FILE" ]
+    [ ! -e /tmp/tunnel_director/tun_dir_tables ]
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+    # Xray keeps running with Rule 4b, and VPD_VPN_ONLY_FORCED stays populated (strict fail-closed).
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run ipset test VPD_VPN_ONLY 153.61.0.0/16
+    assert_success
+
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.active == true and .stopped == false and .routes.anthropic.state == "stopped"' >/dev/null
+
+    # ensure-routes respects TUN_DIR_STOPPED_FILE and does NOT restart Tunnel Director.
+    run_cli ensure-routes
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+    run ip rule show
+    refute_line --partial "16382:"
+
+    # apply vpn-only respects TUN_DIR_STOPPED_FILE and updates block only without starting Tunnel Director.
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc2"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun12 -j RETURN"
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+
+    # apply tunnel clears TUN_DIR_STOPPED_FILE and restores TUN_DIR + svcroute.
+    run_cli apply tunnel
+    assert_success
+    [ ! -e "$TUN_DIR_STOPPED_FILE" ]
+    run iptables -t mangle -S TUN_DIR
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "active" and .routes.anthropic.tunnel == "ovpnc2"' >/dev/null
+
+    # Full stop clears TUN_DIR_STOPPED_FILE when writing VPD_STOPPED_FILE.
+    run_cli stop tunnel
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    run_cli stop
+    assert_success
+    [ -f "$VPD_STOPPED_FILE" ]
+    [ ! -e "$TUN_DIR_STOPPED_FILE" ]
+}
+
+@test "vpn-director: stop vpn-only with corrupt config after mangle flush clears svcroute, flushes not destroys VPD_VPN_ONLY_FORCED, and fwsnap-restore mangle succeeds" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    export VPD_RESTORE_PATH="$TEST_ROOT/mocks/stateful:$TEST_ROOT/mocks:/usr/bin:/bin"
+
+    run_cli apply
+    assert_success
+    [ -f "$FWSNAP_DIR/mangle.rules" ]
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+
+    # Corrupt vpn-director.json and simulate Merlin mangle table flush.
+    printf '{corrupt json\n' > "$VPD_CONFIG_FILE"
+    iptables -t mangle -F
+
+    run_cli_nolock stop vpn-only
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_failure
+    run ipset list -n VPD_VPN_ONLY
+    assert_failure
+    run ip -4 route show table main proto 199
+    refute_output
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+    [ ! -e "$FWSNAP_DIR/filter.rules" ]
+    [ ! -e "$VPN_ONLY_STATE_FILE" ]
+
+    # VPD_VPN_ONLY_FORCED must be flushed (0 entries), NEVER destroyed.
+    run ipset list -n VPD_VPN_ONLY_FORCED
+    assert_success
+    run ipset list VPD_VPN_ONLY_FORCED
+    assert_line "Number of entries: 0"
+
+    # fwsnap-restore.sh mangle must succeed with rc 0 and restore XRAY_TPROXY with Rule 4b.
+    run "$SCRIPTS_DIR/lib/fwsnap-restore.sh" mangle
+    assert_success
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    run iptables -t mangle -S PREROUTING
+    assert_line --partial "-j XRAY_TPROXY"
+}
+
+@test "vpn-director: Merlin WAN ip rule flush on 0-client router with forced tunnel is repaired by ensure-routes" {
+    forced_env_init
+    forced_cfg '.tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    run ip -4 route show table 2000
+    assert_line "default via 10.8.1.1 dev tun11"
+
+    # Simulate Merlin WAN ip rule flush + table flush.
+    ip rule flush
+    ip route flush table 2000
+    run ip rule show
+    refute_line --partial "16382:"
+    run ip -4 route show table 2000
+    refute_output
+
+    run_cli ensure-routes
+    assert_success
+    assert_output --partial "VPN-only forced routes drifted; applying Tunnel Director"
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 prohibit'
+    run ip -4 route show table 2000
+    assert_line "default via 10.8.1.1 dev tun11"
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "active" and .routes.anthropic.rules_ok == true and .routes.anthropic.route_ok == true' >/dev/null
+
+    # Subsequent quiet minute takes no lock and runs no jq/config.sh.
+    mkdir -p "$BATS_TEST_TMPDIR/nojq"
+    printf '#!/bin/bash\necho "jq $*" >> "%s/jq.log"\nexit 1\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/nojq/jq"
+    chmod +x "$BATS_TEST_TMPDIR/nojq/jq"
+    VPD_CONFIG_FILE="$BATS_TEST_TMPDIR/none.json" PATH="$BATS_TEST_TMPDIR/nojq:$PATH" \
+        run "$SCRIPTS_DIR/vpn-director.sh" ensure-routes
+    assert_success
+    refute_output
+    [ ! -e "$BATS_TEST_TMPDIR/jq.log" ]
+}
+
+@test "vpn-director: apply vpn-only exits 0 on tunnel_down, exits 1 on guard_sync_svcroute failure, and aborts on hard layout failure" {
+    forced_env_init
+    forced_cfg '.tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    # Case 1: chosen tunnel is down (tun11 has no address -> vpd_tunnel_route_ensure fails/warns,
+    # svcroute lookup + prohibit go in cleanly) -> rc 0 and route_state == "tunnel_down".
+    printf 'br0 192.168.50.1/24\n' > "$BATS_IP_ADDRS_FILE"
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 prohibit'
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "tunnel_down" and .routes.anthropic.rules_ok == true and .routes.anthropic.route_ok == false' >/dev/null
+
+    # Case 2: kernel refuses svcroute ip rule add -> TUNNEL_SVCROUTE_OK=0 -> apply vpn-only exits 1.
+    run_cli_nolock stop vpn-only
+    assert_success
+    printf 'br0 192.168.50.1/24\ntun11 10.8.1.2/24\n' > "$BATS_IP_ADDRS_FILE"
+    ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500"
+    mkdir -p "$BATS_TEST_TMPDIR/fail_svcroute"
+    cat > "$BATS_TEST_TMPDIR/fail_svcroute/ip" <<EOF
+#!/bin/bash
+if [[ "\$*" == "rule add pref 16382 "* || "\$*" == "rule add pref 16383 "* ]]; then
+    exit 2
+fi
+exec "$TEST_ROOT/mocks/ip" "\$@"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/fail_svcroute/ip"
+    PATH="$BATS_TEST_TMPDIR/fail_svcroute:$PATH" run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_failure 1
+
+    # Case 3: hard guard_layout_check failure in bare tunnel_apply (rule_pref=16382 collides with
+    # svcroute prefs without moving direct pref) aborts via errexit and skips fwsnap_save, leaving
+    # prior mangle.rules untouched (and without calling tproxy_apply).
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run_cli apply
+    assert_success
+    [ -f "$FWSNAP_DIR/mangle.rules" ]
+    local orig_mangle
+    orig_mangle="$(cat "$FWSNAP_DIR/mangle.rules")"
+    iptables -t mangle -F
+    forced_cfg '.advanced.xray.rule_pref = 16382 | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_failure 1
+    assert_output --partial "collides with VPN-only service routes"
+    refute_output --partial "UNEXPECTED_"
+    assert_equal "$(cat "$FWSNAP_DIR/mangle.rules")" "$orig_mangle"
+}
+
+@test "vpn-director: apply vpn-only escalates offline to _apply_all_routing when Merlin fuse is blown" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+
+    # Blow the fuse (flush removes pref 1 anchor + svcroute + guards; pref 0 pairs remain).
+    ip rule flush
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+    refute_line --partial "16382:"
+
+    # apply vpn-only with blown fuse must escalate to TUN_DIR_OFFLINE_APPLY=1 _apply_all_routing
+    # (zero _ensure_ipsets calls), restoring the anchor AND svcroute.
+    run bash -c '
+        script=$1
+        source "$script" --source-only apply vpn-only
+        _load_modules
+        acquire_lock() { :; }
+        _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS $*" >&2; return 99; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_success
+    assert_output --partial "this apply runs in full"
+    refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "active"' >/dev/null
+}
+
+@test "vpn-director: apply tunnel runs vpnonly_apply before tunnel_apply when VPN_ONLY_ROUTES is set" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    local order_log="$BATS_TEST_TMPDIR/order.log"
+    run bash -c '
+        script=$1 order_log=$2
+        source "$script" --source-only apply tunnel
+        _load_modules
+        acquire_lock() { :; }
+        _ipset_boot_wait() { :; }
+        _ensure_ipsets() { :; }
+        vpnonly_apply() {
+            echo "vpnonly_apply" >> "$order_log"
+        }
+        tunnel_apply() {
+            echo "tunnel_apply" >> "$order_log"
+        }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$order_log"
+    assert_success
+    run cat "$order_log"
+    assert_output $'vpnonly_apply\ntunnel_apply'
 }
