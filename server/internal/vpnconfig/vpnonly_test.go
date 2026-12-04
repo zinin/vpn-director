@@ -265,16 +265,62 @@ func TestVPNOnlyConfig_MarshalJSON_RoutesOmitVsEmptyVsPopulated(t *testing.T) {
 	}
 
 	// SaveVPNDirectorConfig + LoadVPNDirectorConfig preserves nil vs empty map distinction.
-	path := filepath.Join(t.TempDir(), "vpn-director.json")
-	if err := SaveVPNDirectorConfig(path, legacyCfg); err != nil {
-		t.Fatalf("SaveVPNDirectorConfig: %v", err)
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, "legacy.json")
+	if err := SaveVPNDirectorConfig(legacyPath, legacyCfg); err != nil {
+		t.Fatalf("SaveVPNDirectorConfig(legacy): %v", err)
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(legacyPath)
 	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
+		t.Fatalf("ReadFile(legacy): %v", err)
 	}
 	if strings.Contains(string(raw), `"routes"`) {
 		t.Errorf("saved legacy config must not introduce routes key, got:\n%s", raw)
+	}
+	legacyLoaded, err := LoadVPNDirectorConfig(legacyPath)
+	if err != nil {
+		t.Fatalf("LoadVPNDirectorConfig(legacy): %v", err)
+	}
+	if legacyLoaded.VPNOnly == nil || legacyLoaded.VPNOnly.Routes != nil {
+		t.Fatalf("legacyLoaded.VPNOnly = %#v, want nil Routes", legacyLoaded.VPNOnly)
+	}
+
+	emptyPath := filepath.Join(dir, "empty-routes.json")
+	if err := SaveVPNDirectorConfig(emptyPath, emptyRoutesCfg); err != nil {
+		t.Fatalf("SaveVPNDirectorConfig(emptyRoutes): %v", err)
+	}
+	emptyLoaded, err := LoadVPNDirectorConfig(emptyPath)
+	if err != nil {
+		t.Fatalf("LoadVPNDirectorConfig(emptyRoutes): %v", err)
+	}
+	if emptyLoaded.VPNOnly == nil || emptyLoaded.VPNOnly.Routes == nil || len(emptyLoaded.VPNOnly.Routes) != 0 {
+		t.Fatalf("emptyLoaded.VPNOnly = %#v, want non-nil empty Routes map", emptyLoaded.VPNOnly)
+	}
+}
+
+func TestVPNOnlyEnabled_RoutesOnlyConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  *VPNDirectorConfig
+	}{
+		{
+			name: "nil services with route",
+			cfg: &VPNDirectorConfig{
+				VPNOnly: &VPNOnlyConfig{Routes: map[string]string{"anthropic": "ovpnc1"}},
+			},
+		},
+		{
+			name: "empty services with route",
+			cfg: &VPNDirectorConfig{
+				VPNOnly: &VPNOnlyConfig{Services: []string{}, Routes: map[string]string{"Anthropic": "ovpnc1"}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !VPNOnlyEnabled(tc.cfg, "anthropic") {
+				t.Errorf("VPNOnlyEnabled() = false, want true for routes-only config")
+			}
+		})
 	}
 }
 

@@ -162,22 +162,23 @@ func IsKnownVPNOnlyService(id string) bool {
 	return ok
 }
 
-// VPNOnlyEnabled reports whether the cataloged service id is currently enabled
-// in cfg.VPNOnly.Services.
-func VPNOnlyEnabled(cfg *VPNDirectorConfig, id string) bool {
+func vpnOnlyInServices(cfg *VPNDirectorConfig, canonicalID string) bool {
 	if cfg == nil || cfg.VPNOnly == nil {
 		return false
 	}
-	spec, ok := FindVPNOnlyService(id)
-	if !ok {
-		return false
-	}
 	for _, s := range cfg.VPNOnly.Services {
-		if asciiLower(s) == spec.ID {
+		if asciiLower(s) == canonicalID {
 			return true
 		}
 	}
 	return false
+}
+
+// VPNOnlyEnabled reports whether the cataloged service id is enabled in
+// cfg.VPNOnly (either in Services or in Routes).
+func VPNOnlyEnabled(cfg *VPNDirectorConfig, id string) bool {
+	mode, _ := VPNOnlyPolicy(cfg, id)
+	return mode != VPNOnlyModeOff
 }
 
 // lookupCaseInsensitive finds canonicalKey (ASCII lowercase) in m with
@@ -237,7 +238,7 @@ func VPNOnlyPolicy(cfg *VPNDirectorConfig, id string) (mode string, tunnel strin
 	if tun, exists := lookupCaseInsensitive(cfg.VPNOnly.Routes, spec.ID); exists {
 		return VPNOnlyModeTunnel, tun
 	}
-	if VPNOnlyEnabled(cfg, spec.ID) {
+	if vpnOnlyInServices(cfg, spec.ID) {
 		return VPNOnlyModeBlock, ""
 	}
 	return VPNOnlyModeOff, ""
