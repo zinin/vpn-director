@@ -1970,7 +1970,7 @@ EOF
     assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.lines")" $'19998: from all to 153.61.0.0/16 lookup 2000\n19998: from all to 153.61.0.0/16 prohibit'
 }
 
-@test "guard_sync_svcroute: partial ip rule add failure returns 1 and keeps live pref and records intact" {
+@test "guard_sync_svcroute: partial ip rule add failure rolls back added rules in reverse order and keeps live pref and records intact" {
     load_guard
     guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
     # Swap once so live rules sit on 16383 (the higher pref) to also verify p0=16382 does not leave a shadowing rule
@@ -1978,14 +1978,27 @@ EOF
     assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.lines")" $'16383: from all to 153.61.0.0/16 lookup 2001\n16383: from all to 153.61.0.0/16 prohibit'
 
     ip() {
-        [[ ${1:-} == rule && ${2:-} == add && " $* " == *" 2002 "* ]] && return 2
+        if [[ ${1:-} == rule && ${2:-} == add && " $* " == *" 160.79.104.0/21 "* ]]; then
+            return 2
+        fi
+        if [[ ${1:-} == rule && ( ${2:-} == add || ${2:-} == del ) ]]; then
+            echo "ip $*" >> "$BATS_TEST_TMPDIR/order.log"
+        fi
         command ip "$@"
     }
-    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2002\nfrom all to 153.61.0.0/16 prohibit'
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2002\nfrom all to 153.61.0.0/16 prohibit\nfrom all to 160.79.104.0/21 lookup 2002\nfrom all to 160.79.104.0/21 prohibit'
     assert_failure 1
-    grep -q 'ERROR.*153\.61\.0\.0/16.*2002' "$LOG_FILE"
+    grep -q 'ERROR.*160\.79\.104\.0/21.*2002' "$LOG_FILE"
 
     unset -f ip
+    # Rules 1 and 2 succeeded at 16382 before rule 3 failed; rollback deleted them in reverse order (prohibit then lookup), and rule 4 was never added
+    run cat "$BATS_TEST_TMPDIR/order.log"
+    assert_line --index 0 'ip rule add pref 16382 from all to 153.61.0.0/16 lookup 2002'
+    assert_line --index 1 'ip rule add pref 16382 from all to 153.61.0.0/16 prohibit'
+    assert_line --index 2 'ip rule del pref 16382 from all to 153.61.0.0/16 prohibit'
+    assert_line --index 3 'ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2002'
+    assert_equal "${#lines[@]}" 4
+
     run ip rule show
     assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
     assert_line $'16383:\tfrom all to 153.61.0.0/16 prohibit'
@@ -2050,7 +2063,7 @@ EOF
     [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
 }
 
-@test "guard_sync_svcroute: refuses unsafe prefs and refuses symlinked GUARD_STATE_DIR for svcroute.lines" {
+@test "guard_sync_svcroute: refuses unsafe prefs and refuses symlinked GUARD_STATE_DIR or svcroute.lines" {
     load_guard
     TUN_DIR_PREF_BASE=3
     : > /tmp/bats_ip_calls.log
@@ -2067,4 +2080,17 @@ EOF
     assert_output --partial "WARN"
     run ls -A "$BATS_TEST_TMPDIR/elsewhere"
     refute_output
+
+    # Symlink at $GUARD_STATE_DIR/svcroute.lines itself is refused (matching _vpnonly_state_write)
+    rm -f "$GUARD_STATE_DIR"
+    mkdir -p "$GUARD_STATE_DIR"
+    local target="$BATS_TEST_TMPDIR/target_svcroute_lines"
+    printf 'untouched\n' > "$target"
+    ln -s "$target" "$GUARD_STATE_DIR/svcroute.lines"
+    run _guard_svcroute_lines_write '16382: from all to 153.61.0.0/16 prohibit'
+    assert_success
+    assert_output --partial "WARN"
+    assert_output --partial "symlink"
+    [ -L "$GUARD_STATE_DIR/svcroute.lines" ]
+    assert_equal "$(cat "$target")" "untouched"
 }

@@ -398,6 +398,10 @@ _guard_svcroute_lines_write() {
         log -l WARN "Guards: cannot record svcroute lines in $file"
         return 0
     fi
+    if [[ -L $file ]]; then
+        log -l WARN "Guards: refusing to write svcroute lines through symlink '$file'"
+        return 0
+    fi
     tmp="$( ( umask 077; mktemp "$dir/.svcroute.lines.XXXXXX" ) 2>/dev/null )" || {
         log -l WARN "Guards: cannot record svcroute lines in $file"
         return 0

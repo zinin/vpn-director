@@ -1314,6 +1314,21 @@ load_routes_vars() {
     assert_line --index 0 "0"
     assert_line --index 1 ""
 
+    # .vpn_only is non-object (array / null) -> both CONFIG_PRESENT and ROUTES_PRESENT are 0
+    local bad_vpn_only
+    for bad_vpn_only in '[]' 'null'; do
+        cfg="$(make_config ".vpn_only = $bad_vpn_only")"
+        run bash -c '
+            export VPD_CONFIG_FILE="$1"
+            source "$2/config.sh"
+            printf "%s\n%s\n%s\n" "$VPN_ONLY_CONFIG_PRESENT" "$VPN_ONLY_ROUTES_PRESENT" "$VPN_ONLY_ROUTES"
+        ' _ "$cfg" "$LIB_DIR"
+        assert_success
+        assert_line --index 0 "0"
+        assert_line --index 1 "0"
+        assert_line --index 2 ""
+    done
+
     # .vpn_only present with services only (v0.27.0 format)
     cfg="$(make_config '.vpn_only = {"services": ["anthropic"]}')"
     run load_routes_vars "$cfg"
@@ -1353,12 +1368,12 @@ load_routes_vars() {
     assert_line --index 0 "1"
     assert_line --index 1 "anthropic=OpenVPN0 bar=my-awg_1 empty_svc= foo=wg0.5"
 
-    # Sanitizes whitespace/control chars (and '=' in keys) to ?, non-string values become ?
-    cfg="$(make_config '.vpn_only = {"services": [], "routes": {"svc a": "ovpn\tc1", "svc\nb": "bad\u007fval", "anthropic=extra": "ovpnc1", "num_svc": 123, "null_svc": null}}')"
+    # Sanitizes whitespace/control chars (and '=' in keys) to ?, non-string values become ?, empty key becomes ""=<val>
+    cfg="$(make_config '.vpn_only = {"services": [], "routes": {"": "ovpnc1", "svc a": "ovpn\tc1", "svc\nb": "bad\u007fval", "anthropic=extra": "ovpnc1", "num_svc": 123, "null_svc": null}}')"
     run load_routes_vars "$cfg"
     assert_success
     assert_line --index 0 "1"
-    assert_line --index 1 "anthropic?extra=ovpnc1 null_svc=? num_svc=? svc?a=ovpn?c1 svc?b=bad?val"
+    assert_line --index 1 '""=ovpnc1 anthropic?extra=ovpnc1 null_svc=? num_svc=? svc?a=ovpn?c1 svc?b=bad?val'
 }
 
 @test "config.sh: VPN_ONLY_ROUTES resolves case-variant duplicate keys deterministically" {
