@@ -13,19 +13,27 @@ import (
 // combining static catalog metadata, vpn-director.json state, and live kernel
 // enforcement status.
 type vpnOnlyServiceItem struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	ASN         string   `json:"asn"`
-	CIDRs       []string `json:"cidrs"`
-	Configured  bool     `json:"configured"`
-	Active      bool     `json:"active"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Description   string   `json:"description"`
+	ASN           string   `json:"asn"`
+	CIDRs         []string `json:"cidrs"`
+	Configured    bool     `json:"configured"`
+	Active        bool     `json:"active"`
+	Mode          string   `json:"mode"`
+	Tunnel        string   `json:"tunnel"`
+	RuntimeMode   string   `json:"runtime_mode"`
+	RuntimeTunnel string   `json:"runtime_tunnel"`
+	RouteState    string   `json:"route_state"`
+	RouteIface    string   `json:"route_iface"`
+	RouteError    string   `json:"route_error"`
 }
 
 // vpnOnlyResponse is the JSON payload returned by GET /api/vpn-only.
 type vpnOnlyResponse struct {
 	RuntimeKnown bool                 `json:"runtime_known"`
 	RuntimeError string               `json:"runtime_error"`
+	Stopped      bool                 `json:"stopped"`
 	IPv6Enabled  bool                 `json:"ipv6_enabled"`
 	Layer1OK     bool                 `json:"layer1_ok"`
 	Layer2Active bool                 `json:"layer2_active"`
@@ -37,7 +45,9 @@ type vpnOnlyResponse struct {
 // setVPNOnlyRequest is the expected JSON body for POST /api/vpn-only.
 type setVPNOnlyRequest struct {
 	Service string `json:"service"`
-	Enabled *bool  `json:"enabled"`
+	Mode    string `json:"mode"`             // "off" | "block" | "tunnel"
+	Tunnel  string `json:"tunnel,omitempty"` // required when mode == "tunnel"
+	Enabled *bool  `json:"enabled"`          // legacy fallback when mode == ""
 }
 
 // handleGetVPNOnly returns a handler that reports the configured VPN-only
@@ -61,7 +71,6 @@ func handleGetVPNOnly(deps *Deps) http.HandlerFunc {
 		}
 
 		status, statusErr := deps.VPN.VPNOnlyStatus()
-		var runtimeServices map[string]bool
 		if statusErr != nil {
 			msg := lastErrorLine(statusErr)
 			if msg == "" {
@@ -71,29 +80,31 @@ func handleGetVPNOnly(deps *Deps) http.HandlerFunc {
 			resp.RuntimeError = msg
 		} else {
 			resp.RuntimeKnown = true
+			resp.Stopped = status.Stopped
 			resp.IPv6Enabled = status.IPv6Enabled
 			resp.Layer1OK = status.Layer1OK
 			resp.Layer2Active = status.Layer2Active
 			resp.Layer2Routes = status.Layer2Routes
 			resp.LastError = status.LastError
-
-			if status.Active && status.Layer1OK {
-				runtimeServices = make(map[string]bool, len(status.Services))
-				for _, id := range status.Services {
-					runtimeServices[strings.ToLower(strings.TrimSpace(id))] = true
-				}
-			}
 		}
 
 		for _, spec := range catalog {
+			view := vpnconfig.ReconcileVPNOnlyService(cfg, spec, status, resp.RuntimeKnown)
 			resp.Services = append(resp.Services, vpnOnlyServiceItem{
-				ID:          spec.ID,
-				Name:        spec.Name,
-				Description: spec.Description,
-				ASN:         spec.ASN,
-				CIDRs:       spec.CIDRs,
-				Configured:  vpnconfig.VPNOnlyEnabled(cfg, spec.ID),
-				Active:      runtimeServices[spec.ID],
+				ID:            spec.ID,
+				Name:          spec.Name,
+				Description:   spec.Description,
+				ASN:           spec.ASN,
+				CIDRs:         spec.CIDRs,
+				Configured:    view.Configured,
+				Active:        view.Active,
+				Mode:          view.Mode,
+				Tunnel:        view.Tunnel,
+				RuntimeMode:   view.RuntimeMode,
+				RuntimeTunnel: view.RuntimeTunnel,
+				RouteState:    view.RouteState,
+				RouteIface:    view.RouteIface,
+				RouteError:    view.RouteError,
 			})
 		}
 
@@ -101,8 +112,52 @@ func handleGetVPNOnly(deps *Deps) http.HandlerFunc {
 	}
 }
 
-// handleSetVPNOnly returns a handler that enables or disables one cataloged
-// VPN-only service in vpn-director.json and applies only the VPN-only rules
+// checkVPNOnlyTunnel validates that tunnel is syntactically valid (excluding
+// "xray" and "main") and exists either in cfg.TunnelDirector.Tunnels, in
+// cfg.VPNOnly.Routes, or on the live platform. It writes the HTTP error and
+// returns false if validation fails.
+func checkVPNOnlyTunnel(w http.ResponseWriter, deps *Deps, tunnel string) bool {
+	if err := vpnconfig.ValidateVPNOnlyTunnel(tunnel); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+
+	cfg, err := deps.Config.LoadVPNConfig()
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "failed to load configuration")
+		return false
+	}
+	if _, configured := cfg.TunnelDirector.Tunnels[tunnel]; configured {
+		return true
+	}
+	if cfg.VPNOnly != nil {
+		for _, configuredTunnel := range cfg.VPNOnly.Routes {
+			if configuredTunnel == tunnel {
+				return true
+			}
+		}
+	}
+
+	extendWriteDeadline(w, statusDeadline)
+	info, err := deps.VPN.Platform()
+	if err != nil {
+		jsonError(w, http.StatusServiceUnavailable, "platform info unavailable")
+		return false
+	}
+	if info.HasTunnel(tunnel) {
+		return true
+	}
+	if !info.HasFirmwareTunnels() {
+		jsonError(w, http.StatusServiceUnavailable, "platform info unavailable")
+		return false
+	}
+	jsonError(w, http.StatusBadRequest, fmt.Sprintf("unknown vpn-only tunnel: %q", tunnel))
+	return false
+}
+
+// handleSetVPNOnly returns a handler that sets the VPN-only policy mode
+// ("off", "block", or "tunnel") or legacy boolean toggle for one cataloged
+// service in vpn-director.json and applies only the VPN-only rules
 // (`apply vpn-only`) without disturbing Xray, Tunnel Director, or the stopped
 // marker.
 func handleSetVPNOnly(deps *Deps) http.HandlerFunc {
@@ -122,9 +177,34 @@ func handleSetVPNOnly(deps *Deps) http.HandlerFunc {
 			jsonError(w, http.StatusBadRequest, fmt.Sprintf("unknown vpn-only service: %q", serviceID))
 			return
 		}
-		if req.Enabled == nil {
-			jsonError(w, http.StatusBadRequest, "enabled field is required")
-			return
+
+		useLegacy := false
+		if req.Mode == "" {
+			if req.Enabled == nil {
+				jsonError(w, http.StatusBadRequest, "mode or enabled field is required")
+				return
+			}
+			useLegacy = true
+		} else {
+			switch req.Mode {
+			case vpnconfig.VPNOnlyModeOff, vpnconfig.VPNOnlyModeBlock, vpnconfig.VPNOnlyModeTunnel:
+			default:
+				jsonError(w, http.StatusBadRequest, fmt.Sprintf("invalid vpn-only mode: %q", req.Mode))
+				return
+			}
+			if req.Enabled != nil {
+				if *req.Enabled && req.Mode == vpnconfig.VPNOnlyModeOff {
+					jsonError(w, http.StatusBadRequest, "enabled=true conflicts with mode=off")
+					return
+				}
+				if !*req.Enabled && req.Mode != vpnconfig.VPNOnlyModeOff {
+					jsonError(w, http.StatusBadRequest, fmt.Sprintf("enabled=false conflicts with mode=%s", req.Mode))
+					return
+				}
+			}
+			if req.Mode == vpnconfig.VPNOnlyModeTunnel && !checkVPNOnlyTunnel(w, deps, req.Tunnel) {
+				return
+			}
 		}
 
 		unlock, ok := lockLongOp(w, r, deps, applyDeadline)
@@ -134,8 +214,20 @@ func handleSetVPNOnly(deps *Deps) http.HandlerFunc {
 		defer unlock()
 
 		writeSaveApplyResult(w, updateAndApplyWith(deps, deps.VPN.ApplyVPNOnly, func(cfg *vpnconfig.VPNDirectorConfig) error {
-			if err := vpnconfig.SetVPNOnlyService(cfg, serviceID, *req.Enabled); err != nil {
-				if errors.Is(err, vpnconfig.ErrUnknownVPNOnlyService) {
+			var err error
+			if useLegacy {
+				err = vpnconfig.SetVPNOnlyService(cfg, serviceID, *req.Enabled)
+			} else {
+				tunnel := ""
+				if req.Mode == vpnconfig.VPNOnlyModeTunnel {
+					tunnel = req.Tunnel
+				}
+				err = vpnconfig.SetVPNOnlyPolicy(cfg, serviceID, req.Mode, tunnel)
+			}
+			if err != nil {
+				if errors.Is(err, vpnconfig.ErrUnknownVPNOnlyService) ||
+					errors.Is(err, vpnconfig.ErrInvalidVPNOnlyMode) ||
+					errors.Is(err, vpnconfig.ErrInvalidVPNOnlyTunnel) {
 					return &httpError{status: http.StatusBadRequest, msg: err.Error()}
 				}
 				return err
