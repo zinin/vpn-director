@@ -303,12 +303,21 @@ _ensure_xray_forced_bypass_rule() {
         insert_pos=1
     fi
 
-    if ! iptables -t mangle -I "$chain" "$insert_pos" \
-        -m set --match-set "$forced_set" dst -j RETURN 2>/dev/null; then
-        log -l ERROR "Failed to insert $forced_set bypass rule into mangle $chain at position $insert_pos"
-        return 1
+    if (( insert_pos > idx )); then
+        if ! iptables -t mangle -A "$chain" \
+            -m set --match-set "$forced_set" dst -j RETURN 2>/dev/null; then
+            log -l ERROR "Failed to append $forced_set bypass rule to mangle $chain"
+            return 1
+        fi
+        log "Appended $forced_set bypass rule to mangle $chain"
+    else
+        if ! iptables -t mangle -I "$chain" "$insert_pos" \
+            -m set --match-set "$forced_set" dst -j RETURN 2>/dev/null; then
+            log -l ERROR "Failed to insert $forced_set bypass rule into mangle $chain at position $insert_pos"
+            return 1
+        fi
+        log "Inserted $forced_set bypass rule into mangle $chain at position $insert_pos"
     fi
-    log "Inserted $forced_set bypass rule into mangle $chain at position $insert_pos"
     return 0
 }
 
@@ -775,10 +784,10 @@ cmd_stop() {
             rm -f "$tun_stopped"
             ;;
         tunnel)
-            local tun_stopped_dir
+            local tun_stopped_dir tun_stopped_parent
             tun_stopped_dir="$(dirname "$tun_stopped")"
-            [[ -d ${tun_stopped_dir%/*} ]] || mkdir -p "${tun_stopped_dir%/*}"
-            if ! ensure_owned_dir "$tun_stopped_dir"; then
+            tun_stopped_parent="${tun_stopped_dir%/*}"
+            if ! { { [[ -z $tun_stopped_parent ]] || ensure_owned_dir "$tun_stopped_parent"; } && ensure_owned_dir "$tun_stopped_dir"; }; then
                 log -l WARN "Refusing to write tunnel stopped marker in untrusted directory '$tun_stopped_dir'"
             elif [[ -L $tun_stopped ]]; then
                 log -l WARN "Refusing to write tunnel stopped marker through symlink '$tun_stopped'"
@@ -1078,13 +1087,16 @@ _routes_cron_wanted() {
 ###################################################################################################
 # cmd_ensure_routes - the minute check: VPN-only drift, the fuse, and lost tunnel routes
 # -------------------------------------------------------------------------------------------------
-# VPN-only services survive full stop, so VPN-only drift is checked BEFORE returning on
-# VPD_STOPPED_FILE: first try the fast POSIX fwsnap-restore.sh filter (no lock, no jq, no config),
-# and only if Layer 1 or Layer 2 is still drifted acquire the lock, re-check, and run
-# "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply" without removing VPD_STOPPED_FILE.
+# VPN-only services survive full stop, so VPN-only direct-WAN drift (vpnonly_needs_repair) is
+# checked BEFORE returning on VPD_STOPPED_FILE: first try the fast POSIX fwsnap-restore.sh filter
+# (no lock, no jq, no config), and only if Layer 1 or Layer 2 is still drifted acquire the lock,
+# re-check, and run "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply" without removing
+# VPD_STOPPED_FILE (never reinstalling svcroute rules while stopped).
 #
-# When not stopped, also checks the fuse (guard_fuse_check) and missing tunnel routes
-# (vpd_routes_missing). A minute with nothing missing takes no lock and runs no jq or config.sh.
+# When VPD_STOPPED_FILE is absent, also checks the fuse (guard_fuse_check), and when
+# TUN_DIR_STOPPED_FILE is absent checks lost tunnel routes (vpd_routes_missing) and forced-tunnel
+# service route drift (vpnonly_routes_needs_repair, repairing via "COMPONENT=tunnel cmd_apply").
+# A minute with nothing drifted takes no lock and runs no jq or config.sh.
 ###################################################################################################
 cmd_ensure_routes() {
     _load_common

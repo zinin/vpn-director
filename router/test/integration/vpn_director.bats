@@ -3430,4 +3430,94 @@ EOF
     assert_success
     run cat "$order_log"
     assert_output $'vpnonly_apply\ntunnel_apply'
+
+    # Case 2 hand-edited config: only .vpn_only.routes present (VPN_ONLY_SERVICES empty, no prior
+    # state file) must still run vpnonly_apply before tunnel_apply.
+    rm -f "$VPN_ONLY_STATE_FILE" "$order_log"
+    forced_cfg '.vpn_only = {"routes": {"anthropic": "ovpnc1"}}'
+    run bash -c '
+        script=$1 order_log=$2
+        source "$script" --source-only apply tunnel
+        _load_modules
+        acquire_lock() { :; }
+        _ipset_boot_wait() { :; }
+        _ensure_ipsets() { :; }
+        [[ -z ${VPN_ONLY_SERVICES:-} && -n ${VPN_ONLY_ROUTES:-} ]] || { echo "BAD_CFG_VARS" >&2; return 1; }
+        vpnonly_apply() {
+            echo "vpnonly_apply" >> "$order_log"
+        }
+        tunnel_apply() {
+            echo "tunnel_apply" >> "$order_log"
+        }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$order_log"
+    assert_success
+    run cat "$order_log"
+    assert_output $'vpnonly_apply\ntunnel_apply'
+}
+
+@test "vpn-director: stop tunnel handles 1-level TUN_DIR_STOPPED_FILE, vets symlink parent, and creates subdir 0755 under umask 0" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    # 1. 1-level path (/tmp/...) must never crash on mkdir -p "".
+    TUN_DIR_STOPPED_FILE="/tmp/bats_test_1level_tun_stopped" run_cli stop tunnel
+    assert_success
+    rm -f /tmp/bats_test_1level_tun_stopped
+
+    # 2. Symlinked parent directory must be refused by OwnedDir vetting (never creates target).
+    local real_target="$BATS_TEST_TMPDIR/real_target"
+    mkdir -p "$real_target"
+    ln -s "$real_target" "$BATS_TEST_TMPDIR/sym_parent"
+    TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/sym_parent/sub/stopped" run_cli stop tunnel
+    assert_success
+    assert_output --partial "Refusing to write tunnel stopped marker in untrusted directory"
+    [ ! -e "$real_target/sub/stopped" ]
+
+    # 3. Missing subdirectory under owned parent is created 0755 even under umask 0.
+    local old_umask
+    old_umask="$(umask)"
+    umask 0
+    TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/fresh_sub/stopped" run_cli stop tunnel
+    local rc=$status
+    umask "$old_umask"
+    [ "$rc" -eq 0 ]
+    [ -f "$BATS_TEST_TMPDIR/fresh_sub/stopped" ]
+    run stat -c '%a' "$BATS_TEST_TMPDIR/fresh_sub"
+    assert_output "755"
+}
+
+@test "vpn-director: _ensure_xray_forced_bypass_rule appends Rule 4b when TPROXY_BYPASS is the last rule in XRAY_TPROXY" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    # Build a minimal pre-upgrade XRAY_TPROXY whose LAST rule is TPROXY_BYPASS (3 rules total).
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set ! --match-set XRAY_CLIENTS src -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -j MARK --set-xmark 0x200/0x200
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+
+    # Wrap stateful iptables to enforce real iptables -I bounds: pos must be <= rule count.
+    mkdir -p "$BATS_TEST_TMPDIR/strict_ipt"
+    cat > "$BATS_TEST_TMPDIR/strict_ipt/iptables" <<EOF
+#!/bin/bash
+if [[ "\$1" == "-t" && "\$2" == "mangle" && "\$3" == "-I" && "\$4" == "XRAY_TPROXY" && "\$5" =~ ^[0-9]+$ ]]; then
+    n=\$(wc -l < "$BATS_IPT_DIR/mangle/XRAY_TPROXY" 2>/dev/null || echo 0)
+    if (( \$5 > n )); then
+        echo "iptables: Index of insertion too big." >&2
+        exit 1
+    fi
+fi
+exec "$TEST_ROOT/mocks/stateful/iptables" "\$@"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/strict_ipt/iptables"
+
+    PATH="$BATS_TEST_TMPDIR/strict_ipt:$PATH" run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_success
+    assert_line --index 3 "-A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN"
+    assert_line --index 4 "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
 }
