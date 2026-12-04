@@ -102,6 +102,9 @@ type vpnOnlyTestDirector struct {
 	status            vpnconfig.VPNOnlyRuntimeStatus
 	statusErr         error
 	statusCalls       int
+	platform          vpnconfig.PlatformInfo
+	platformErr       error
+	platformCalls     int
 }
 
 func (m *vpnOnlyTestDirector) Status() (string, error) { return "", nil }
@@ -126,7 +129,8 @@ func (m *vpnOnlyTestDirector) RestartXray() error { return nil }
 func (m *vpnOnlyTestDirector) Stop() error        { return nil }
 func (m *vpnOnlyTestDirector) Update() error      { return nil }
 func (m *vpnOnlyTestDirector) Platform() (vpnconfig.PlatformInfo, error) {
-	return vpnconfig.PlatformInfo{}, nil
+	m.platformCalls++
+	return m.platform, m.platformErr
 }
 
 func vpnOnlyCommandMsg(chatID int64, text string) *tgbotapi.Message {
@@ -235,8 +239,8 @@ func TestVPNOnlyHandler_HandleVPNOnly_Active(t *testing.T) {
 	if strings.Contains(text, "reconnect") {
 		t.Errorf("did not expect reconnect hint on read-only /vpnonly, got:\n%s", text)
 	}
-	if !hasCallback(sender.kbMarkups[0], "vpnonly:set:anthropic:off") {
-		t.Errorf("expected vpnonly:set:anthropic:off button, got %v", collectCallbackData(sender.kbMarkups[0]))
+	if !hasCallback(sender.kbMarkups[0], "vpnonly:cfg:anthropic") {
+		t.Errorf("expected vpnonly:cfg:anthropic button, got %v", collectCallbackData(sender.kbMarkups[0]))
 	}
 }
 
@@ -263,8 +267,8 @@ func TestVPNOnlyHandler_HandleVPNOnly_Off(t *testing.T) {
 	if !strings.Contains(text, "⬜ Off") {
 		t.Errorf("expected ⬜ Off, got:\n%s", text)
 	}
-	if !hasCallback(sender.kbMarkups[0], "vpnonly:set:anthropic:on") {
-		t.Errorf("expected vpnonly:set:anthropic:on button, got %v", collectCallbackData(sender.kbMarkups[0]))
+	if !hasCallback(sender.kbMarkups[0], "vpnonly:cfg:anthropic") {
+		t.Errorf("expected vpnonly:cfg:anthropic button, got %v", collectCallbackData(sender.kbMarkups[0]))
 	}
 }
 
@@ -330,11 +334,11 @@ func TestVPNOnlyHandler_HandleVPNOnly_Degraded(t *testing.T) {
 			if tc.want != "" && !strings.Contains(text, tc.want) {
 				t.Errorf("expected %q in text, got:\n%s", tc.want, text)
 			}
-			if !hasCallback(sender.kbMarkups[0], "vpnonly:set:anthropic:on") {
-				t.Errorf("expected re-apply (:on) button when degraded, got %v", collectCallbackData(sender.kbMarkups[0]))
+			if !hasCallback(sender.kbMarkups[0], "vpnonly:reapply:anthropic") {
+				t.Errorf("expected re-apply button when degraded, got %v", collectCallbackData(sender.kbMarkups[0]))
 			}
-			if !hasCallback(sender.kbMarkups[0], "vpnonly:set:anthropic:off") {
-				t.Errorf("expected disable (:off) button when degraded, got %v", collectCallbackData(sender.kbMarkups[0]))
+			if !hasCallback(sender.kbMarkups[0], "vpnonly:cfg:anthropic") {
+				t.Errorf("expected configure button when degraded, got %v", collectCallbackData(sender.kbMarkups[0]))
 			}
 		})
 	}
@@ -369,8 +373,11 @@ func TestVPNOnlyHandler_HandleVPNOnly_ActiveNotInConfig(t *testing.T) {
 	if strings.Contains(text, "✅ Active") {
 		t.Errorf("must not show green ✅ Active when absent from config, got:\n%s", text)
 	}
-	if !hasCallback(sender.kbMarkups[0], "vpnonly:set:anthropic:off") {
+	if !hasCallback(sender.kbMarkups[0], "vpnonly:off:anthropic") {
 		t.Errorf("expected disable button to disarm orphaned block, got %v", collectCallbackData(sender.kbMarkups[0]))
+	}
+	if !hasCallback(sender.kbMarkups[0], "vpnonly:cfg:anthropic") {
+		t.Errorf("expected configure button, got %v", collectCallbackData(sender.kbMarkups[0]))
 	}
 }
 
@@ -378,10 +385,9 @@ func TestVPNOnlyHandler_HandleVPNOnly_StatusUnknownWhenRuntimeQueryFails(t *test
 	for _, tc := range []struct {
 		name       string
 		configured bool
-		wantBtn    string
 	}{
-		{"configured on", true, "vpnonly:set:anthropic:off"},
-		{"configured off", false, "vpnonly:set:anthropic:on"},
+		{"configured on", true},
+		{"configured off", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &vpnOnlyTestSender{}
@@ -409,8 +415,8 @@ func TestVPNOnlyHandler_HandleVPNOnly_StatusUnknownWhenRuntimeQueryFails(t *test
 			if !strings.Contains(text, `status script \[exit 1\]`) {
 				t.Errorf("expected escaped status error in text, got:\n%s", text)
 			}
-			if !hasCallback(sender.kbMarkups[0], tc.wantBtn) {
-				t.Errorf("expected button %q, got %v", tc.wantBtn, collectCallbackData(sender.kbMarkups[0]))
+			if !hasCallback(sender.kbMarkups[0], "vpnonly:cfg:anthropic") {
+				t.Errorf("expected vpnonly:cfg:anthropic button, got %v", collectCallbackData(sender.kbMarkups[0]))
 			}
 		})
 	}
@@ -503,8 +509,8 @@ func TestVPNOnlyHandler_HandleVPNOnly_DirectShortcutOn(t *testing.T) {
 	if !strings.Contains(text, "Existing direct connections may persist until apps reconnect") {
 		t.Errorf("expected reconnect hint on enable, got:\n%s", text)
 	}
-	if !hasCallback(sender.kbMarkups[0], "vpnonly:set:anthropic:off") {
-		t.Errorf("expected disable button after enabling, got %v", collectCallbackData(sender.kbMarkups[0]))
+	if !hasCallback(sender.kbMarkups[0], "vpnonly:cfg:anthropic") {
+		t.Errorf("expected configure button after enabling, got %v", collectCallbackData(sender.kbMarkups[0]))
 	}
 }
 
@@ -544,8 +550,8 @@ func TestVPNOnlyHandler_HandleVPNOnly_DirectShortcutOff(t *testing.T) {
 	if strings.Contains(text, "reconnect") {
 		t.Errorf("did not expect reconnect hint on disable, got:\n%s", text)
 	}
-	if !hasCallback(sender.kbMarkups[0], "vpnonly:set:anthropic:on") {
-		t.Errorf("expected enable button after disabling, got %v", collectCallbackData(sender.kbMarkups[0]))
+	if !hasCallback(sender.kbMarkups[0], "vpnonly:cfg:anthropic") {
+		t.Errorf("expected configure button after disabling, got %v", collectCallbackData(sender.kbMarkups[0]))
 	}
 }
 
@@ -556,7 +562,6 @@ func TestVPNOnlyHandler_HandleVPNOnly_InvalidUsage(t *testing.T) {
 		wantText string
 	}{
 		{"missing action", "/vpnonly anthropic", "Usage:"},
-		{"invalid action", "/vpnonly anthropic toggle", "Usage:"},
 		{"unknown service", "/vpnonly openai on", "Unknown service"},
 		{"too many args", "/vpnonly anthropic on extra", "Usage:"},
 	}
@@ -681,8 +686,8 @@ func TestVPNOnlyHandler_HandleCallback_EnableAndDoubleTapIdempotent(t *testing.T
 		if !strings.Contains(text, "Existing direct connections may persist until apps reconnect") {
 			t.Errorf("edit %d: expected reconnect hint, got:\n%s", i, text)
 		}
-		if !hasCallback(sender.editMarkups[i], "vpnonly:set:anthropic:off") {
-			t.Errorf("edit %d: expected disable button, got %v", i, collectCallbackData(sender.editMarkups[i]))
+		if !hasCallback(sender.editMarkups[i], "vpnonly:cfg:anthropic") {
+			t.Errorf("edit %d: expected configure button, got %v", i, collectCallbackData(sender.editMarkups[i]))
 		}
 	}
 }
@@ -721,8 +726,8 @@ func TestVPNOnlyHandler_HandleCallback_Disable(t *testing.T) {
 	if strings.Contains(text, "reconnect") {
 		t.Errorf("did not expect reconnect hint on disable, got:\n%s", text)
 	}
-	if !hasCallback(sender.editMarkups[0], "vpnonly:set:anthropic:on") {
-		t.Errorf("expected enable button, got %v", collectCallbackData(sender.editMarkups[0]))
+	if !hasCallback(sender.editMarkups[0], "vpnonly:cfg:anthropic") {
+		t.Errorf("expected configure button, got %v", collectCallbackData(sender.editMarkups[0]))
 	}
 }
 
@@ -768,8 +773,8 @@ func TestVPNOnlyHandler_HandleCallback_ApplyError(t *testing.T) {
 	if strings.Contains(text, "reconnect") {
 		t.Errorf("must not show reconnect hint after failed apply, got:\n%s", text)
 	}
-	if !hasCallback(sender.editMarkups[0], "vpnonly:set:anthropic:on") || !hasCallback(sender.editMarkups[0], "vpnonly:set:anthropic:off") {
-		t.Errorf("expected re-apply and disable buttons after degraded apply, got %v", collectCallbackData(sender.editMarkups[0]))
+	if !hasCallback(sender.editMarkups[0], "vpnonly:reapply:anthropic") || !hasCallback(sender.editMarkups[0], "vpnonly:cfg:anthropic") {
+		t.Errorf("expected re-apply and configure buttons after degraded apply, got %v", collectCallbackData(sender.editMarkups[0]))
 	}
 }
 
@@ -849,5 +854,947 @@ func TestVPNOnlyHandler_HandleCallback_IgnoresInvalid(t *testing.T) {
 				t.Errorf("expected no messages for %q", cb.Data)
 			}
 		})
+	}
+}
+
+
+func collectButtonLabels(kb tgbotapi.InlineKeyboardMarkup) []string {
+	var labels []string
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			labels = append(labels, btn.Text)
+		}
+	}
+	return labels
+}
+
+func assertCallbackLengthsWithinLimit(t *testing.T, kb tgbotapi.InlineKeyboardMarkup) {
+	t.Helper()
+	for _, d := range collectCallbackData(kb) {
+		if len(d) > 64 {
+			t.Errorf("callback_data %q exceeds Telegram 64-byte limit (len=%d)", d, len(d))
+		}
+	}
+}
+
+func TestVPNOnlyHandler_HandleVPNOnly_TunnelStatesAndMismatches(t *testing.T) {
+	cases := []struct {
+		name           string
+		cfg            *vpnconfig.VPNDirectorConfig
+		status         vpnconfig.VPNOnlyRuntimeStatus
+		wantContains   []string
+		wantNotContain []string
+		wantButtons    []string
+		wantNoButtons  []string
+	}{
+		{
+			name: "block active",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+			},
+			wantContains:   []string{`✅ Active \(any VPN\)`},
+			wantNotContain: []string{"Degraded", "Stopped"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic"},
+			wantNoButtons:  []string{"vpnonly:reapply:anthropic"},
+		},
+		{
+			name: "tunnel active",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+			wantContains:   []string{`✅ Active \(via ovpnc1\)`},
+			wantNotContain: []string{"Degraded", "Stopped", "Tunnel down"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic"},
+			wantNoButtons:  []string{"vpnonly:reapply:anthropic"},
+		},
+		{
+			name: "tunnel stopped",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Stopped:  true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "stopped", BypassOK: true},
+				},
+			},
+			wantContains:   []string{`⏸ Stopped — WAN blocked`},
+			wantNotContain: []string{"✅ Active", "Degraded"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic"},
+			wantNoButtons:  []string{"vpnonly:reapply:anthropic"},
+		},
+		{
+			name: "tunnel down",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "tunnel_down", RulesOK: true, RouteOK: false, BypassOK: true},
+				},
+			},
+			wantContains:   []string{`⚠️ Tunnel down \(ovpnc1\) — blocked`},
+			wantNotContain: []string{"✅ Active", "Degraded"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic"},
+			wantNoButtons:  []string{"vpnonly:reapply:anthropic"},
+		},
+		{
+			name: "tunnel degraded",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "degraded", RulesOK: false, RouteOK: true, BypassOK: true, Error: "svcroute rule missing"},
+				},
+			},
+			wantContains:   []string{"⚠️ Degraded", "svcroute rule missing"},
+			wantNotContain: []string{"✅ Active"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic", "vpnonly:reapply:anthropic"},
+		},
+		{
+			name: "mismatch config tunnel ovpnc2 vs kernel tunnel ovpnc1",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc2"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+			wantContains:   []string{"⚠️ Degraded", "ovpnc2", "ovpnc1"},
+			wantNotContain: []string{"✅ Active"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic", "vpnonly:reapply:anthropic"},
+		},
+		{
+			name: "mismatch config tunnel ovpnc1 vs kernel block",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+			},
+			wantContains:   []string{"⚠️ Degraded", "ovpnc1", "block"},
+			wantNotContain: []string{"✅ Active"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic", "vpnonly:reapply:anthropic"},
+		},
+		{
+			name: "mismatch config block vs kernel tunnel ovpnc1",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+			wantContains:   []string{"⚠️ Degraded", "block", "ovpnc1"},
+			wantNotContain: []string{"✅ Active"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic", "vpnonly:reapply:anthropic"},
+		},
+		{
+			name: "off config vs kernel tunnel ovpnc1 shows active not in config",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{},
+					Routes:   map[string]string{},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+			wantContains:   []string{`⚠️ Active \(not in config\)`},
+			wantNotContain: []string{"✅ Active"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic", "vpnonly:off:anthropic"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &vpnOnlyTestSender{}
+			cfg := &vpnOnlyTestConfig{vpnConfig: tc.cfg}
+			vpn := &vpnOnlyTestDirector{status: tc.status}
+			h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+			h.HandleVPNOnly(vpnOnlyCommandMsg(500, "/vpnonly"))
+
+			if len(sender.kbTexts) != 1 {
+				t.Fatalf("expected 1 keyboard message, got %d", len(sender.kbTexts))
+			}
+			text := sender.kbTexts[0]
+			kb := sender.kbMarkups[0]
+			assertValidMarkdownV2(t, text)
+			assertCallbackLengthsWithinLimit(t, kb)
+
+			for _, want := range tc.wantContains {
+				if !strings.Contains(text, want) {
+					t.Errorf("expected %q in text, got:\n%s", want, text)
+				}
+			}
+			for _, forbid := range tc.wantNotContain {
+				if strings.Contains(text, forbid) {
+					t.Errorf("did not expect %q in text, got:\n%s", forbid, text)
+				}
+			}
+			for _, btn := range tc.wantButtons {
+				if !hasCallback(kb, btn) {
+					t.Errorf("expected button %q, got %v", btn, collectCallbackData(kb))
+				}
+			}
+			for _, btn := range tc.wantNoButtons {
+				if hasCallback(kb, btn) {
+					t.Errorf("did not expect button %q, got %v", btn, collectCallbackData(kb))
+				}
+			}
+		})
+	}
+}
+
+func TestVPNOnlyHandler_HandleVPNOnly_TunnelCommands(t *testing.T) {
+	t.Run("valid platform tunnel ovpnc1", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Iface: "tun11", Type: "openvpn", Connected: true}},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleVPNOnly(vpnOnlyCommandMsg(510, "/vpnonly anthropic ovpnc1"))
+
+		mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "ovpnc1" {
+			t.Fatalf("saved policy = (%q, %q), want (tunnel, ovpnc1)", mode, tun)
+		}
+		if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
+			t.Fatalf("calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+		}
+		if len(sender.kbTexts) != 1 {
+			t.Fatalf("expected 1 keyboard reply, got %d", len(sender.kbTexts))
+		}
+		assertValidMarkdownV2(t, sender.kbTexts[0])
+		if !strings.Contains(sender.kbTexts[0], `✅ Active \(via ovpnc1\)`) {
+			t.Errorf("expected Active via ovpnc1, got:\n%s", sender.kbTexts[0])
+		}
+		if !strings.Contains(sender.kbTexts[0], "reconnect") {
+			t.Errorf("expected reconnect hint, got:\n%s", sender.kbTexts[0])
+		}
+	})
+
+	t.Run("dotted interface tunnel wg0.5", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "keenetic",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "wg0.5", Iface: "wg0.5", Type: "interface", Connected: true}},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "wg0.5", Iface: "wg0.5", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleVPNOnly(vpnOnlyCommandMsg(511, "/vpnonly anthropic wg0.5"))
+
+		mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "wg0.5" {
+			t.Fatalf("saved policy = (%q, %q), want (tunnel, wg0.5)", mode, tun)
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+	})
+
+	t.Run("block command clears existing route", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc1"},
+			},
+		}}
+		vpn := &vpnOnlyTestDirector{
+			status: vpnconfig.VPNOnlyRuntimeStatus{Active: true, Layer1OK: true, Services: []string{"anthropic"}},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleVPNOnly(vpnOnlyCommandMsg(512, "/vpnonly anthropic block"))
+
+		mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeBlock || tun != "" {
+			t.Fatalf("saved policy = (%q, %q), want (block, \"\")", mode, tun)
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+		if len(sender.kbTexts) != 1 || !strings.Contains(sender.kbTexts[0], `✅ Active \(any VPN\)`) {
+			t.Errorf("expected Active (any VPN), got %v", sender.kbTexts)
+		}
+	})
+
+	t.Run("off command clears tunnel and service", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc1"},
+			},
+		}}
+		vpn := &vpnOnlyTestDirector{status: vpnconfig.VPNOnlyRuntimeStatus{Active: false}}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleVPNOnly(vpnOnlyCommandMsg(513, "/vpnonly anthropic off"))
+
+		mode, _ := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeOff {
+			t.Fatalf("saved mode = %q, want off", mode)
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+	})
+
+	t.Run("down tunnel saves applies and informs user", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc2", Iface: "tun12", Type: "openvpn", Connected: false}},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc2", Iface: "tun12", State: "tunnel_down", RulesOK: true, RouteOK: false, BypassOK: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleVPNOnly(vpnOnlyCommandMsg(514, "/vpnonly anthropic ovpnc2"))
+
+		mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "ovpnc2" {
+			t.Fatalf("saved policy = (%q, %q), want (tunnel, ovpnc2)", mode, tun)
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+		if len(sender.kbTexts) != 1 {
+			t.Fatalf("expected 1 keyboard reply, got %d", len(sender.kbTexts))
+		}
+		assertValidMarkdownV2(t, sender.kbTexts[0])
+		if !strings.Contains(sender.kbTexts[0], "ovpnc2") || !strings.Contains(strings.ToLower(sender.kbTexts[0]), "down") {
+			t.Errorf("expected down-tunnel notice in reply, got:\n%s", sender.kbTexts[0])
+		}
+	})
+
+	t.Run("configured tunnel allowed when platform unavailable", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{"OpenVPN0": {}},
+			},
+		}}
+		vpn := &vpnOnlyTestDirector{
+			platformErr: errors.New("rci down"),
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "OpenVPN0", Iface: "tun0", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleVPNOnly(vpnOnlyCommandMsg(515, "/vpnonly anthropic OpenVPN0"))
+
+		mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "OpenVPN0" {
+			t.Fatalf("saved policy = (%q, %q), want (tunnel, OpenVPN0)", mode, tun)
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+	})
+
+	rejectCases := []struct {
+		name     string
+		cmd      string
+		cfg      *vpnconfig.VPNDirectorConfig
+		platform vpnconfig.PlatformInfo
+		platErr  error
+	}{
+		{
+			name: "xray rejected",
+			cmd:  "/vpnonly anthropic xray",
+			cfg:  &vpnconfig.VPNDirectorConfig{},
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Type: "openvpn", Connected: true}},
+			},
+		},
+		{
+			name: "main rejected even when present in TunnelDirector.Tunnels",
+			cmd:  "/vpnonly anthropic main",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				TunnelDirector: vpnconfig.TunnelDirectorConfig{
+					Tunnels: map[string]vpnconfig.TunnelConfig{"main": {Clients: []string{"192.168.1.2"}}},
+				},
+			},
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "main"}, {ID: "ovpnc1", Type: "openvpn", Connected: true}},
+			},
+		},
+		{
+			name: "unknown tunnel ovpnc9 rejected when platform answered",
+			cmd:  "/vpnonly anthropic ovpnc9",
+			cfg:  &vpnconfig.VPNDirectorConfig{},
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Type: "openvpn", Connected: true}},
+			},
+		},
+		{
+			name:    "unlisted tunnel rejected when platform unavailable",
+			cmd:     "/vpnonly anthropic ovpnc9",
+			cfg:     &vpnconfig.VPNDirectorConfig{},
+			platErr: errors.New("platform unavailable"),
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &vpnOnlyTestSender{}
+			cfg := &vpnOnlyTestConfig{vpnConfig: tc.cfg}
+			vpn := &vpnOnlyTestDirector{platform: tc.platform, platformErr: tc.platErr}
+			h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+			h.HandleVPNOnly(vpnOnlyCommandMsg(516, tc.cmd))
+
+			if cfg.updateCalls != 0 || cfg.savedConfig != nil {
+				t.Errorf("must not update config, got updates=%d", cfg.updateCalls)
+			}
+			if vpn.applyVPNOnlyCalls != 0 || vpn.applyCalls != 0 {
+				t.Errorf("must not apply, got applyVPNOnly=%d apply=%d", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+			}
+			if len(sender.sentTexts) != 1 {
+				t.Fatalf("expected 1 rejection message, got %d", len(sender.sentTexts))
+			}
+			assertValidMarkdownV2(t, sender.sentTexts[0])
+		})
+	}
+}
+
+func TestVPNOnlyHandler_HandleCallback_SubmenuAndTunnelSelection(t *testing.T) {
+	t.Run("cfg submenu lists Off, Block, platform tunnels, configured unlisted, excludes xray/main", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{
+					"awg9": {},
+					"main": {Clients: []string{"192.168.1.10"}},
+				},
+			},
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc1"},
+			},
+		}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels: []vpnconfig.PlatformTunnel{
+					{ID: "xray", Type: "xray", Connected: true},
+					{ID: "main", Type: "main", Connected: true},
+					{ID: "ovpnc1", Iface: "tun11", Type: "openvpn", Connected: true, Description: "NL"},
+					{ID: "ovpnc2", Iface: "tun12", Type: "openvpn", Connected: false, Description: "DE"},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "cfg1",
+			Data:    "vpnonly:cfg:anthropic",
+			Message: &tgbotapi.Message{MessageID: 10, Chat: &tgbotapi.Chat{ID: 600}},
+		})
+
+		if len(sender.editTexts) != 1 {
+			t.Fatalf("expected 1 edit, got %d", len(sender.editTexts))
+		}
+		assertValidMarkdownV2(t, sender.editTexts[0])
+		kb := sender.editMarkups[0]
+		assertCallbackLengthsWithinLimit(t, kb)
+
+		for _, want := range []string{
+			"vpnonly:off:anthropic",
+			"vpnonly:block:anthropic",
+			"vpnonly:tun:anthropic:ovpnc1",
+			"vpnonly:tun:anthropic:ovpnc2",
+			"vpnonly:tun:anthropic:awg9",
+			"vpnonly:back",
+		} {
+			if !hasCallback(kb, want) {
+				t.Errorf("expected callback %q, got %v", want, collectCallbackData(kb))
+			}
+		}
+		for _, forbid := range []string{
+			"vpnonly:tun:anthropic:xray",
+			"vpnonly:tun:anthropic:main",
+		} {
+			if hasCallback(kb, forbid) {
+				t.Errorf("must exclude %q, got %v", forbid, collectCallbackData(kb))
+			}
+		}
+
+		labels := strings.Join(collectButtonLabels(kb), "\n")
+		if !strings.Contains(labels, "Off") || !strings.Contains(labels, "Block direct WAN") {
+			t.Errorf("expected Off and Block direct WAN labels, got:\n%s", labels)
+		}
+		if !strings.Contains(labels, "ovpnc1 NL") {
+			t.Errorf("expected ovpnc1 NL label, got:\n%s", labels)
+		}
+		if !strings.Contains(labels, "ovpnc2 DE (down)") {
+			t.Errorf("expected ovpnc2 DE (down) label, got:\n%s", labels)
+		}
+		if !strings.Contains(labels, "awg9 (unknown)") {
+			t.Errorf("expected awg9 (unknown) label, got:\n%s", labels)
+		}
+	})
+
+	t.Run("cfg submenu skips tunnel exceeding 64-byte callback limit", func(t *testing.T) {
+		longTunnel := strings.Repeat("a", 45) // len("vpnonly:tunyes:anthropic:"+45) == 70 > 64
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels: []vpnconfig.PlatformTunnel{
+					{ID: longTunnel, Iface: "tun99", Type: "interface", Connected: true},
+					{ID: "ovpnc1", Iface: "tun11", Type: "openvpn", Connected: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "cfglong",
+			Data:    "vpnonly:cfg:anthropic",
+			Message: &tgbotapi.Message{MessageID: 11, Chat: &tgbotapi.Chat{ID: 601}},
+		})
+
+		if len(sender.editMarkups) != 1 {
+			t.Fatalf("expected 1 edit markup, got %d", len(sender.editMarkups))
+		}
+		kb := sender.editMarkups[0]
+		assertCallbackLengthsWithinLimit(t, kb)
+		if hasCallback(kb, "vpnonly:tun:anthropic:"+longTunnel) {
+			t.Errorf("must omit button exceeding 64-byte limit")
+		}
+		if !hasCallback(kb, "vpnonly:tun:anthropic:ovpnc1") {
+			t.Errorf("expected ovpnc1 button alongside omitted long tunnel")
+		}
+	})
+
+	t.Run("cfg submenu when platform errors shows configured tunnels without unknown suffix", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{"OpenVPN0": {}},
+			},
+		}}
+		vpn := &vpnOnlyTestDirector{platformErr: errors.New("rci timeout")}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "cfgerr",
+			Data:    "vpnonly:cfg:anthropic",
+			Message: &tgbotapi.Message{MessageID: 12, Chat: &tgbotapi.Chat{ID: 601}},
+		})
+
+		if len(sender.editTexts) != 1 || len(sender.editMarkups) != 1 {
+			t.Fatalf("expected 1 edit, got texts=%d markups=%d", len(sender.editTexts), len(sender.editMarkups))
+		}
+		assertValidMarkdownV2(t, sender.editTexts[0])
+		if !strings.Contains(sender.editTexts[0], "Platform info unavailable") {
+			t.Errorf("expected platform unavailable notice, got:\n%s", sender.editTexts[0])
+		}
+		kb := sender.editMarkups[0]
+		assertCallbackLengthsWithinLimit(t, kb)
+		if !hasCallback(kb, "vpnonly:tun:anthropic:OpenVPN0") {
+			t.Errorf("expected OpenVPN0 button, got %v", collectCallbackData(kb))
+		}
+		labels := strings.Join(collectButtonLabels(kb), "\n")
+		if strings.Contains(labels, "(unknown)") {
+			t.Errorf("must not label configured tunnel as (unknown) when platform failed, got:\n%s", labels)
+		}
+	})
+
+	t.Run("tapping connected tunnel saves and applies directly", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Iface: "tun11", Type: "openvpn", Connected: true}},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "tun1",
+			Data:    "vpnonly:tun:anthropic:ovpnc1",
+			Message: &tgbotapi.Message{MessageID: 12, Chat: &tgbotapi.Chat{ID: 602}},
+		})
+
+		mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "ovpnc1" {
+			t.Fatalf("saved policy = (%q, %q), want (tunnel, ovpnc1)", mode, tun)
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+		if len(sender.editTexts) != 1 || !strings.Contains(sender.editTexts[0], `✅ Active \(via ovpnc1\)`) {
+			t.Errorf("expected Active via ovpnc1, got %v", sender.editTexts)
+		}
+	})
+
+	t.Run("tapping down tunnel asks confirmation then tunyes applies", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc2", Iface: "tun12", Type: "openvpn", Connected: false}},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc2", Iface: "tun12", State: "tunnel_down", RulesOK: true, RouteOK: false, BypassOK: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		// First tap: confirmation prompt, no save/apply.
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "tun2",
+			Data:    "vpnonly:tun:anthropic:ovpnc2",
+			Message: &tgbotapi.Message{MessageID: 13, Chat: &tgbotapi.Chat{ID: 603}},
+		})
+
+		if cfg.updateCalls != 0 || vpn.applyVPNOnlyCalls != 0 {
+			t.Fatalf("must not save or apply before confirmation")
+		}
+		if len(sender.editTexts) != 1 {
+			t.Fatalf("expected 1 confirmation edit, got %d", len(sender.editTexts))
+		}
+		assertValidMarkdownV2(t, sender.editTexts[0])
+		kb := sender.editMarkups[0]
+		assertCallbackLengthsWithinLimit(t, kb)
+		if !hasCallback(kb, "vpnonly:tunyes:anthropic:ovpnc2") || !hasCallback(kb, "vpnonly:cfg:anthropic") {
+			t.Errorf("expected confirm/cancel callbacks, got %v", collectCallbackData(kb))
+		}
+
+		// Confirm tap: saves & applies.
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "tun2yes",
+			Data:    "vpnonly:tunyes:anthropic:ovpnc2",
+			Message: &tgbotapi.Message{MessageID: 13, Chat: &tgbotapi.Chat{ID: 603}},
+		})
+
+		mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "ovpnc2" {
+			t.Fatalf("saved policy = (%q, %q), want (tunnel, ovpnc2)", mode, tun)
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+		if len(sender.editTexts) != 2 || !strings.Contains(sender.editTexts[1], `Tunnel down \(ovpnc2\)`) {
+			t.Errorf("expected Tunnel down status after confirm, got %v", sender.editTexts)
+		}
+	})
+
+	t.Run("tapping unknown configured tunnel asks confirmation then tunyes applies", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{"awg9": {}},
+			},
+		}}
+		vpn := &vpnOnlyTestDirector{
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Iface: "tun11", Type: "openvpn", Connected: true}},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "awg9", State: "degraded", Error: "unknown tunnel"},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "tununk",
+			Data:    "vpnonly:tun:anthropic:awg9",
+			Message: &tgbotapi.Message{MessageID: 14, Chat: &tgbotapi.Chat{ID: 604}},
+		})
+
+		if cfg.updateCalls != 0 || vpn.applyVPNOnlyCalls != 0 {
+			t.Fatalf("must not save or apply unknown tunnel before confirmation")
+		}
+		if !hasCallback(sender.editMarkups[0], "vpnonly:tunyes:anthropic:awg9") || !hasCallback(sender.editMarkups[0], "vpnonly:cfg:anthropic") {
+			t.Errorf("expected confirm/cancel for unknown tunnel, got %v", collectCallbackData(sender.editMarkups[0]))
+		}
+
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "tununkyes",
+			Data:    "vpnonly:tunyes:anthropic:awg9",
+			Message: &tgbotapi.Message{MessageID: 14, Chat: &tgbotapi.Chat{ID: 604}},
+		})
+
+		mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "awg9" {
+			t.Fatalf("saved policy = (%q, %q), want (tunnel, awg9)", mode, tun)
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+	})
+
+	t.Run("block, off, back, and reapply callbacks", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc1"},
+			},
+		}}
+		vpn := &vpnOnlyTestDirector{
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		// Re-apply keeps forced tunnel ovpnc1 (never downgrades!).
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "reapply",
+			Data:    "vpnonly:reapply:anthropic",
+			Message: &tgbotapi.Message{MessageID: 15, Chat: &tgbotapi.Chat{ID: 605}},
+		})
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+		mode, tun := vpnconfig.VPNOnlyPolicy(cfg.vpnConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "ovpnc1" {
+			t.Fatalf("reapply downgraded policy to (%q, %q)", mode, tun)
+		}
+
+		// Block clears tunnel route.
+		vpn.status.Routes = nil
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "block",
+			Data:    "vpnonly:block:anthropic",
+			Message: &tgbotapi.Message{MessageID: 15, Chat: &tgbotapi.Chat{ID: 605}},
+		})
+		mode, tun = vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeBlock || tun != "" {
+			t.Fatalf("block policy = (%q, %q), want (block, \"\")", mode, tun)
+		}
+
+		// Off disables service.
+		vpn.status = vpnconfig.VPNOnlyRuntimeStatus{Active: false}
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "off",
+			Data:    "vpnonly:off:anthropic",
+			Message: &tgbotapi.Message{MessageID: 15, Chat: &tgbotapi.Chat{ID: 605}},
+		})
+		mode, _ = vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeOff {
+			t.Fatalf("off mode = %q, want off", mode)
+		}
+
+		// Back returns main view without saving or applying.
+		prevApply := vpn.applyVPNOnlyCalls
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "back",
+			Data:    "vpnonly:back",
+			Message: &tgbotapi.Message{MessageID: 15, Chat: &tgbotapi.Chat{ID: 605}},
+		})
+		if vpn.applyVPNOnlyCalls != prevApply {
+			t.Errorf("back must not trigger apply")
+		}
+		if len(sender.editTexts) != 4 || !strings.Contains(sender.editTexts[3], "⬜ Off") {
+			t.Errorf("expected main view on back, got %v", sender.editTexts)
+		}
+	})
+
+	t.Run("invalid tunnel callbacks ignored without side effects", func(t *testing.T) {
+		for _, data := range []string{
+			"vpnonly:tun:anthropic:xray",
+			"vpnonly:tun:anthropic:main",
+			"vpnonly:tunyes:anthropic:xray",
+			"vpnonly:tunyes:anthropic:main",
+			"vpnonly:tun:unknown:ovpnc1",
+			"vpnonly:cfg:unknown",
+			"vpnonly:off:unknown",
+			"vpnonly:block:unknown",
+			"vpnonly:reapply:unknown",
+		} {
+			sender := &vpnOnlyTestSender{}
+			cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+			vpn := &vpnOnlyTestDirector{}
+			h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+			h.HandleCallback(&tgbotapi.CallbackQuery{
+				ID:      "inv",
+				Data:    data,
+				Message: &tgbotapi.Message{MessageID: 1, Chat: &tgbotapi.Chat{ID: 1}},
+			})
+			if cfg.updateCalls != 0 || vpn.applyVPNOnlyCalls != 0 || len(sender.editTexts) != 0 {
+				t.Errorf("expected no side effects for %q", data)
+			}
+		}
+	})
+}
+
+func TestVPNOnlyHandler_HandleCallback_LegacySetOnPreservesForcedTunnel(t *testing.T) {
+	sender := &vpnOnlyTestSender{}
+	cfg := &vpnOnlyTestConfig{
+		vpnConfig: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc1"},
+			},
+		},
+	}
+	vpn := &vpnOnlyTestDirector{
+		status: vpnconfig.VPNOnlyRuntimeStatus{
+			Active:   true,
+			Layer1OK: true,
+			Services: []string{"anthropic"},
+			Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+				"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+			},
+		},
+	}
+	h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+	h.HandleCallback(&tgbotapi.CallbackQuery{
+		ID:      "legacy-on",
+		Data:    "vpnonly:set:anthropic:on",
+		Message: &tgbotapi.Message{MessageID: 99, Chat: &tgbotapi.Chat{ID: 700}},
+	})
+
+	mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+	if mode != vpnconfig.VPNOnlyModeTunnel || tun != "ovpnc1" {
+		t.Fatalf("legacy vpnonly:set:anthropic:on downgraded policy to (%q, %q); must preserve (tunnel, ovpnc1)", mode, tun)
+	}
+	if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
+		t.Errorf("calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+	}
+	if len(sender.editTexts) != 1 || !strings.Contains(sender.editTexts[0], `✅ Active \(via ovpnc1\)`) {
+		t.Errorf("expected Active via ovpnc1 after legacy :on, got %v", sender.editTexts)
 	}
 }
