@@ -1,6 +1,6 @@
 #!/bin/bash
 # An ipset that remembers the sets tproxy.sh and vpnonly.sh build and swap:
-# XRAY_CLIENTS, TPROXY_BYPASS, VPD_VPN_ONLY and their _NEW shadows. Each is a file under $BATS_IPSET_DIR with
+# XRAY_CLIENTS, TPROXY_BYPASS, VPD_VPN_ONLY, VPD_VPN_ONLY_FORCED and their _NEW shadows. Each is a file under $BATS_IPSET_DIR with
 # one member per line, and "list", "create", "add", "del", "test", "flush",
 # "destroy" and "swap" read and change those files the way the kernel changes the
 # sets. use_stateful_ipset (test_helper.bash) puts it ahead of the stateless
@@ -20,7 +20,7 @@ mkdir -p "$dir"
 
 remembered() {
     case "${1:-}" in
-        XRAY_CLIENTS|XRAY_CLIENTS_NEW|TPROXY_BYPASS|TPROXY_BYPASS_NEW|VPD_VPN_ONLY|VPD_VPN_ONLY_NEW) return 0 ;;
+        XRAY_CLIENTS|XRAY_CLIENTS_NEW|TPROXY_BYPASS|TPROXY_BYPASS_NEW|VPD_VPN_ONLY|VPD_VPN_ONLY_NEW|VPD_VPN_ONLY_FORCED|VPD_VPN_ONLY_FORCED_NEW) return 0 ;;
     esac
     return 1
 }

@@ -274,8 +274,8 @@ func TestHandleSetVPNOnly_Enable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal saved config: %v", err)
 	}
-	if !strings.Contains(string(raw), `"vpn_only":{"services":["anthropic"]}`) {
-		t.Errorf("saved config JSON = %s, want \"vpn_only\":{\"services\":[\"anthropic\"]}", string(raw))
+	if !strings.Contains(string(raw), `"vpn_only":{"services":["anthropic"],"routes":{}}`) {
+		t.Errorf("saved config JSON = %s, want \"vpn_only\":{\"services\":[\"anthropic\"],\"routes\":{}}", string(raw))
 	}
 }
 
@@ -310,8 +310,8 @@ func TestHandleSetVPNOnly_DisableWritesExplicitEmptySlice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal saved config: %v", err)
 	}
-	if !strings.Contains(string(raw), `"vpn_only":{"services":[]}`) {
-		t.Errorf("saved config JSON = %s, want explicit \"vpn_only\":{\"services\":[]}", string(raw))
+	if !strings.Contains(string(raw), `"vpn_only":{"services":[],"routes":{}}`) {
+		t.Errorf("saved config JSON = %s, want explicit \"vpn_only\":{\"services\":[],\"routes\":{}}", string(raw))
 	}
 }
 
@@ -463,6 +463,14 @@ func TestVPNOnlyHandlers_ExtendWriteDeadline(t *testing.T) {
 		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only", strings.NewReader(`{"service":"anthropic","enabled":true}`)))
 		assertDeadlineAbout(t, rec, applyDeadline)
 	})
+	t.Run("POST /api/vpn-only tunnel platform check", func(t *testing.T) {
+		deps := newTestDeps(t)
+		deps.Config = &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		deps.VPN = &mockVPN{platformErr: errors.New("platform down")}
+		rec := newDeadlineRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only", strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"ovpnc1"}`)))
+		assertDeadlineAbout(t, rec, statusDeadline)
+	})
 }
 
 func TestUpdateAndApplyWith_UsesCustomApplyFn(t *testing.T) {
@@ -527,7 +535,7 @@ func TestHandleGetVPNOnly_RuntimeStatusEmptyErrorHasFallback(t *testing.T) {
 	if err := json.NewDecoder(rec.Body).Decode(&raw); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	for _, key := range []string{"runtime_known", "runtime_error", "ipv6_enabled", "layer1_ok", "layer2_active", "layer2_routes", "last_error", "services"} {
+	for _, key := range []string{"runtime_known", "runtime_error", "stopped", "ipv6_enabled", "layer1_ok", "layer2_active", "layer2_routes", "last_error", "services"} {
 		if _, ok := raw[key]; !ok {
 			t.Errorf("missing expected JSON key %q in response %v", key, raw)
 		}
@@ -556,16 +564,18 @@ func TestRouter_VPNOnlyRoutesProtectedAndWired(t *testing.T) {
 	// Unauthenticated requests are rejected with 401.
 	for _, tc := range []struct {
 		method string
+		path   string
 		body   string
 	}{
-		{"GET", ""},
-		{"POST", `{"service":"anthropic","enabled":true}`},
+		{"GET", "/api/vpn-only", ""},
+		{"POST", "/api/vpn-only", `{"service":"anthropic","enabled":true}`},
+		{"POST", "/api/vpn-only/reapply", ""},
 	} {
-		req := httptest.NewRequest(tc.method, "/api/vpn-only", strings.NewReader(tc.body))
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("%s /api/vpn-only without auth: got %d, want 401", tc.method, rec.Code)
+			t.Fatalf("%s %s without auth: got %d, want 401", tc.method, tc.path, rec.Code)
 		}
 	}
 
@@ -580,6 +590,21 @@ func TestRouter_VPNOnlyRoutesProtectedAndWired(t *testing.T) {
 		t.Fatalf("GET /api/vpn-only: got %d: %s", getRec.Code, getRec.Body.String())
 	}
 
+	// Authenticated POST /api/vpn-only/reapply runs ApplyVPNOnly without writing config.
+	reapplyReq := httptest.NewRequest("POST", "/api/vpn-only/reapply", nil)
+	reapplyReq.AddCookie(&http.Cookie{Name: "token", Value: token})
+	reapplyRec := httptest.NewRecorder()
+	router.ServeHTTP(reapplyRec, reapplyReq)
+	if reapplyRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/vpn-only/reapply: got %d: %s", reapplyRec.Code, reapplyRec.Body.String())
+	}
+	if mc.savedCfg != nil {
+		t.Errorf("POST /api/vpn-only/reapply must not write config, got %+v", mc.savedCfg)
+	}
+	if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
+		t.Errorf("after reapply calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+	}
+
 	// Authenticated POST reaches handler and invokes ApplyVPNOnly.
 	postReq := httptest.NewRequest("POST", "/api/vpn-only", strings.NewReader(`{"service":"anthropic","enabled":true}`))
 	postReq.AddCookie(&http.Cookie{Name: "token", Value: token})
@@ -588,7 +613,1033 @@ func TestRouter_VPNOnlyRoutesProtectedAndWired(t *testing.T) {
 	if postRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/vpn-only: got %d: %s", postRec.Code, postRec.Body.String())
 	}
-	if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
-		t.Errorf("router POST /api/vpn-only calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+	if vpn.applyVPNOnlyCalls != 2 || vpn.applyCalls != 0 {
+		t.Errorf("router POST /api/vpn-only calls = (applyVPNOnly=%d, apply=%d), want (2, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
 	}
+}
+
+func assertVPNOnlyServiceWireKeys(t *testing.T, body []byte) {
+	t.Helper()
+	var raw map[string]interface{}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode raw response: %v", err)
+	}
+	rawServices, ok := raw["services"].([]interface{})
+	if !ok || len(rawServices) != 1 {
+		t.Fatalf("raw services = %T (%v), want 1-element array", raw["services"], raw["services"])
+	}
+	rawSvc, ok := rawServices[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("raw services[0] = %T, want object", rawServices[0])
+	}
+	for _, key := range []string{
+		"mode", "tunnel", "runtime_mode", "runtime_tunnel",
+		"route_state", "route_iface", "route_error",
+		"configured", "active",
+	} {
+		if _, exists := rawSvc[key]; !exists {
+			t.Errorf("missing expected wire key %q in services[0]: %v", key, rawSvc)
+		}
+	}
+}
+
+func TestHandleGetVPNOnly_ModesAndStates(t *testing.T) {
+	cases := []struct {
+		name              string
+		cfg               *vpnconfig.VPNDirectorConfig
+		status            vpnconfig.VPNOnlyRuntimeStatus
+		wantStopped       bool
+		wantMode          string
+		wantTunnel        string
+		wantConfigured    bool
+		wantActive        bool
+		wantRuntimeMode   string
+		wantRuntimeTunnel string
+		wantRouteState    string
+		wantRouteIface    string
+		wantRouteError    string
+	}{
+		{
+			name: "off",
+			cfg:  &vpnconfig.VPNDirectorConfig{},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   false,
+				Services: []string{},
+			},
+			wantMode:        "off",
+			wantRuntimeMode: "off",
+		},
+		{
+			name: "block",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+			},
+			wantMode:        "block",
+			wantConfigured:  true,
+			wantActive:      true,
+			wantRuntimeMode: "block",
+		},
+		{
+			name: "tunnel active",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {
+						Tunnel:   "ovpnc1",
+						Iface:    "tun11",
+						State:    "active",
+						RulesOK:  true,
+						RouteOK:  true,
+						BypassOK: true,
+					},
+				},
+			},
+			wantMode:          "tunnel",
+			wantTunnel:        "ovpnc1",
+			wantConfigured:    true,
+			wantActive:        true,
+			wantRuntimeMode:   "tunnel",
+			wantRuntimeTunnel: "ovpnc1",
+			wantRouteState:    "active",
+			wantRouteIface:    "tun11",
+		},
+		{
+			name: "tunnel stopped keeps active true when Layer 1 is up",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Stopped:  true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {
+						Tunnel:   "ovpnc1",
+						Iface:    "tun11",
+						State:    "stopped",
+						BypassOK: true,
+					},
+				},
+			},
+			wantStopped:       true,
+			wantMode:          "tunnel",
+			wantTunnel:        "ovpnc1",
+			wantConfigured:    true,
+			wantActive:        true,
+			wantRuntimeMode:   "tunnel",
+			wantRuntimeTunnel: "ovpnc1",
+			wantRouteState:    "stopped",
+			wantRouteIface:    "tun11",
+		},
+		{
+			name: "tunnel_down keeps active true when Layer 1 is up",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {
+						Tunnel:   "ovpnc1",
+						Iface:    "tun11",
+						State:    "tunnel_down",
+						RulesOK:  true,
+						RouteOK:  false,
+						BypassOK: true,
+						Error:    "no default route in table 2000",
+					},
+				},
+			},
+			wantMode:          "tunnel",
+			wantTunnel:        "ovpnc1",
+			wantConfigured:    true,
+			wantActive:        true,
+			wantRuntimeMode:   "tunnel",
+			wantRuntimeTunnel: "ovpnc1",
+			wantRouteState:    "tunnel_down",
+			wantRouteIface:    "tun11",
+			wantRouteError:    "no default route in table 2000",
+		},
+		{
+			name: "tunnel degraded",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {
+						Tunnel:   "ovpnc1",
+						Iface:    "tun11",
+						State:    "degraded",
+						RulesOK:  false,
+						RouteOK:  true,
+						BypassOK: true,
+						Error:    "svcroute ip rule missing",
+					},
+				},
+			},
+			wantMode:          "tunnel",
+			wantTunnel:        "ovpnc1",
+			wantConfigured:    true,
+			wantActive:        true,
+			wantRuntimeMode:   "tunnel",
+			wantRuntimeTunnel: "ovpnc1",
+			wantRouteState:    "degraded",
+			wantRouteIface:    "tun11",
+			wantRouteError:    "svcroute ip rule missing",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := newTestDeps(t)
+			deps.Config = &mockConfig{cfg: tc.cfg}
+			deps.VPN = &mockVPN{vpnOnlyStatus: tc.status}
+
+			req := httptest.NewRequest("GET", "/api/vpn-only", nil)
+			rec := httptest.NewRecorder()
+			handleGetVPNOnly(deps).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+
+			body := rec.Body.Bytes()
+			assertVPNOnlyServiceWireKeys(t, body)
+
+			var resp vpnOnlyResponse
+			if err := json.Unmarshal(body, &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if !resp.RuntimeKnown {
+				t.Fatalf("runtime_known = false, want true")
+			}
+			if resp.Stopped != tc.wantStopped {
+				t.Errorf("stopped = %v, want %v", resp.Stopped, tc.wantStopped)
+			}
+			if len(resp.Services) != 1 {
+				t.Fatalf("len(services) = %d, want 1", len(resp.Services))
+			}
+			svc := resp.Services[0]
+			if svc.Mode != tc.wantMode || svc.Tunnel != tc.wantTunnel ||
+				svc.Configured != tc.wantConfigured || svc.Active != tc.wantActive ||
+				svc.RuntimeMode != tc.wantRuntimeMode || svc.RuntimeTunnel != tc.wantRuntimeTunnel ||
+				svc.RouteState != tc.wantRouteState || svc.RouteIface != tc.wantRouteIface ||
+				svc.RouteError != tc.wantRouteError {
+				t.Errorf("got service %+v, want mode=%q tunnel=%q configured=%v active=%v runtime_mode=%q runtime_tunnel=%q route_state=%q route_iface=%q route_error=%q",
+					svc, tc.wantMode, tc.wantTunnel, tc.wantConfigured, tc.wantActive,
+					tc.wantRuntimeMode, tc.wantRuntimeTunnel, tc.wantRouteState, tc.wantRouteIface, tc.wantRouteError)
+			}
+		})
+	}
+}
+
+func TestHandleGetVPNOnly_ConfigRuntimeMismatches(t *testing.T) {
+	cases := []struct {
+		name              string
+		cfg               *vpnconfig.VPNDirectorConfig
+		status            vpnconfig.VPNOnlyRuntimeStatus
+		wantMode          string
+		wantTunnel        string
+		wantConfigured    bool
+		wantActive        bool
+		wantRuntimeMode   string
+		wantRuntimeTunnel string
+		wantRouteState    string
+		wantErrContains   []string
+	}{
+		{
+			name: "config tunnel ovpnc2 vs kernel tunnel ovpnc1",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc2"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+			wantMode:          "tunnel",
+			wantTunnel:        "ovpnc2",
+			wantConfigured:    true,
+			wantActive:        true,
+			wantRuntimeMode:   "tunnel",
+			wantRuntimeTunnel: "ovpnc1",
+			wantRouteState:    "degraded",
+			wantErrContains:   []string{"ovpnc2", "ovpnc1"},
+		},
+		{
+			name: "config tunnel ovpnc1 vs kernel block",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+			},
+			wantMode:        "tunnel",
+			wantTunnel:      "ovpnc1",
+			wantConfigured:  true,
+			wantActive:      true,
+			wantRuntimeMode: "block",
+			wantRouteState:  "degraded",
+			wantErrContains: []string{"ovpnc1", "block"},
+		},
+		{
+			name: "config block vs kernel tunnel ovpnc1",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+			wantMode:          "block",
+			wantConfigured:    true,
+			wantActive:        true,
+			wantRuntimeMode:   "tunnel",
+			wantRuntimeTunnel: "ovpnc1",
+			wantRouteState:    "degraded",
+			wantErrContains:   []string{"block", "ovpnc1"},
+		},
+		{
+			name: "config off vs kernel tunnel ovpnc1",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{},
+					Routes:   map[string]string{},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+			wantMode:          "off",
+			wantConfigured:    false,
+			wantActive:        true,
+			wantRuntimeMode:   "tunnel",
+			wantRuntimeTunnel: "ovpnc1",
+			wantRouteState:    "active",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := newTestDeps(t)
+			deps.Config = &mockConfig{cfg: tc.cfg}
+			deps.VPN = &mockVPN{vpnOnlyStatus: tc.status}
+
+			req := httptest.NewRequest("GET", "/api/vpn-only", nil)
+			rec := httptest.NewRecorder()
+			handleGetVPNOnly(deps).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+
+			body := rec.Body.Bytes()
+			assertVPNOnlyServiceWireKeys(t, body)
+
+			var resp vpnOnlyResponse
+			if err := json.Unmarshal(body, &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			svc := resp.Services[0]
+			if svc.Mode != tc.wantMode || svc.Tunnel != tc.wantTunnel ||
+				svc.Configured != tc.wantConfigured || svc.Active != tc.wantActive ||
+				svc.RuntimeMode != tc.wantRuntimeMode || svc.RuntimeTunnel != tc.wantRuntimeTunnel ||
+				svc.RouteState != tc.wantRouteState {
+				t.Errorf("got service %+v", svc)
+			}
+			for _, sub := range tc.wantErrContains {
+				if !strings.Contains(svc.RouteError, sub) {
+					t.Errorf("route_error = %q, want substring %q", svc.RouteError, sub)
+				}
+			}
+		})
+	}
+}
+
+func TestHandleSetVPNOnly_TunnelModePlatformAndConfigValidation(t *testing.T) {
+	t.Run("platform-listed ovpnc1 succeeds", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{platform: vpnconfig.PlatformInfo{
+			Platform: "merlin",
+			Tunnels: []vpnconfig.PlatformTunnel{
+				{ID: "ovpnc1", Iface: "tun11", Type: "openvpn"},
+			},
+		}}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"ovpnc1"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
+			t.Errorf("calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+		}
+		mode, tun := vpnconfig.VPNOnlyPolicy(mc.savedCfg, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "ovpnc1" {
+			t.Errorf("saved policy = (%q, %q), want (tunnel, ovpnc1)", mode, tun)
+		}
+	})
+
+	t.Run("platform-listed wg0.5 interface tunnel succeeds even without firmware tunnels", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{platform: vpnconfig.PlatformInfo{
+			Platform: "keenetic",
+			Tunnels: []vpnconfig.PlatformTunnel{
+				{ID: "wg0.5", Iface: "wg0.5", Type: "interface"},
+			},
+		}}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"wg0.5"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		mode, tun := vpnconfig.VPNOnlyPolicy(mc.savedCfg, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "wg0.5" {
+			t.Errorf("saved policy = (%q, %q), want (tunnel, wg0.5)", mode, tun)
+		}
+	})
+
+	t.Run("configured-only tunnel in TunnelDirector.Tunnels succeeds when platform errors", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Tunnels: map[string]vpnconfig.TunnelConfig{
+					"OpenVPN0": {Clients: []string{}},
+				},
+			},
+		}}
+		vpn := &mockVPN{platformErr: errors.New("rci down")}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"OpenVPN0"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if vpn.platformCallCount() != 0 {
+			t.Errorf("platformCallCount = %d, want 0 for configured tunnel", vpn.platformCallCount())
+		}
+		mode, tun := vpnconfig.VPNOnlyPolicy(mc.savedCfg, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "OpenVPN0" {
+			t.Errorf("saved policy = (%q, %q), want (tunnel, OpenVPN0)", mode, tun)
+		}
+	})
+
+	t.Run("configured-only tunnel in VPNOnly.Routes succeeds when platform errors", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc2"},
+			},
+		}}
+		vpn := &mockVPN{platformErr: errors.New("rci down")}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"ovpnc2"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if vpn.platformCallCount() != 0 {
+			t.Errorf("platformCallCount = %d, want 0 for already-routed tunnel", vpn.platformCallCount())
+		}
+	})
+
+	t.Run("rejected syntax targets return 400", func(t *testing.T) {
+		badBodies := []struct {
+			name string
+			body string
+		}{
+			{"xray", `{"service":"anthropic","mode":"tunnel","tunnel":"xray"}`},
+			{"XRAY", `{"service":"anthropic","mode":"tunnel","tunnel":"XRAY"}`},
+			{"main", `{"service":"anthropic","mode":"tunnel","tunnel":"main"}`},
+			{"MAIN", `{"service":"anthropic","mode":"tunnel","tunnel":"MAIN"}`},
+			{"dot", `{"service":"anthropic","mode":"tunnel","tunnel":"."}`},
+			{"dotdot", `{"service":"anthropic","mode":"tunnel","tunnel":".."}`},
+			{"colon", `{"service":"anthropic","mode":"tunnel","tunnel":"wg:0"}`},
+			{"slash", `{"service":"anthropic","mode":"tunnel","tunnel":"ovpn/1"}`},
+			{"equals", `{"service":"anthropic","mode":"tunnel","tunnel":"a=b"}`},
+			{"empty", `{"service":"anthropic","mode":"tunnel","tunnel":""}`},
+			{"omitted", `{"service":"anthropic","mode":"tunnel"}`},
+			{"spaces", `{"service":"anthropic","mode":"tunnel","tunnel":"   "}`},
+			{"leading space", `{"service":"anthropic","mode":"tunnel","tunnel":" ovpnc1"}`},
+			{"embedded space", `{"service":"anthropic","mode":"tunnel","tunnel":"ovpnc1 extra"}`},
+			{"newline", `{"service":"anthropic","mode":"tunnel","tunnel":"ovpnc1\n"}`},
+		}
+		for _, tc := range badBodies {
+			t.Run(tc.name, func(t *testing.T) {
+				mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+					TunnelDirector: vpnconfig.TunnelDirectorConfig{
+						// Even if "main" exists in config, it MUST be rejected!
+						Tunnels: map[string]vpnconfig.TunnelConfig{"main": {Clients: []string{"192.168.1.5"}}},
+					},
+				}}
+				vpn := &mockVPN{}
+				deps := newTestDeps(t)
+				deps.Config = mc
+				deps.VPN = vpn
+
+				rec := httptest.NewRecorder()
+				handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only", strings.NewReader(tc.body)))
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+				}
+				if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 {
+					t.Errorf("must not save or apply on 400")
+				}
+			})
+		}
+	})
+
+	t.Run("unknown tunnel when platform answered returns 400", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{platform: vpnconfig.PlatformInfo{
+			Platform: "merlin",
+			Tunnels: []vpnconfig.PlatformTunnel{
+				{ID: "ovpnc1", Iface: "tun11", Type: "openvpn"},
+			},
+		}}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"ovpnc9"}`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 {
+			t.Errorf("must not save or apply on 400")
+		}
+	})
+
+	t.Run("platform error returns 503", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{platformErr: errors.New("platform failed")}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"ovpnc1"}`)))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 {
+			t.Errorf("must not save or apply on 503")
+		}
+	})
+
+	t.Run("platform without firmware tunnels returns 503 for unlisted tunnel", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{platform: vpnconfig.PlatformInfo{
+			Platform: "keenetic",
+			Tunnels: []vpnconfig.PlatformTunnel{
+				{ID: "awg1", Iface: "awg1", Type: "interface"},
+			},
+		}}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"OpenVPN0"}`)))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 {
+			t.Errorf("must not save or apply on 503")
+		}
+	})
+}
+
+func TestHandleSetVPNOnly_BlockAndOffAndLegacyAndConflicts(t *testing.T) {
+	t.Run("mode block clears existing route", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc1"},
+			},
+		}}
+		vpn := &mockVPN{}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"block"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+		mode, tun := vpnconfig.VPNOnlyPolicy(mc.savedCfg, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeBlock || tun != "" {
+			t.Errorf("policy = (%q, %q), want (block, \"\")", mode, tun)
+		}
+		raw, _ := json.Marshal(mc.savedCfg)
+		if !strings.Contains(string(raw), `"vpn_only":{"services":["anthropic"],"routes":{}}`) {
+			t.Errorf("saved JSON = %s", string(raw))
+		}
+	})
+
+	t.Run("mode off disables service", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc1"},
+			},
+		}}
+		vpn := &mockVPN{}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"off"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+		mode, _ := vpnconfig.VPNOnlyPolicy(mc.savedCfg, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeOff {
+			t.Errorf("policy mode = %q, want off", mode)
+		}
+		raw, _ := json.Marshal(mc.savedCfg)
+		if !strings.Contains(string(raw), `"vpn_only":{"services":[],"routes":{}}`) {
+			t.Errorf("saved JSON = %s", string(raw))
+		}
+	})
+
+	t.Run("legacy enabled true preserves existing forced tunnel", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc1"},
+			},
+		}}
+		vpn := &mockVPN{}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","enabled":true}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
+			t.Errorf("calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+		}
+		mode, tun := vpnconfig.VPNOnlyPolicy(mc.savedCfg, "anthropic")
+		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "ovpnc1" {
+			t.Errorf("legacy enabled:true downgraded policy to (%q, %q); must preserve (tunnel, ovpnc1)", mode, tun)
+		}
+	})
+
+	t.Run("legacy enabled true on Case 3 nil-routes config keeps Routes nil", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   nil,
+			},
+		}}
+		vpn := &mockVPN{}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","enabled":true}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg == nil || mc.savedCfg.VPNOnly == nil {
+			t.Fatal("expected saved VPNOnly config")
+		}
+		if mc.savedCfg.VPNOnly.Routes != nil {
+			t.Fatalf("legacy enabled:true on Case 3 config must preserve Routes == nil, got %#v", mc.savedCfg.VPNOnly.Routes)
+		}
+		raw, _ := json.Marshal(mc.savedCfg)
+		if strings.Contains(string(raw), `"routes"`) {
+			t.Errorf("saved JSON must omit routes key, got %s", string(raw))
+		}
+	})
+
+	t.Run("compatible and conflicting enabled+mode combinations", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			body     string
+			wantCode int
+			wantMode string
+			wantTun  string
+		}{
+			{
+				name:     "enabled true with mode tunnel",
+				body:     `{"service":"anthropic","enabled":true,"mode":"tunnel","tunnel":"ovpnc1"}`,
+				wantCode: http.StatusOK,
+				wantMode: vpnconfig.VPNOnlyModeTunnel,
+				wantTun:  "ovpnc1",
+			},
+			{
+				name:     "enabled true with mode block",
+				body:     `{"service":"anthropic","enabled":true,"mode":"block"}`,
+				wantCode: http.StatusOK,
+				wantMode: vpnconfig.VPNOnlyModeBlock,
+			},
+			{
+				name:     "enabled false with mode off",
+				body:     `{"service":"anthropic","enabled":false,"mode":"off"}`,
+				wantCode: http.StatusOK,
+				wantMode: vpnconfig.VPNOnlyModeOff,
+			},
+			{
+				name:     "enabled true conflicts with mode off",
+				body:     `{"service":"anthropic","enabled":true,"mode":"off"}`,
+				wantCode: http.StatusBadRequest,
+			},
+			{
+				name:     "enabled false conflicts with mode block",
+				body:     `{"service":"anthropic","enabled":false,"mode":"block"}`,
+				wantCode: http.StatusBadRequest,
+			},
+			{
+				name:     "enabled false conflicts with mode tunnel",
+				body:     `{"service":"anthropic","enabled":false,"mode":"tunnel","tunnel":"ovpnc1"}`,
+				wantCode: http.StatusBadRequest,
+			},
+			{
+				name:     "invalid mode rejected",
+				body:     `{"service":"anthropic","mode":"xray"}`,
+				wantCode: http.StatusBadRequest,
+			},
+			{
+				name:     "whitespace mode rejected",
+				body:     `{"service":"anthropic","mode":"   ","enabled":true}`,
+				wantCode: http.StatusBadRequest,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+				vpn := &mockVPN{platform: vpnconfig.PlatformInfo{
+					Platform: "merlin",
+					Tunnels:  []vpnconfig.PlatformTunnel{{ID: "ovpnc1", Iface: "tun11", Type: "openvpn"}},
+				}}
+				deps := newTestDeps(t)
+				deps.Config = mc
+				deps.VPN = vpn
+
+				rec := httptest.NewRecorder()
+				handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only", strings.NewReader(tc.body)))
+				if rec.Code != tc.wantCode {
+					t.Fatalf("expected %d, got %d: %s", tc.wantCode, rec.Code, rec.Body.String())
+				}
+				if tc.wantCode == http.StatusOK {
+					if vpn.applyVPNOnlyCalls != 1 {
+						t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+					}
+					mode, tun := vpnconfig.VPNOnlyPolicy(mc.savedCfg, "anthropic")
+					if mode != tc.wantMode || tun != tc.wantTun {
+						t.Errorf("saved policy = (%q, %q), want (%q, %q)", mode, tun, tc.wantMode, tc.wantTun)
+					}
+				} else if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 {
+					t.Errorf("must not save or apply on %d", tc.wantCode)
+				}
+			})
+		}
+	})
+}
+
+func TestHandleGetVPNOnly_RuntimeUnknownInTunnelMode(t *testing.T) {
+	deps := newTestDeps(t)
+	deps.Config = &mockConfig{
+		cfg: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   map[string]string{"anthropic": "ovpnc1"},
+			},
+		},
+	}
+	deps.VPN = &mockVPN{vpnOnlyStatusErr: errors.New("status unavailable")}
+
+	rec := httptest.NewRecorder()
+	handleGetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("GET", "/api/vpn-only", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp vpnOnlyResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.RuntimeKnown || resp.Stopped {
+		t.Errorf("got runtime_known=%v stopped=%v, want false/false", resp.RuntimeKnown, resp.Stopped)
+	}
+	svc := resp.Services[0]
+	if svc.Mode != "tunnel" || svc.Tunnel != "ovpnc1" || !svc.Configured || svc.Active ||
+		svc.RuntimeMode != "" || svc.RuntimeTunnel != "" || svc.RouteState != "" || svc.RouteIface != "" || svc.RouteError != "" {
+		t.Errorf("unexpected service view when runtime_known=false: %+v", svc)
+	}
+}
+
+func TestHandleReapplyVPNOnly(t *testing.T) {
+	t.Run("success applies vpn-only without writing config", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+		}}
+		vpn := &mockVPN{}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := newDeadlineRecorder()
+		handleReapplyVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only/reapply", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		assertDeadlineAbout(t, rec, applyDeadline)
+		if mc.savedCfg != nil {
+			t.Errorf("reapply must not write config, got %+v", mc.savedCfg)
+		}
+		if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
+			t.Errorf("calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+		}
+		var resp map[string]bool
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !resp["ok"] {
+			t.Errorf("resp = %v, want ok=true", resp)
+		}
+	})
+
+	t.Run("apply error returns 500 with lastErrorLine and no config write", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{applyVPNOnlyErr: errors.New("line 1\n[ERROR] ipset swap failed")}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleReapplyVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only/reapply", nil))
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg != nil {
+			t.Errorf("reapply error must not write config")
+		}
+		var resp map[string]interface{}
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		wantErr := "failed to apply vpn-only configuration: [ERROR] ipset swap failed"
+		if resp["error"] != wantErr {
+			t.Errorf("error = %q, want %q", resp["error"], wantErr)
+		}
+	})
+
+	t.Run("lock contention waits on OpMutex and drops canceled client cleanly without apply", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		deps.OpMutex.Lock()
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest("POST", "/api/vpn-only/reapply", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleReapplyVPNOnly(deps).ServeHTTP(rec, req)
+		}()
+
+		// Handler must block while OpMutex is held.
+		select {
+		case <-done:
+			deps.OpMutex.Unlock()
+			t.Fatal("handler returned while OpMutex was still held")
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		// Cancel client while queued, then release OpMutex -> must drop without applying or writing config.
+		cancel()
+		deps.OpMutex.Unlock()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("handler did not return after OpMutex was released")
+		}
+
+		if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 || vpn.applyCalls != 0 {
+			t.Errorf("contended canceled reapply must not save or apply (saved=%v applyVPNOnly=%d apply=%d)",
+				mc.savedCfg != nil, vpn.applyVPNOnlyCalls, vpn.applyCalls)
+		}
+		// OpMutex must be released.
+		locked := make(chan struct{})
+		go func() { deps.OpMutex.Lock(); deps.OpMutex.Unlock(); close(locked) }()
+		select {
+		case <-locked:
+		case <-time.After(time.Second):
+			t.Fatal("OpMutex still held after abandoned reapply")
+		}
+	})
+}
+
+func TestHandleGetVPNOnly_ConfiguredTunnels(t *testing.T) {
+	t.Run("collects sorted unique valid tunnels from TunnelDirector and VPNOnly.Routes", func(t *testing.T) {
+		deps := newTestDeps(t)
+		deps.Config = &mockConfig{
+			cfg: &vpnconfig.VPNDirectorConfig{
+				TunnelDirector: vpnconfig.TunnelDirectorConfig{
+					Tunnels: map[string]vpnconfig.TunnelConfig{
+						"wgc2":   {},
+						"ovpnc1": {},
+						"main":   {},
+						"XRAY":   {},
+						"wg:0":   {},
+					},
+				},
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes: map[string]string{
+						"anthropic": "awg1",
+						"dup":       "ovpnc1",
+						"bad_xray":  "xray",
+						"bad_dot":   "..",
+						"bad_empty": "",
+					},
+				},
+			},
+		}
+		deps.VPN = &mockVPN{vpnOnlyStatus: vpnconfig.VPNOnlyRuntimeStatus{Active: false, Services: []string{}}}
+
+		rec := httptest.NewRecorder()
+		handleGetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("GET", "/api/vpn-only", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp vpnOnlyResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		want := []string{"awg1", "ovpnc1", "wgc2"}
+		if len(resp.ConfiguredTunnels) != len(want) {
+			t.Fatalf("configured_tunnels = %v, want %v", resp.ConfiguredTunnels, want)
+		}
+		for i := range want {
+			if resp.ConfiguredTunnels[i] != want[i] {
+				t.Errorf("configured_tunnels[%d] = %q, want %q", i, resp.ConfiguredTunnels[i], want[i])
+			}
+		}
+	})
+
+	t.Run("omits configured_tunnels when none are valid", func(t *testing.T) {
+		deps := newTestDeps(t)
+		deps.Config = &mockConfig{
+			cfg: &vpnconfig.VPNDirectorConfig{
+				TunnelDirector: vpnconfig.TunnelDirectorConfig{
+					Tunnels: map[string]vpnconfig.TunnelConfig{"main": {}, "xray": {}},
+				},
+			},
+		}
+		deps.VPN = &mockVPN{}
+
+		rec := httptest.NewRecorder()
+		handleGetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("GET", "/api/vpn-only", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var raw map[string]interface{}
+		if err := json.NewDecoder(rec.Body).Decode(&raw); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if _, has := raw["configured_tunnels"]; has {
+			t.Errorf("expected configured_tunnels to be omitted when empty, got %v", raw["configured_tunnels"])
+		}
+	})
 }

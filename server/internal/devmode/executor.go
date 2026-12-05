@@ -104,7 +104,7 @@ func (e *Executor) mockVPNDirector(args ...string) (*shell.Result, error) {
 	case "status":
 		if len(args) >= 2 && args[1] == "vpn-only" && (hasJSON || slices.Contains(args[2:], "--json")) {
 			return &shell.Result{
-				Output:   `{"active":false,"services":[],"prefixes":[],"layer1_ok":false,"layer2_active":false,"layer2_routes":0,"ipv6_enabled":false,"last_error":""}` + "\n",
+				Output:   `{"active":false,"stopped":false,"services":[],"routes":{},"prefixes":[],"layer1_ok":false,"layer2_active":false,"layer2_routes":0,"ipv6_enabled":false,"last_error":""}` + "\n",
 				ExitCode: 0,
 			}, nil
 		}

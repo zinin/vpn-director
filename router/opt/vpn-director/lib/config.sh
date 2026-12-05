@@ -159,11 +159,41 @@ BOOT_WAIT_DELAY=$(_cfg '.advanced.boot.wait_delay')
 # an older daemon that omits .vpn_only on save cannot disarm an active direct-WAN block.
 VPN_ONLY_CONFIG_PRESENT=$(jq -r 'if (.vpn_only | type) == "object" and (.vpn_only.services | type) == "array" then "1" else "0" end' "$VPD_CONFIG_FILE")
 
+# 1 only when .vpn_only is an object with an object .routes (including {}), so a v0.27.0 daemon
+# save that preserves .services without .routes cannot silently downgrade forced routes to block.
+VPN_ONLY_ROUTES_PRESENT=$(jq -r 'if (.vpn_only | type) == "object" and (.vpn_only.routes | type) == "object" then "1" else "0" end' "$VPD_CONFIG_FILE")
+
 # Space-separated lowercased service ids from .vpn_only.services, sanitizing whitespace/control
 # chars the same way as TUN_DIR_INTERFACES so malformed names stay single tokens for lib/vpnonly.sh.
 # Explicit ASCII tr range: POSIX [:upper:]/[:lower:] corrupts characters on router BusyBox/glibc tr.
 # shellcheck disable=SC2018,SC2019
 VPN_ONLY_SERVICES=$(jq -r 'if (.vpn_only | type) == "object" and (.vpn_only.services | type) == "array" then (.vpn_only.services[] | select(type == "string") | if . == "" then "\"\"" else (explode | map(if . <= 32 or . == 127 then 63 else . end) | implode) end) else empty end' "$VPD_CONFIG_FILE" | tr 'A-Z' 'a-z' | tr '\n' ' ' | sed 's/ $//')
+
+# Space-separated <service>=<tunnel> pairs from .vpn_only.routes (zero jq regex builtins).
+# Service IDs are ASCII-lowercased and sanitized; tunnel IDs preserve case and are sanitized;
+# empty string values are preserved as <svc>=; non-string values become "?". On case-variant
+# duplicate keys, an exact canonical lowercase key wins; otherwise the lexicographically first
+# raw key in byte order wins (matching Go).
+VPN_ONLY_ROUTES=$(jq -r '
+    if (.vpn_only | type) == "object" and (.vpn_only.routes | type) == "object" then
+        .vpn_only.routes
+        | to_entries
+        | map(
+            (.key) as $raw
+            | (.key | if . == "" then "\"\"" else (explode | map(if . <= 32 or . == 61 or . == 127 then 63 else . end) | implode) end) as $ksan
+            | ($ksan | explode | map(if . >= 65 and . <= 90 then . + 32 else . end) | implode) as $klow
+            | (if (.value | type) == "string"
+               then (.value | explode | map(if . <= 32 or . == 127 then 63 else . end) | implode)
+               else "?" end) as $val
+            | {raw: $raw, low: $klow, exact: (if $raw == $klow then 0 else 1 end), val: $val}
+          )
+        | group_by(.low)
+        | map(sort_by([.exact, .raw]) | .[0] | "\(.low)=\(.val)")
+        | join(" ")
+    else
+        ""
+    end
+' "$VPD_CONFIG_FILE")
 
 # Raw value of .advanced.vpn_only.route_max (empty when unset); explicit JSON 0 and invalid
 # literals like false are preserved as strings instead of being dropped by jq's "// empty".
@@ -183,4 +213,5 @@ readonly \
     TUN_DIR_CHAIN TUN_DIR_PREF_BASE \
     TUN_DIR_MARK_MASK TUN_DIR_MARK_SHIFT TUN_DIR_DIRECT_MARK \
     MIN_BOOT_TIME BOOT_WAIT_DELAY \
-    VPN_ONLY_CONFIG_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTE_MAX
+    VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT \
+    VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX

@@ -47,26 +47,42 @@ func (h *StatusHandler) HandleStop(msg *tgbotapi.Message) {
 		return
 	}
 	reply := "⏹ VPN Director stopped"
-	if h.vpnOnlyRemainsActive() {
-		reply += "\n" + telegram.EscapeMarkdownV2("VPN-only direct block remains active; use /vpnonly to disable.")
+	if active, hasForced := h.vpnOnlyStopState(); active {
+		if hasForced {
+			reply += "\n" + telegram.EscapeMarkdownV2("VPN-only protection remains active (forced-tunnel services stay blocked until VPN Director starts); use /vpnonly to change.")
+		} else {
+			reply += "\n" + telegram.EscapeMarkdownV2("VPN-only direct block remains active; use /vpnonly to disable.")
+		}
 	}
 	h.deps.Sender.Send(msg.Chat.ID, reply)
 }
 
-func (h *StatusHandler) vpnOnlyRemainsActive() bool {
+func (h *StatusHandler) vpnOnlyStopState() (active, hasForced bool) {
 	if h.deps.Config != nil {
-		if cfg, err := h.deps.Config.LoadVPNConfig(); err == nil && cfg != nil && cfg.VPNOnly != nil && len(cfg.VPNOnly.Services) > 0 {
+		if cfg, err := h.deps.Config.LoadVPNConfig(); err == nil && cfg != nil && cfg.VPNOnly != nil {
 			for _, spec := range vpnconfig.KnownVPNOnlyServices() {
-				if vpnconfig.VPNOnlyEnabled(cfg, spec.ID) {
-					return true
+				mode, _ := vpnconfig.VPNOnlyPolicy(cfg, spec.ID)
+				if mode != vpnconfig.VPNOnlyModeOff {
+					active = true
+				}
+				if mode == vpnconfig.VPNOnlyModeTunnel {
+					hasForced = true
 				}
 			}
 		}
 	}
+	if hasForced {
+		return true, true
+	}
 	if h.deps.VPN != nil {
-		if st, err := h.deps.VPN.VPNOnlyStatus(); err == nil && (st.Active || st.Layer1OK || st.Layer2Active || st.Layer2Routes > 0) {
-			return true
+		if st, err := h.deps.VPN.VPNOnlyStatus(); err == nil {
+			if len(st.Routes) > 0 {
+				return true, true
+			}
+			if st.Active || st.Layer1OK || st.Layer2Active || st.Layer2Routes > 0 {
+				active = true
+			}
 		}
 	}
-	return false
+	return active, false
 }

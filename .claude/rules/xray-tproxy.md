@@ -168,7 +168,7 @@ In `vpn-director.json`:
 | `xray.exclude_sets` | `[]` | Country codes/ipsets to skip |
 | `advanced.xray.tproxy_port` | `12345` | Xray dokodemo-door port |
 | `advanced.xray.route_table` | `100` | ip route table number |
-| `advanced.xray.rule_pref` | `200` | ip rule priority. Below the direct rule (`pref_base + 2 × field_max`, 16894 with the defaults; `lib/guard.sh`): a packet TPROXY takes carries the direct mark too, and meeting the direct rule first it would go to main and be dropped. A decimal number without a leading zero: ip reads `0x4200` as 16896 and `016000` as octal. `guard_layout_check` refuses, with an ERROR, a value set otherwise, one at or above that preference and one at or below 1, the fuse's anchor |
+| `advanced.xray.rule_pref` | `200` | ip rule priority. Below the direct rule (`pref_base + 2 × field_max`, 16894 with the defaults; `lib/guard.sh`): a packet TPROXY takes carries the direct mark too, and meeting the direct rule first it would go to main and be dropped. A decimal number without a leading zero: ip reads `0x4200` as 16896 and `016000` as octal. `guard_layout_check` refuses, with an ERROR, a value set otherwise, one at or above that preference, one at or below 1 (the fuse's anchor), and — when `VPN_ONLY_ROUTES` is non-empty — `pref_base - 2` or `pref_base - 1` (`svcroute` preferences) |
 | `advanced.xray.fwmark` | `0x100` | Routing fwmark (bit 8) |
 | `advanced.xray.fwmark_mask` | `0x100` | Fwmark mask |
 | `advanced.xray.chain` | `XRAY_TPROXY` | mangle chain name |
@@ -188,6 +188,7 @@ put the inbound back on 12345.
 |------|------|---------|
 | `XRAY_CLIENTS_IPSET` | `hash:net` | Source clients |
 | `TPROXY_BYPASS` | `hash:net` | Bypass set (servers + user excludes + OpenVPN endpoints) |
+| `VPD_VPN_ONLY_FORCED` | `hash:net` | Forced-tunnel VPN-only CIDRs (`lib/vpnonly.sh` owns its entries; `tproxy.sh` creates with `-exist` and references via Rule 4b; never destroyed at runtime so `fwsnap/mangle.rules` stays restorable) |
 
 ## Chain Structure
 
@@ -197,7 +198,8 @@ PREROUTING (pos 1)
           ├─ ! src clients → RETURN
           ├─ → MARK 0x200 (direct)
           ├─ → PPE                     (Keenetic only)
-          ├─ dst servers → RETURN
+          ├─ dst servers → RETURN                       (TPROXY_BYPASS)
+          ├─ dst VPD_VPN_ONLY_FORCED → RETURN           (Rule 4b: forced-tunnel VPN-only bypass)
           ├─ dst 127.0.0.0/8 → RETURN
           ├─ dst 10.0.0.0/8 → RETURN
           ├─ dst 172.16.0.0/12 → RETURN
@@ -216,7 +218,20 @@ mangle INPUT (Keenetic, pos 1):
 
 Every packet of an Xray client gets the direct mark (`advanced.tunnel_director.direct_mark`,
 `0x200`; `lib/guard.sh`) right after rule 1. What the RETURNs let go leaves the chain with it, and
-so does a protocol TPROXY does not take, such as ICMP. The direct rule at 16894,
+so does a protocol TPROXY does not take, such as ICMP. For forced-tunnel VPN-only CIDRs, Rule 4b
+(`-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN`, placed right after `TPROXY_BYPASS`) returns
+the packet without Xray's `0x100` mark so `ip rule` at `pref_base - 2`/`- 1` (`16382`/`16383`)
+routes it strictly into the chosen tunnel's table (or `prohibit` if down) ahead of `TUN_DIR` and the
+direct rule. `_tproxy_build_chain` creates `VPD_VPN_ONLY_FORCED` with `-exist` without modifying its
+entries: while forced VPN-only routing is active (`_tproxy_forced_active`), failure to ensure the set
+or add Rule 4b is mandatory (`return 2`), aborting `swap_fw_chain` so any live chain stays intact and
+withholding `XRAY_TPROXY_READY`; when no forced routes are active, a failure soft-fails
+(`narrow_rc=1`) and withholds `XRAY_TPROXY_READY` just like `TPROXY_BYPASS`;
+`lib/vpnonly.sh` owns its members and only **flushes** (never destroys) it on disable or config-independent
+`stop vpn-only` so `fwsnap/mangle.rules` remains restorable; `tproxy_stop` leaves `VPD_VPN_ONLY_FORCED`
+untouched. If a pre-upgrade `XRAY_TPROXY` lacks Rule 4b when `apply vpn-only` enables forced routing,
+`vpn-director.sh` inserts Rule 4b in-place without invoking `tproxy_apply` or DNS resolution. For
+normal bypassed/excluded traffic, the direct rule at 16894,
 `fwmark 0x200/0x200 lookup main`, sends it to main ahead of the guards, which would refuse it. A
 packet TPROXY takes gets Xray's mark beside it and meets the rule at 200 first. `TUN_DIR` tests
 its own field alone, so what Xray lets through of a client that is on a tunnel too is still
@@ -397,7 +412,7 @@ resolve_exclude_set "<country_code>"  # Returns: <country_code>_ext if exists, e
 | `_tproxy_swap_set(name)` | `ipset swap` of `<name>_NEW` into `<name>`, then destroy the shadow |
 | `_tproxy_setup_bypass_ipset()` | Build `TPROXY_BYPASS_NEW` from the three sources and swap it in |
 | `_tproxy_validate_ipv4_cidr()` | Validate IPv4 CIDR format |
-| `_tproxy_build_chain(chain)` | Fill a fresh chain with the TPROXY rules: 0, 1 (a narrowing RETURN or the offload opt-out missing), 2 (a bounding RETURN, the direct mark or a target missing) |
+| `_tproxy_build_chain(chain)` | Fill a fresh chain with the TPROXY rules: 0, 1 (a narrowing RETURN or the offload opt-out missing), 2 (a bounding RETURN, the direct mark, a target, or Rule 4b while forced VPN-only routing is active missing) |
 | `_tproxy_jump_pos()` | Position of the first jump: 1 |
 | `_tproxy_setup_iptables()` | Platform rules, then `XRAY_TPROXY` swapped in with its jumps |
 | `_tproxy_guards_wanted()` | Does the live `XRAY_TPROXY` hold the direct-mark rule, in the form `_tproxy_build_chain` writes it? No guard is synced without it |
@@ -414,16 +429,18 @@ every rule went in, the platform's own included, and removes it on any soft-fail
 watchd's subscription watch waits for it before Xray clients leave the fallback tunnel. A failed
 `platform_tproxy_extra_rules apply` (Keenetic's mangle INPUT accept) fails `_tproxy_setup_iptables`
 only after the PREROUTING jumps are in place, so interception stays as it was and only the marker
-is withheld. Rule 1 (`! XRAY_CLIENTS`), the direct mark, a private-range RETURN or a TPROXY
-target that does not go in keeps the rebuilt chain out (`_tproxy_build_chain` returns 2): the
-chain already in place keeps working and the marker is withheld. Without rule 1 or the
-private-range RETURNs the targets would take every LAN client, or traffic to the router and the
-rest of the LAN; without the direct mark what the chain lets through would meet the guards
-instead of the direct rule, and Xray's refuse it. Every other RETURN (bypass, loopback,
-link-local, multicast, broadcast, an exclusion) only decides what a client reaches directly
-instead of through the proxy, and the offload opt-out (`PPE`) only whether the fast path may take
-it: its failure is logged, the targets and the jumps still go in, and only the marker is withheld
-— ending the setup there left every Xray client on the WAN over one busy xtables lock. A direct
+is withheld. Rule 1 (`! XRAY_CLIENTS`), the direct mark, Rule 4b while forced VPN-only routing is active
+(`_tproxy_forced_active`), a private-range RETURN or a TPROXY target that does not go in keeps the
+rebuilt chain out (`_tproxy_build_chain` returns 2): the chain already in place keeps working and
+the marker is withheld. Without rule 1 or the private-range RETURNs the targets would take every LAN
+client, or traffic to the router and the rest of the LAN; without the direct mark what the chain lets
+through would meet the guards instead of the direct rule, and Xray's refuse it; without Rule 4b while
+forced VPN-only routing is active, forced-service traffic would leak through Xray instead of the
+forced tunnel. Every other RETURN (bypass, Rule 4b when no forced routes are active, loopback,
+link-local, multicast, broadcast, an exclusion) only decides what a client reaches directly instead
+of through the proxy, and the offload opt-out (`PPE`) only whether the fast path may take it: its
+failure is logged, the targets and the jumps still go in, and only the marker is withheld — ending
+the setup there left every Xray client on the WAN over one busy xtables lock. A direct
 rule that does not go in (`guard_direct_ensure`) withholds the marker too, and the chain and the
 guards go in all the same, the side that leaks nothing: until an apply puts the rule in, what the
 chain lets through meets the guards and is refused rather than sent direct, all but the private
