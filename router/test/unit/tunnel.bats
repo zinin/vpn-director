@@ -4825,3 +4825,23 @@ tun11_and_tun12_addressed() {
     run _tunnel_svcroute_present
     assert_success
 }
+
+@test "tunnel_apply: leaves foreign svcroute-shaped rule at 16382 untouched when no svcroute state files or forced routes exist" {
+    # 1. Zero tunnels configured (Xray-only install) + foreign rule at 16382.
+    load_tunnel_with_vpnonly '{}' '' ''
+    use_stateful_iptables
+    ip rule add pref 16382 from all to 10.20.0.0/16 lookup 50
+
+    run tunnel_apply
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 10.20.0.0/16 lookup 50'
+
+    # 2. Regular tunnels configured with no forced VPN-only routes -> foreign rule still stays untouched.
+    TUN_DIR_TUNNELS_JSON='{"wgc1":{"clients":["192.168.1.5"]}}'
+    run tunnel_apply
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 10.20.0.0/16 lookup 50'
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+}

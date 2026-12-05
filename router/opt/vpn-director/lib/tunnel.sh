@@ -1221,8 +1221,7 @@ _tunnel_svcroute_sync() {
     fi
 
     if [[ -z $entries ]]; then
-        if [[ -e $gdir/svcroute || -e $gdir/svcroute.lines || -e $gdir/svcroute.tables ]] ||
-            { declare -F vpnonly_forced_entries >/dev/null 2>&1 && [[ -n $(guard_list_svcroute 2>/dev/null || true) ]]; }; then
+        if [[ -e $gdir/svcroute || -e $gdir/svcroute.lines || -e $gdir/svcroute.tables ]]; then
             guard_clear_svcroute
         fi
         TUNNEL_SVCROUTE_OK=1
@@ -1893,8 +1892,7 @@ tunnel_apply() {
         local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
         if [[ -f $TUN_DIR_HASH || -f $TUN_DIR_TABLES ||
               -e $gdir/svcroute || -e $gdir/svcroute.lines || -e $gdir/svcroute.tables ]] ||
-            fw_chain_exists mangle "$TUN_DIR_CHAIN" ||
-            { declare -F vpnonly_forced_entries >/dev/null 2>&1 && [[ -n $(guard_list_svcroute 2>/dev/null || true) ]]; }; then
+            fw_chain_exists mangle "$TUN_DIR_CHAIN"; then
             tunnel_stop
         fi
         return 0

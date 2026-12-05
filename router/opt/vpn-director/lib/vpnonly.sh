@@ -1725,9 +1725,6 @@ _vpnonly_has_state() {
     ipset list -n "$forced_shadow" >/dev/null 2>&1 && return 0
     [[ -n $(_vpnonly_ipset_members "$VPN_ONLY_FORCED_IPSET" 2>/dev/null || true) ]] && return 0
     [[ -e $gdir/svcroute || -e $gdir/svcroute.lines || -e $gdir/svcroute.tables ]] && return 0
-    if declare -F guard_list_svcroute >/dev/null 2>&1; then
-        [[ -n $(guard_list_svcroute 2>/dev/null || true) ]] && return 0
-    fi
     [[ -n $(_vpnonly_routes_list_ours 2>/dev/null || true) ]] && return 0
     [[ -e ${FWSNAP_DIR:-/tmp/vpn-director/fwsnap}/filter.rules ]] && return 0
     return 1

@@ -2960,3 +2960,25 @@ EOF
         assert_success
     done
 }
+
+@test "_vpnonly_has_state and vpnonly_apply: leave foreign svcroute-shaped rule at 16382 untouched when no svcroute state files exist" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    ip rule add pref 16382 from all to 10.20.0.0/16 lookup 50
+
+    run _vpnonly_has_state
+    assert_failure
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES=""
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 10.20.0.0/16 lookup 50'
+}
