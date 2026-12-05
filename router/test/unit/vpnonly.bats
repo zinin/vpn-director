@@ -2624,3 +2624,58 @@ EOF
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.rules_ok')" "true"
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.route_ok')" "false"
 }
+
+@test "vpnonly_status_json: stopped state requires both Layer 1 and bypass_ok (degraded when Rule 4b or VPD_VPN_ONLY_FORCED drifts)" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    # Simulate stop tunnel (TUN_DIR_STOPPED_FILE active) with live pre-upgrade XRAY_TPROXY lacking Rule 4b.
+    : > "$TUN_DIR_STOPPED_FILE"
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.stopped')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.layer1_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"XRAY_TPROXY"*"VPD_VPN_ONLY_FORCED"* ]]
+
+    # Add Rule 4b, but drop a CIDR from VPD_VPN_ONLY_FORCED -> still degraded.
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    ipset del VPD_VPN_ONLY_FORCED 216.73.216.0/22
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"VPD_VPN_ONLY_FORCED"* ]]
+
+    # Both Layer 1 missing and bypass_ok == 0 -> degraded with both diagnostics.
+    iptables -t filter -D FORWARD -j VPD_VPN_ONLY
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.layer1_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"VPD_VPN_ONLY"* ]]
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"VPD_VPN_ONLY_FORCED"* ]]
+
+    # Restoring Layer 1 and VPD_VPN_ONLY_FORCED brings stopped route back to healthy "stopped".
+    iptables -t filter -I FORWARD 1 -j VPD_VPN_ONLY
+    ipset add VPD_VPN_ONLY_FORCED 216.73.216.0/22
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "stopped"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" ""
+}

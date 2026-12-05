@@ -3456,16 +3456,54 @@ EOF
     assert_output $'vpnonly_apply\ntunnel_apply'
 }
 
-@test "vpn-director: stop tunnel handles 1-level TUN_DIR_STOPPED_FILE, vets symlink parent, and creates subdir 0755 under umask 0" {
+@test "vpn-director: stop tunnel creates 2-level /tmp subdir without chmodding /tmp, refuses /tmp root and symlink parents, and creates subdir 0755 under umask 0" {
     forced_env_init
     forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
 
-    # 1. 1-level path (/tmp/...) must never crash on mkdir -p "".
-    TUN_DIR_STOPPED_FILE="/tmp/bats_test_1level_tun_stopped" run_cli stop tunnel
-    assert_success
-    rm -f /tmp/bats_test_1level_tun_stopped
+    # Wrap chmod so any attempt to chmod /tmp (Merlin 0777 without sticky bit) fails loudly.
+    local real_chmod
+    real_chmod="$(command -v chmod)"
+    mkdir -p "$BATS_TEST_TMPDIR/chmod_spy"
+    cat > "$BATS_TEST_TMPDIR/chmod_spy/chmod" <<EOF
+#!/bin/bash
+for arg in "\$@"; do
+    if [[ \$arg == "/tmp" || \$arg == "/" ]]; then
+        echo "UNEXPECTED_CHMOD_ON_ROOT_OR_TMP: \$*" >&2
+        exit 99
+    fi
+done
+exec "$real_chmod" "\$@"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/chmod_spy/chmod"
 
-    # 2. Symlinked parent directory must be refused by OwnedDir vetting (never creates target).
+    # 1. Default 2-level path under /tmp (/tmp/<subdir>/stopped) works without passing /tmp to
+    # ensure_owned_dir (so non-root succeeds and Merlin /tmp 0777 never loses go+w).
+    local tmp_sub="/tmp/bats_td_stopped_$$"
+    rm -rf "$tmp_sub"
+    local old_umask
+    old_umask="$(umask)"
+    umask 0
+    PATH="$BATS_TEST_TMPDIR/chmod_spy:$PATH" TUN_DIR_STOPPED_FILE="$tmp_sub/stopped" run_cli stop tunnel
+    local rc=$status
+    umask "$old_umask"
+    assert_equal "$rc" "0"
+    refute_output --partial "UNEXPECTED_CHMOD_ON_ROOT_OR_TMP"
+    refute_output --partial "Refusing to write tunnel stopped marker"
+    [ -f "$tmp_sub/stopped" ]
+    run stat -c '%a' "$tmp_sub"
+    assert_output "755"
+    rm -rf "$tmp_sub"
+
+    # 2. 1-level path directly under /tmp (/tmp/...) refuses cleanly without crashing or chmodding /tmp.
+    local one_level="/tmp/bats_test_1level_tun_stopped_$$"
+    rm -f "$one_level"
+    PATH="$BATS_TEST_TMPDIR/chmod_spy:$PATH" TUN_DIR_STOPPED_FILE="$one_level" run_cli stop tunnel
+    assert_success
+    refute_output --partial "UNEXPECTED_CHMOD_ON_ROOT_OR_TMP"
+    assert_output --partial "Refusing to write tunnel stopped marker in untrusted directory '/tmp'"
+    [ ! -e "$one_level" ]
+
+    # 3. Symlinked parent directory must be refused by OwnedDir vetting (never creates target).
     local real_target="$BATS_TEST_TMPDIR/real_target"
     mkdir -p "$real_target"
     ln -s "$real_target" "$BATS_TEST_TMPDIR/sym_parent"
@@ -3474,17 +3512,106 @@ EOF
     assert_output --partial "Refusing to write tunnel stopped marker in untrusted directory"
     [ ! -e "$real_target/sub/stopped" ]
 
-    # 3. Missing subdirectory under owned parent is created 0755 even under umask 0.
-    local old_umask
-    old_umask="$(umask)"
+    # 4. Missing subdirectory under owned non-/tmp parent is created 0755 even under umask 0.
     umask 0
     TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/fresh_sub/stopped" run_cli stop tunnel
-    local rc=$status
+    rc=$status
     umask "$old_umask"
-    [ "$rc" -eq 0 ]
+    assert_equal "$rc" "0"
     [ -f "$BATS_TEST_TMPDIR/fresh_sub/stopped" ]
     run stat -c '%a' "$BATS_TEST_TMPDIR/fresh_sub"
     assert_output "755"
+
+    # 5. Direct spy on ensure_owned_dir verifies neither /tmp nor / is ever passed to it.
+    local spy_sub="/tmp/bats_td_spy_$$"
+    rm -rf "$spy_sub"
+    run bash -c '
+        script=$1
+        export TUN_DIR_STOPPED_FILE="$2"
+        source "$script" --source-only stop tunnel
+        _load_modules
+        acquire_lock() { :; }
+        eval "_orig_ensure_owned_dir() $(declare -f ensure_owned_dir | tail -n +2)"
+        ensure_owned_dir() {
+            if [[ $1 == "/tmp" || $1 == "/" ]]; then
+                echo "ENSURE_OWNED_DIR_CALLED_ON_$1" >&2
+                return 99
+            fi
+            _orig_ensure_owned_dir "$@"
+        }
+        cmd_stop
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$spy_sub/stopped"
+    assert_success
+    refute_output --partial "ENSURE_OWNED_DIR_CALLED_ON_"
+    [ -f "$spy_sub/stopped" ]
+    rm -rf "$spy_sub"
+}
+
+@test "vpn-director: stop tunnel with pre-upgrade XRAY_TPROXY reports degraded and apply vpn-only inserts Rule 4b without starting Tunnel Director" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run_cli stop tunnel
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    [ ! -e "$VPD_STOPPED_FILE" ]
+
+    # Simulate pre-upgrade v0.27.0 XRAY_TPROXY (missing Rule 4b) still running after stop tunnel.
+    iptables -t mangle -F XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set ! --match-set XRAY_CLIENTS src -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -j MARK --set-xmark 0x200/0x200
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -d 127.0.0.0/8 -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    FWSNAP_SKIP_FILTER=1 bash -c '
+        source "$1/common.sh"
+        source "$1/fwsnap.sh"
+        fwsnap_save
+    ' -- "$SCRIPTS_DIR/lib"
+    run grep -F "VPD_VPN_ONLY_FORCED" "$FWSNAP_DIR/mangle.rules"
+    assert_failure
+
+    # 1. status vpn-only --json must report degraded (NOT stopped) while Rule 4b is missing.
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.active == true and .stopped == false and .routes.anthropic.state == "degraded" and .routes.anthropic.bypass_ok == false and (.routes.anthropic.error | contains("VPD_VPN_ONLY_FORCED"))' >/dev/null
+
+    # 2. apply vpn-only inserts Rule 4b in-place and refreshes mangle.rules, without starting TD or DNS.
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    run grep -F -- "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN" "$FWSNAP_DIR/mangle.rules"
+    assert_success
+    # Tunnel Director must stay stopped (no TUN_DIR chain, no svcroute rules).
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+
+    # 3. status vpn-only --json now reports healthy stopped state with bypass_ok == true.
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.active == true and .stopped == false and .routes.anthropic.state == "stopped" and .routes.anthropic.bypass_ok == true and .routes.anthropic.error == ""' >/dev/null
+
+    # 4. If Rule 4b insertion fails while TUN_DIR_STOPPED_FILE is active, apply vpn-only exits 1.
+    iptables -t mangle -D XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    mkdir -p "$BATS_TEST_TMPDIR/fail_bypass"
+    cat > "$BATS_TEST_TMPDIR/fail_bypass/iptables" <<EOF
+#!/bin/bash
+if [[ "\$1" == "-t" && "\$2" == "mangle" && ( "\$3" == "-I" || "\$3" == "-A" ) && "\$4" == "XRAY_TPROXY" ]]; then
+    exit 1
+fi
+exec "$TEST_ROOT/mocks/stateful/iptables" "\$@"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/fail_bypass/iptables"
+    PATH="$BATS_TEST_TMPDIR/fail_bypass:$PATH" run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_failure 1
 }
 
 @test "vpn-director: _ensure_xray_forced_bypass_rule appends Rule 4b when TPROXY_BYPASS is the last rule in XRAY_TPROXY" {

@@ -55,7 +55,7 @@ func (h *StatusHandler) HandleStop(msg *tgbotapi.Message) {
 
 func (h *StatusHandler) vpnOnlyRemainsActive() bool {
 	if h.deps.Config != nil {
-		if cfg, err := h.deps.Config.LoadVPNConfig(); err == nil && cfg != nil && cfg.VPNOnly != nil && len(cfg.VPNOnly.Services) > 0 {
+		if cfg, err := h.deps.Config.LoadVPNConfig(); err == nil && cfg != nil && cfg.VPNOnly != nil {
 			for _, spec := range vpnconfig.KnownVPNOnlyServices() {
 				if vpnconfig.VPNOnlyEnabled(cfg, spec.ID) {
 					return true

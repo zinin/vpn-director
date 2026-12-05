@@ -1872,6 +1872,58 @@ fuse_layout() {
     refute_output
 }
 
+@test "guard_layout_check: enforces svcroute bounds when VPN_ONLY_ROUTES is empty but vpnonly_forced_cidrs reports recovered routes" {
+    load_guard
+    VPN_ONLY_ROUTES=""
+
+    # Simulate §5.1 Recovery Case 1 / Case 3: raw VPN_ONLY_ROUTES is empty, but vpnonly_forced_cidrs returns CIDRs.
+    vpnonly_forced_cidrs() { printf '%s\n' "153.61.0.0/16"; }
+
+    TUN_DIR_PREF_BASE=3
+    XRAY_RULE_PREF=""
+    run guard_layout_check
+    assert_failure
+    assert_output --partial "ERROR"
+    assert_output --partial "pref_base 3"
+
+    TUN_DIR_PREF_BASE=4
+    run guard_layout_check
+    assert_success
+    refute_output
+
+    TUN_DIR_PREF_BASE=16384
+    XRAY_RULE_PREF=16382
+    run guard_layout_check
+    assert_failure
+    assert_output --partial "ERROR"
+    assert_output --partial "16382"
+
+    XRAY_RULE_PREF=16383
+    run guard_layout_check
+    assert_failure
+    assert_output --partial "ERROR"
+    assert_output --partial "16383"
+
+    XRAY_RULE_PREF=200
+    run guard_layout_check
+    assert_success
+    refute_output
+
+    # When vpnonly_forced_cidrs outputs nothing (or fails), existing non-svcroute bounds apply.
+    vpnonly_forced_cidrs() { return 1; }
+    TUN_DIR_PREF_BASE=3
+    XRAY_RULE_PREF=""
+    run guard_layout_check
+    assert_success
+    refute_output
+
+    TUN_DIR_PREF_BASE=16384
+    XRAY_RULE_PREF=16382
+    run guard_layout_check
+    assert_success
+    refute_output
+}
+
 @test "guard_sync_svcroute: installs ordered rules (including dotted/numeric tables), is idempotent, and records state" {
     load_guard
     local list=$'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit\nfrom all to 160.79.104.0/21 lookup wg0.5\nfrom all to 160.79.104.0/21 prohibit\nfrom all to 216.73.216.0/22 lookup 111\nfrom all to 216.73.216.0/22 prohibit\nfrom all to 153.61.0.0/16 lookup 2000'

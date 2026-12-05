@@ -180,6 +180,29 @@ func TestStatusHandler_HandleStop_VPNOnlyEnabledNotice(t *testing.T) {
 	assertValidMarkdownV2(t, sender.lastText)
 }
 
+func TestStatusHandler_HandleStop_VPNOnlyRoutesOnlyNotice(t *testing.T) {
+	sender := &mockSender{}
+	vpn := &mockVPNDirector{}
+	cfg := &vpnOnlyTestConfig{
+		vpnConfig: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Routes: map[string]string{"anthropic": "ovpnc1"},
+			},
+		},
+	}
+
+	deps := &Deps{Sender: sender, VPN: vpn, Config: cfg}
+	h := NewStatusHandler(deps)
+
+	h.HandleStop(&tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 336}})
+
+	want := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only direct block remains active; use /vpnonly to disable.")
+	if sender.lastText != want {
+		t.Errorf("got %q, want %q", sender.lastText, want)
+	}
+	assertValidMarkdownV2(t, sender.lastText)
+}
+
 func TestStatusHandler_HandleStop_VPNOnlyDisabledNoNotice(t *testing.T) {
 	cases := []struct {
 		name string

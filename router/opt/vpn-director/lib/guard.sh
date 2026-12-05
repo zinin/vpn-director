@@ -764,7 +764,11 @@ guard_held_touched() {
 # -------------------------------------------------------------------------------------------------
 guard_layout_check() {
     local raw="${TUN_DIR_DIRECT_MARK:-}" td_mask="${TUN_DIR_MARK_MASK:-0x00ff0000}" mark hex direct
-    local masks held="" warning svc_p0 svc_p1
+    local masks held="" warning svc_p0 svc_p1 has_svcroute=0
+    if [[ -n ${VPN_ONLY_ROUTES:-} ]] ||
+       { declare -F vpnonly_forced_cidrs >/dev/null 2>&1 && [[ -n $(vpnonly_forced_cidrs 2>/dev/null || true) ]]; }; then
+        has_svcroute=1
+    fi
     if [[ -z $raw ]]; then
         if ! mark=$(_guard_direct_mark); then
             masks="Tunnel Director's mark field (mark_mask $td_mask)"
@@ -812,7 +816,7 @@ guard_layout_check() {
         log -l ERROR "advanced.tunnel_director.pref_base ${TUN_DIR_PREF_BASE:-16384} must be above $GUARD_ANCHOR_PREF, the fuse's anchor; rules not applied"
         return 1
     fi
-    if [[ -n ${VPN_ONLY_ROUTES:-} && ${TUN_DIR_PREF_BASE:-16384} =~ ^[0-9]+$ ]] && (( 10#${TUN_DIR_PREF_BASE:-16384} - 2 <= GUARD_ANCHOR_PREF )); then
+    if (( has_svcroute == 1 )) && [[ ${TUN_DIR_PREF_BASE:-16384} =~ ^[0-9]+$ ]] && (( 10#${TUN_DIR_PREF_BASE:-16384} - 2 <= GUARD_ANCHOR_PREF )); then
         log -l ERROR "advanced.tunnel_director.pref_base ${TUN_DIR_PREF_BASE:-16384} leaves no room above $GUARD_ANCHOR_PREF (the fuse's anchor) for VPN-only service routes (pref $((10#${TUN_DIR_PREF_BASE:-16384} - 2))-$((10#${TUN_DIR_PREF_BASE:-16384} - 1))); rules not applied"
         return 1
     fi
@@ -833,7 +837,7 @@ guard_layout_check() {
         log -l ERROR "advanced.xray.rule_pref $XRAY_RULE_PREF must be below $direct, the direct rule's preference: what TPROXY takes carries the direct mark too, and would be routed to main and dropped instead of reaching Xray; rules not applied"
         return 1
     fi
-    if [[ -n ${VPN_ONLY_ROUTES:-} && ${XRAY_RULE_PREF:-} =~ ^[0-9]{1,10}$ && ${TUN_DIR_PREF_BASE:-16384} =~ ^[0-9]+$ ]]; then
+    if (( has_svcroute == 1 )) && [[ ${XRAY_RULE_PREF:-} =~ ^[0-9]{1,10}$ && ${TUN_DIR_PREF_BASE:-16384} =~ ^[0-9]+$ ]]; then
         read -r svc_p0 svc_p1 <<< "$(guard_svcroute_prefs)"
         if (( 10#$XRAY_RULE_PREF == svc_p0 || 10#$XRAY_RULE_PREF == svc_p1 )); then
             log -l ERROR "advanced.xray.rule_pref $XRAY_RULE_PREF collides with VPN-only service routes ($svc_p0-$svc_p1); rules not applied"

@@ -385,7 +385,7 @@ func ReconcileVPNOnlyService(cfg *VPNDirectorConfig, spec VPNOnlyServiceSpec, st
 		view.RouteState = rtRoute.State
 		view.RouteIface = rtRoute.Iface
 		view.RouteError = rtRoute.Error
-	case view.Active:
+	case status.Active && inRuntimeServices:
 		view.RuntimeMode = VPNOnlyModeBlock
 	default:
 		view.RuntimeMode = VPNOnlyModeOff

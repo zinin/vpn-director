@@ -601,6 +601,31 @@ func TestRouter_VPNOnlyRoutesProtectedAndWired(t *testing.T) {
 	}
 }
 
+func assertVPNOnlyServiceWireKeys(t *testing.T, body []byte) {
+	t.Helper()
+	var raw map[string]interface{}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode raw response: %v", err)
+	}
+	rawServices, ok := raw["services"].([]interface{})
+	if !ok || len(rawServices) != 1 {
+		t.Fatalf("raw services = %T (%v), want 1-element array", raw["services"], raw["services"])
+	}
+	rawSvc, ok := rawServices[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("raw services[0] = %T, want object", rawServices[0])
+	}
+	for _, key := range []string{
+		"mode", "tunnel", "runtime_mode", "runtime_tunnel",
+		"route_state", "route_iface", "route_error",
+		"configured", "active",
+	} {
+		if _, exists := rawSvc[key]; !exists {
+			t.Errorf("missing expected wire key %q in services[0]: %v", key, rawSvc)
+		}
+	}
+}
+
 func TestHandleGetVPNOnly_ModesAndStates(t *testing.T) {
 	cases := []struct {
 		name              string
@@ -793,8 +818,11 @@ func TestHandleGetVPNOnly_ModesAndStates(t *testing.T) {
 				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 			}
 
+			body := rec.Body.Bytes()
+			assertVPNOnlyServiceWireKeys(t, body)
+
 			var resp vpnOnlyResponse
-			if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			if err := json.Unmarshal(body, &resp); err != nil {
 				t.Fatalf("decode response: %v", err)
 			}
 			if !resp.RuntimeKnown {
@@ -943,8 +971,11 @@ func TestHandleGetVPNOnly_ConfigRuntimeMismatches(t *testing.T) {
 				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 			}
 
+			body := rec.Body.Bytes()
+			assertVPNOnlyServiceWireKeys(t, body)
+
 			var resp vpnOnlyResponse
-			if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			if err := json.Unmarshal(body, &resp); err != nil {
 				t.Fatalf("decode response: %v", err)
 			}
 			svc := resp.Services[0]

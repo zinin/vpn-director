@@ -1416,7 +1416,7 @@ _vpnonly_collect_route_statuses() {
 
     local claimed_cidrs=" " tok svc tunnel iface svc_rec_tun svc_table svc_table_label svc_tun_mismatch svc_no_table
     local cat_cidrs cidr cnorm rline matched_for_cidr has_lookup_for_cidr active_pref preempt_info
-    local rules_ok route_ok bypass_ok filter_route_ok preempt_ok r_state r_error
+    local rules_ok route_ok bypass_ok filter_route_ok preempt_ok r_state r_error sep ep
     local -a svc_cidrs=() err_parts=()
 
     for tok in "${route_toks[@]}"; do
@@ -1517,11 +1517,25 @@ _vpnonly_collect_route_statuses() {
         r_error=""
         err_parts=()
         if (( vpd_stopped == 1 || tun_stopped == 1 )); then
-            if (( l1_ok == 1 )); then
+            if (( l1_ok == 1 && bypass_ok == 1 )); then
                 r_state="stopped"
             else
+                if (( l1_ok == 0 )); then
+                    err_parts+=("Layer 1 filter chain $VPN_ONLY_CHAIN is missing or displaced")
+                fi
+                if (( bypass_ok == 0 )); then
+                    if (( xray_rule_ok == 0 )); then
+                        err_parts+=("$xray_chain is missing $VPN_ONLY_FORCED_IPSET bypass rule")
+                    else
+                        err_parts+=("ipset $VPN_ONLY_FORCED_IPSET is missing forced CIDRs for $svc")
+                    fi
+                fi
                 r_state="degraded"
-                r_error="Layer 1 filter chain $VPN_ONLY_CHAIN is missing or displaced"
+                sep=""
+                for ep in "${err_parts[@]}"; do
+                    r_error+="${sep}${ep}"
+                    sep="; "
+                done
             fi
         else
             if (( l1_ok == 0 )); then
@@ -1554,7 +1568,7 @@ _vpnonly_collect_route_statuses() {
 
             if (( ${#err_parts[@]} > 0 )); then
                 r_state="degraded"
-                local sep="" ep
+                sep=""
                 for ep in "${err_parts[@]}"; do
                     r_error+="${sep}${ep}"
                     sep="; "

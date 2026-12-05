@@ -255,13 +255,15 @@ _vpnonly_state_active() {
 # _ensure_xray_forced_bypass_rule - ensure live mangle XRAY_TPROXY has Rule 4b
 # (-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN) right after TPROXY_BYPASS,
 # without calling tproxy_apply or resolve_ip (zero DNS). No-op when XRAY_TPROXY is absent
-# or already carries Rule 4b. Returns 1 on inspection/ipset/iptables insertion failure.
+# or already carries Rule 4b. Sets _XRAY_FORCED_BYPASS_MODIFIED=1 iff Rule 4b was inserted
+# or appended. Returns 1 on inspection/ipset/iptables insertion failure.
 _ensure_xray_forced_bypass_rule() {
     local chain="${XRAY_CHAIN:-XRAY_TPROXY}"
     local bypass_set="${XRAY_BYPASS_IPSET:-TPROXY_BYPASS}"
     local forced_set="${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
     local listing line idx=0 bypass_pos=0 fallback_pos=0 insert_pos=1
 
+    _XRAY_FORCED_BYPASS_MODIFIED=0
     [[ -n $chain ]] || return 0
     fw_chain_exists mangle "$chain" || return 0
 
@@ -309,6 +311,7 @@ _ensure_xray_forced_bypass_rule() {
             log -l ERROR "Failed to append $forced_set bypass rule to mangle $chain"
             return 1
         fi
+        _XRAY_FORCED_BYPASS_MODIFIED=1
         log "Appended $forced_set bypass rule to mangle $chain"
     else
         if ! iptables -t mangle -I "$chain" "$insert_pos" \
@@ -316,6 +319,7 @@ _ensure_xray_forced_bypass_rule() {
             log -l ERROR "Failed to insert $forced_set bypass rule into mangle $chain at position $insert_pos"
             return 1
         fi
+        _XRAY_FORCED_BYPASS_MODIFIED=1
         log "Inserted $forced_set bypass rule into mangle $chain at position $insert_pos"
     fi
     return 0
@@ -518,7 +522,9 @@ cmd_apply() {
     # VPD_STOPPED_FILE or TUN_DIR_STOPPED_FILE. Layer 1 + VPD_VPN_ONLY_FORCED + Layer 2 + filter.rules
     # always update first; when neither stopped marker exists and forced routes are or were active,
     # also ensures Rule 4b in live XRAY_TPROXY (zero DNS) and reconciles Tunnel Director slots and
-    # svcroute ip rules offline (TUN_DIR_OFFLINE_APPLY=1).
+    # svcroute ip rules offline (TUN_DIR_OFFLINE_APPLY=1). When TUN_DIR_STOPPED_FILE exists but
+    # XRAY_TPROXY is still live with forced CIDRs active, still inserts Rule 4b in-place (refreshing
+    # mangle.rules if modified) without starting Tunnel Director.
     if [[ $COMPONENT == "vpn-only" ]]; then
         local had_forced_routes=0 vpnonly_rc=0 forced_cidrs="" forced_cidrs_rc=0 bypass_ok=1
         local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
@@ -578,6 +584,15 @@ cmd_apply() {
 
             if [[ ${TUNNEL_SVCROUTE_OK:-1} -ne 1 || $bypass_ok -ne 1 ]]; then
                 return 1
+            fi
+        elif [[ -n $forced_cidrs ]] && fw_chain_exists mangle "${XRAY_CHAIN:-XRAY_TPROXY}"; then
+            _ensure_xray_forced_bypass_rule || bypass_ok=0
+            if [[ $bypass_ok -ne 1 ]]; then
+                return 1
+            fi
+            if [[ ${_XRAY_FORCED_BYPASS_MODIFIED:-0} -eq 1 &&
+                  ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
             fi
         fi
 
@@ -786,8 +801,12 @@ cmd_stop() {
         tunnel)
             local tun_stopped_dir tun_stopped_parent
             tun_stopped_dir="$(dirname "$tun_stopped")"
-            tun_stopped_parent="${tun_stopped_dir%/*}"
-            if ! { { [[ -z $tun_stopped_parent ]] || ensure_owned_dir "$tun_stopped_parent"; } && ensure_owned_dir "$tun_stopped_dir"; }; then
+            tun_stopped_parent=""
+            if [[ $tun_stopped_dir == */* ]]; then
+                tun_stopped_parent="${tun_stopped_dir%/*}"
+            fi
+            if [[ $tun_stopped_dir == / || $tun_stopped_dir == /tmp ]] ||
+               ! { { [[ -z $tun_stopped_parent || $tun_stopped_parent == / || $tun_stopped_parent == /tmp ]] || ensure_owned_dir "$tun_stopped_parent"; } && ensure_owned_dir "$tun_stopped_dir"; }; then
                 log -l WARN "Refusing to write tunnel stopped marker in untrusted directory '$tun_stopped_dir'"
             elif [[ -L $tun_stopped ]]; then
                 log -l WARN "Refusing to write tunnel stopped marker through symlink '$tun_stopped'"
