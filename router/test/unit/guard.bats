@@ -2146,3 +2146,75 @@ EOF
     [ -L "$GUARD_STATE_DIR/svcroute.lines" ]
     assert_equal "$(cat "$target")" "untouched"
 }
+
+@test "guard_sync_svcroute: clear failure keeps new rules, preserves lingering current and former prefs in svcroute, returns 1, and recovers on retry" {
+    load_guard
+
+    # 1. Start with rules at former pref_base=20000 (19998), then shift to 16384 (16382) with del failing on 19998.
+    TUN_DIR_PREF_BASE=20000
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    assert_success
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "19998 19999"
+
+    # Shift to 16384 while del at 19998 fails -> adds 16382 cleanly, fails clear on 19998, preserves 19998 in record.
+    TUN_DIR_PREF_BASE=16384
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == del && ${4:-} == 19998 ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    assert_output --partial "failed to clear stale ip rules at pref(s): 19998"
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382 16383 19998"
+    # New rules at 16382 stayed intact (not rolled back); svcroute.lines stayed on prior record.
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2000'
+
+    # 2. Now switch to table 2001 (adds at 16383) while BOTH 16382 and former 19998 fail to delete.
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == del && ( ${4:-} == 16382 || ${4:-} == 19998 ) ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2001\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    assert_output --partial "failed to clear stale ip rules at pref(s): 16382 19998"
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382 16383 19998"
+    run ip rule show
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2000'
+
+    # 3. Retry once ip rule del succeeds -> clears 16382 and 19998, records 16382 16383 and 16383 lines, returns 0.
+    unset -f ip
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2001\nfrom all to 153.61.0.0/16 prohibit'
+    assert_success
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382 16383"
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.lines")" $'16383: from all to 153.61.0.0/16 lookup 2001\n16383: from all to 153.61.0.0/16 prohibit'
+    run ip rule show
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
+    refute_line --partial '16382:'
+    refute_line --partial '19998:'
+
+    # 4. Empty want with del failing keeps svcroute record and returns 1; succeeds on retry.
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == del && ${4:-} == 16383 ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    run guard_sync_svcroute ""
+    assert_failure 1
+    [ -f "$GUARD_STATE_DIR/svcroute" ]
+    unset -f ip
+    run guard_sync_svcroute ""
+    assert_success
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    run ip rule show
+    refute_line --partial '16383:'
+}

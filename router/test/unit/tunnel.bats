@@ -4845,3 +4845,59 @@ tun11_and_tun12_addressed() {
     assert_line $'16382:\tfrom all to 10.20.0.0/16 lookup 50'
     assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
 }
+
+@test "tunnel_apply: failing to clear old 16382 svcroute during tunnel switch sets TUNNEL_SVCROUTE_OK=0, withholds hash, keeps old slot, and finishes on retry" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_and_tun12_addressed
+    nvram() {
+        case "$*" in
+            "get vpn_client1_rgw"|"get vpn_client2_rgw") printf '2\n' ;;
+            *) command nvram "$@" ;;
+        esac
+    }
+
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    [ -f "$TUN_DIR_HASH" ]
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output 'anthropic ovpnc1 2000'
+
+    # Switch to ovpnc2 while deleting old 16382 rules fails: 16383 rules go in, old 16382 lingers.
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == del && ${4:-} == 16382 ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    export VPN_ONLY_ROUTES='anthropic=ovpnc2'
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 0
+    [ ! -f "$TUN_DIR_HASH" ]
+
+    # Old slot 0 (table 2000) and svcroute.tables MUST NOT be released while 16382 lingers.
+    run cat "$TUN_DIR_TABLES"
+    assert_line '0 ovpnc1'
+    assert_line '1 ovpnc2'
+    run ip route show table 2000
+    assert_line --partial 'default via 10.8.0.1 dev tun11'
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output 'anthropic ovpnc1 2000'
+    run guard_list_svcroute
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
+
+    # Once ip rule del succeeds, next tunnel_apply clears 16382, updates svcroute.tables, writes hash, and releases slot 0.
+    unset -f ip
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    [ -f "$TUN_DIR_HASH" ]
+    run cat "$TUN_DIR_TABLES"
+    assert_output '1 ovpnc2'
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output 'anthropic ovpnc2 2001'
+    run guard_list_svcroute
+    assert_equal "${#lines[@]}" 6
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
+    refute_line --partial '16382:'
+}

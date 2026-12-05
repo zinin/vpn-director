@@ -318,9 +318,13 @@ _guard_in_order() {
 # and keeps others has to take this into account; the ip mock deletes only an identical rule, so
 # the tests do not show it. A delete that fails is logged and costs nothing else. A rule of another
 # shape stays, and nothing goes at a <pref> from 32766 on.
+_GUARD_PREF_CLEAR_FAILED=0
+_GUARD_FORMER_FAILED_PREFS=""
+
 _guard_pref_clear() {
     local line norm keep=$'\n'"${4:-}"$'\n'
     local -a sel=()
+    _GUARD_PREF_CLEAR_FAILED=0
     (( $1 < 32766 )) || return 0
     while IFS= read -r line; do
         [[ $line == "$1:"* ]] || continue
@@ -332,6 +336,7 @@ _guard_pref_clear() {
         read -ra sel <<< "${line#*:}"
         if ! ip rule del pref "$1" "${sel[@]}" 2>/dev/null; then
             log -l WARN "The ip rule at pref $1 did not go: ${sel[*]}"
+            _GUARD_PREF_CLEAR_FAILED=1
         fi
     done <<< "$2"
     return 0
@@ -617,8 +622,9 @@ _guard_fuse_anchor_del() {
 # at the direct rule's preference and a direct rule at a guard's are never live there, and go with
 # their former owner, on stop as on an apply.
 _guard_release_former() {
-    local live p
+    local live p failed_seen=" "
     local -a recorded=()
+    _GUARD_FORMER_FAILED_PREFS=""
     read -ra recorded <<< "$(_guard_record "$1")"
     case "$2" in
         guard)    live=" $(guard_owner_prefs tunnel) $(guard_owner_prefs xray) " ;;
@@ -626,7 +632,13 @@ _guard_release_former() {
         *)        live=" $(guard_direct_pref) " ;;
     esac
     for p in ${recorded[@]+"${recorded[@]}"}; do
-        [[ $live == *" $p "* ]] || _guard_pref_clear "$p" "$3" "$2"
+        if [[ $live != *" $p "* ]]; then
+            _guard_pref_clear "$p" "$3" "$2"
+            if (( _GUARD_PREF_CLEAR_FAILED == 1 )) && [[ $failed_seen != *" $p "* ]]; then
+                failed_seen+="$p "
+                _GUARD_FORMER_FAILED_PREFS+="${_GUARD_FORMER_FAILED_PREFS:+ }$p"
+            fi
+        fi
     done
     return 0
 }
@@ -1201,6 +1213,7 @@ guard_sync_svcroute() {
     local lines="${1:-}" prefs p0 p1 rules want="" norm line rec_lines=""
     local l0 l1 n0 n1 t o
     local i=0 k=0 rc=0 pre0=0 pre1=0 sub0=0 sub1=0 first=0
+    local clear_t_fail=0 clear_o_fail=0 failed_former=""
     local -a add=() norms=() sel=() added_now=()
     prefs=$(guard_svcroute_prefs) || return 1
     read -r p0 p1 <<< "$prefs"
@@ -1264,6 +1277,7 @@ guard_sync_svcroute() {
                 t=$p1 o=$p0
             fi
             _guard_pref_clear "$t" "$rules" svcroute
+            clear_t_fail=$_GUARD_PREF_CLEAR_FAILED
         fi
     fi
 
@@ -1286,7 +1300,25 @@ guard_sync_svcroute() {
     fi
 
     _guard_pref_clear "$o" "$rules" svcroute
+    clear_o_fail=$_GUARD_PREF_CLEAR_FAILED
     _guard_release_former svcroute svcroute "$rules"
+    failed_former="$_GUARD_FORMER_FAILED_PREFS"
+
+    if (( clear_t_fail == 1 || clear_o_fail == 1 )) || [[ -n $failed_former ]]; then
+        local keep_prefs="$p0 $p1" fp lingering=""
+        for fp in $failed_former; do
+            [[ " $keep_prefs " == *" $fp "* ]] || keep_prefs+=" $fp"
+        done
+        _guard_record_set svcroute "$keep_prefs"
+        (( clear_t_fail == 1 )) && lingering+="${lingering:+ }$t"
+        (( clear_o_fail == 1 )) && [[ " $lingering " != *" $o "* ]] && lingering+="${lingering:+ }$o"
+        for fp in $failed_former; do
+            [[ " $lingering " != *" $fp "* ]] && lingering+="${lingering:+ }$fp"
+        done
+        log -l ERROR "Guard (svcroute) failed to clear stale ip rules at pref(s): $lingering"
+        return 1
+    fi
+
     if [[ -z $want ]]; then
         _guard_record_drop svcroute
         _guard_record_drop svcroute.lines

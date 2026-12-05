@@ -1360,6 +1360,49 @@ _vpnonly_preempting_rule() {
     return 1
 }
 
+# _vpnonly_svcroute_stale_prefs <norm_rules> <active_pref> - check all prefs in
+# guard_svcroute_prefs and _guard_record svcroute (when declared) that differ from <active_pref>.
+# Prints space-separated prefs that still hold a live svcroute-shaped rule and returns 0;
+# returns 1 when none linger.
+_vpnonly_svcroute_stale_prefs() {
+    local norm_rules="${1:-}" active_pref="${2:-}"
+    [[ -n $norm_rules && -n $active_pref ]] || return 1
+
+    local cur_prefs="" rec_prefs="" cand_prefs="" p seen=" " line stale=""
+    if declare -F guard_svcroute_prefs >/dev/null 2>&1; then
+        cur_prefs="$(guard_svcroute_prefs 2>/dev/null || true)"
+    fi
+    if declare -F _guard_record >/dev/null 2>&1; then
+        rec_prefs="$(_guard_record svcroute 2>/dev/null || true)"
+    fi
+    cand_prefs="$cur_prefs $rec_prefs"
+
+    local -a prefs_arr=()
+    read -ra prefs_arr <<< "$cand_prefs" || true
+    for p in ${prefs_arr[@]+"${prefs_arr[@]}"}; do
+        [[ $p =~ ^[0-9]+$ ]] || continue
+        [[ $p != "$active_pref" ]] || continue
+        [[ $seen != *" $p "* ]] || continue
+        seen+="$p "
+        while IFS= read -r line; do
+            [[ $line == "${p}: "* ]] || continue
+            if declare -F _guard_is >/dev/null 2>&1; then
+                if _guard_is svcroute "${line#*: }"; then
+                    stale+="${stale:+ }$p"
+                    break
+                fi
+            elif [[ ${line#*: } == "from all to "*" lookup "* || ${line#*: } == "from all to "*" prohibit" ]]; then
+                stale+="${stale:+ }$p"
+                break
+            fi
+        done <<< "$norm_rules"
+    done
+
+    [[ -n $stale ]] || return 1
+    printf '%s\n' "$stale"
+    return 0
+}
+
 # _vpnonly_svcroute_table_for <tables_content> <svc> - look up "<tunnel> <table>" for <svc> from
 # $GUARD_STATE_DIR/svcroute.tables ("<service> <tunnel> <table>" per line). Prints "- -" if absent.
 _vpnonly_svcroute_table_for() {
@@ -1453,7 +1496,7 @@ _vpnonly_collect_route_statuses() {
         fi
 
         local tok svc tunnel iface svc_rec_tun svc_table svc_table_label svc_tun_mismatch svc_no_table
-        local matched_for_cidr has_lookup_for_cidr active_pref preempt_info
+        local matched_for_cidr has_lookup_for_cidr active_pref preempt_info stale_prefs rules_missing
         local rules_ok route_ok bypass_ok filter_route_ok preempt_ok r_state r_error sep ep
         local -a err_parts=()
 
@@ -1516,6 +1559,12 @@ _vpnonly_collect_route_statuses() {
                 done
             fi
             [[ -n $active_pref ]] || active_pref="$fallback_pref"
+            stale_prefs=""
+            rules_missing=0
+            (( rules_ok == 0 )) && rules_missing=1
+            if [[ -n $active_pref ]] && stale_prefs="$(_vpnonly_svcroute_stale_prefs "$norm_rules" "$active_pref")"; then
+                rules_ok=0
+            fi
 
             # 2. tunnel default route check
             route_ok=0
@@ -1597,8 +1646,11 @@ _vpnonly_collect_route_statuses() {
                         err_parts+=("Service route ip rules point to tunnel '$svc_rec_tun' instead of '$tunnel' for $svc")
                     elif (( svc_no_table == 1 )); then
                         err_parts+=("No routing table assigned in svcroute.tables for $svc ($tunnel)")
-                    else
+                    elif (( rules_missing == 1 )); then
                         err_parts+=("Service route ip rules (svcroute) are missing or drifted for $svc")
+                    fi
+                    if [[ -n $stale_prefs ]]; then
+                        err_parts+=("Stale svcroute ip rules remain at pref ${stale_prefs} alongside active pref ${active_pref}")
                     fi
                 fi
                 if (( preempt_ok == 0 )); then
@@ -2102,16 +2154,21 @@ vpnonly_routes_needs_repair() {
         return 0
     fi
 
-    local rules norm_rules rec_line
+    local rules norm_rules rec_line active_pref=""
     declare -F _guard_listing_norm >/dev/null 2>&1 || return 0
     rules="$(ip rule show 2>/dev/null)" || return 0
     norm_rules="$(_guard_listing_norm "$rules")"
     while IFS= read -r rec_line; do
         [[ -n $rec_line ]] || continue
+        [[ -n $active_pref ]] || active_pref="${rec_line%%:*}"
         if [[ $'\n'$norm_rules$'\n' != *$'\n'"$rec_line"$'\n'* ]]; then
             return 0
         fi
     done < "$lines_file"
+
+    if [[ -n $active_pref ]] && _vpnonly_svcroute_stale_prefs "$norm_rules" "$active_pref" >/dev/null; then
+        return 0
+    fi
 
     return 1
 }

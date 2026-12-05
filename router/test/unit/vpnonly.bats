@@ -2982,3 +2982,73 @@ EOF
     run ip rule show
     assert_line $'16382:\tfrom all to 10.20.0.0/16 lookup 50'
 }
+
+@test "vpnonly_status_json and vpnonly_routes_needs_repair: detect lingering svcroute rules at inactive or former prefs" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc2"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    # Simulate active svcroute at 16383 for ovpnc2 (table 2001) WITH lingering stale rules at 16382.
+    local active_lines
+    active_lines="$(cat <<'EOF'
+from all to 153.61.0.0/16 lookup 2001
+from all to 153.61.0.0/16 prohibit
+from all to 160.79.104.0/21 lookup 2001
+from all to 160.79.104.0/21 prohibit
+from all to 216.73.216.0/22 lookup 2001
+from all to 216.73.216.0/22 prohibit
+EOF
+)"
+    # First install at 16382, then switch to 16383 cleanly, then add back a lingering 16382 rule.
+    guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    guard_sync_svcroute "$active_lines"
+    printf 'anthropic ovpnc2 2001\n' > "$GUARD_STATE_DIR/svcroute.tables"
+    ip -4 route replace default via 10.9.0.1 dev tun12 table 2001
+
+    # Healthy baseline -> active, needs_repair returns 1.
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "true"
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 1. Lingering stale svcroute rule at inactive pref 16382 alongside active 16383 -> degraded + needs_repair rc 0.
+    ip rule add pref 16382 from all to 153.61.0.0/16 lookup 2000
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"Stale svcroute ip rules remain at pref 16382 alongside active pref 16383"* ]]
+    run vpnonly_routes_needs_repair
+    assert_success
+
+    # Remove lingering 16382 rule -> healthy again.
+    ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2000
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "true"
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 2. Lingering stale svcroute rule at former recorded pref 19998 in $GUARD_STATE_DIR/svcroute -> degraded + needs_repair rc 0.
+    printf '16382 16383 19998\n' > "$GUARD_STATE_DIR/svcroute"
+    ip rule add pref 19998 from all to 153.61.0.0/16 lookup 2000
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"19998"* ]]
+    run vpnonly_routes_needs_repair
+    assert_success
+}
