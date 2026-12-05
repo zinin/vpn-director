@@ -1241,13 +1241,47 @@ guard_sync_svcroute() {
     fi
 
     prev_rec="$(_guard_record svcroute)"
+    local rec_lines_file="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/svcroute.lines"
+    local owned_lines="" rline rpref rnorm
+    if [[ -f $rec_lines_file && ! -L $rec_lines_file && -O $rec_lines_file && -s $rec_lines_file ]]; then
+        while IFS= read -r rline; do
+            [[ -n $rline && $rline == *:* ]] || continue
+            rpref="${rline%%:*}"
+            [[ $rpref =~ ^[1-9][0-9]{0,9}$ ]] || continue
+            _guard_norm rnorm "${rline#*:}"
+            [[ -n $rnorm ]] || continue
+            owned_lines+="$rpref: $rnorm"$'\n'
+        done < "$rec_lines_file"
+    fi
+
+    _guard_listed l0 "$p0" "$rules" svcroute
+    _guard_listed l1 "$p1" "$rules" svcroute
+
+    # Refuse to overwrite or clear unowned svcroute-shaped rules occupying p0/p1 (e.g. an admin's
+    # pre-existing destination ip rule on 16382 before forced routing was ever enabled, or after
+    # pref_base moved onto a pref holding a foreign rule). Report conflict before mutating kernel.
+    local chk_p chk_list chk_norm
+    for chk_p in "$p0" "$p1"; do
+        [[ " $prev_rec " != *" $chk_p "* ]] || continue
+        if [[ $chk_p == "$p0" ]]; then
+            chk_list="$l0"
+        else
+            chk_list="$l1"
+        fi
+        [[ -n $chk_list ]] || continue
+        while IFS= read -r chk_norm; do
+            [[ -n $chk_norm ]] || continue
+            if [[ $'\n'$owned_lines != *$'\n'"$chk_p: $chk_norm"$'\n'* ]]; then
+                log -l ERROR "Guard (svcroute): foreign ip rule at pref $chk_p ($chk_norm) conflicts with VPN-only service routes; change advanced.tunnel_director.pref_base or remove the conflicting rule"
+                return 1
+            fi
+        done <<< "$chk_list"
+    done
+
     pre_rec="$p0 $p1"
     for p in $prev_rec; do
         [[ " $pre_rec " == *" $p "* ]] || pre_rec+=" $p"
     done
-
-    _guard_listed l0 "$p0" "$rules" svcroute
-    _guard_listed l1 "$p1" "$rules" svcroute
 
     if [[ $l0 == "$want" ]]; then
         # 1. In place already: the first preference...

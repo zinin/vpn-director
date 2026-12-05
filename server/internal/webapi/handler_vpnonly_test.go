@@ -274,8 +274,8 @@ func TestHandleSetVPNOnly_Enable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal saved config: %v", err)
 	}
-	if !strings.Contains(string(raw), `"vpn_only":{"services":["anthropic"],"routes":{}}`) {
-		t.Errorf("saved config JSON = %s, want \"vpn_only\":{\"services\":[\"anthropic\"],\"routes\":{}}", string(raw))
+	if !strings.Contains(string(raw), `"vpn_only":{"services":["anthropic"]}`) || strings.Contains(string(raw), `"routes"`) {
+		t.Errorf("saved config JSON = %s, want \"vpn_only\":{\"services\":[\"anthropic\"]} (omitting routes for legacy enabled=true on nil VPNOnly)", string(raw))
 	}
 }
 

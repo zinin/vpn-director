@@ -1043,7 +1043,7 @@ func TestVPNOnlyHandler_HandleVPNOnly_TunnelStatesAndMismatches(t *testing.T) {
 			},
 			wantContains:   []string{"⚠️ Degraded", "block", "ovpnc1"},
 			wantNotContain: []string{"✅ Active"},
-			wantButtons:    []string{"vpnonly:cfg:anthropic", "vpnonly:restore:anthropic", "vpnonly:block:anthropic"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic", "vpnonly:restore:anthropic:" + vpnOnlyRestoreToken("ovpnc1"), "vpnonly:block:anthropic"},
 			wantNoButtons:  []string{"vpnonly:reapply:anthropic"},
 		},
 		{
@@ -2164,8 +2164,9 @@ func TestVPNOnlyHandler_HandleCallback_RestoreTunnel(t *testing.T) {
 		}
 		kb := sender.kbMarkups[0]
 		assertCallbackLengthsWithinLimit(t, kb)
-		if !hasCallback(kb, "vpnonly:restore:anthropic") || !hasCallback(kb, "vpnonly:block:anthropic") {
-			t.Fatalf("expected restore + block recovery buttons, got %v", collectCallbackData(kb))
+		wantRestoreCB := "vpnonly:restore:anthropic:" + vpnOnlyRestoreToken(longTunnel)
+		if !hasCallback(kb, wantRestoreCB) || !hasCallback(kb, "vpnonly:block:anthropic") {
+			t.Fatalf("expected restore (%q) + block recovery buttons, got %v", wantRestoreCB, collectCallbackData(kb))
 		}
 		if hasCallback(kb, "vpnonly:reapply:anthropic") {
 			t.Fatalf("must not offer generic Re-apply on block-vs-tunnel mismatch")
@@ -2185,10 +2186,10 @@ func TestVPNOnlyHandler_HandleCallback_RestoreTunnel(t *testing.T) {
 			t.Errorf("expected Restore + Switch to block labels, got %v", labels)
 		}
 
-		// 2. Tapping vpnonly:restore:anthropic persists live tunnel into config and applies.
+		// 2. Tapping the tunnel-bound restore callback persists live tunnel into config and applies.
 		h.HandleCallback(&tgbotapi.CallbackQuery{
 			ID:      "restore-1",
-			Data:    "vpnonly:restore:anthropic",
+			Data:    wantRestoreCB,
 			Message: &tgbotapi.Message{MessageID: 101, Chat: &tgbotapi.Chat{ID: 740}},
 		})
 
@@ -2237,7 +2238,7 @@ func TestVPNOnlyHandler_HandleCallback_RestoreTunnel(t *testing.T) {
 
 				h.HandleCallback(&tgbotapi.CallbackQuery{
 					ID:      "restore-none",
-					Data:    "vpnonly:restore:anthropic",
+					Data:    "vpnonly:restore:anthropic:" + vpnOnlyRestoreToken("ovpnc1"),
 					Message: &tgbotapi.Message{MessageID: 102, Chat: &tgbotapi.Chat{ID: 741}},
 				})
 
@@ -2264,7 +2265,7 @@ func TestVPNOnlyHandler_HandleCallback_RestoreTunnel(t *testing.T) {
 
 		h.HandleCallback(&tgbotapi.CallbackQuery{
 			ID:      "restore-err",
-			Data:    "vpnonly:restore:anthropic",
+			Data:    "vpnonly:restore:anthropic:" + vpnOnlyRestoreToken("ovpnc1"),
 			Message: &tgbotapi.Message{MessageID: 103, Chat: &tgbotapi.Chat{ID: 742}},
 		})
 
@@ -2277,8 +2278,52 @@ func TestVPNOnlyHandler_HandleCallback_RestoreTunnel(t *testing.T) {
 		assertValidMarkdownV2(t, sender.editTexts[0])
 	})
 
+	t.Run("restore rejects stale button when runtime tunnel changed since button was rendered", func(t *testing.T) {
+		sender := &vpnOnlyTestSender{}
+		cfg := &vpnOnlyTestConfig{
+			vpnConfig: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+			},
+		}
+		vpn := &vpnOnlyTestDirector{
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "wgc1", Iface: "wgc1", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+		}
+		h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+		// Button was rendered when runtime tunnel was ovpnc1, but kernel now runs wgc1.
+		h.HandleCallback(&tgbotapi.CallbackQuery{
+			ID:      "restore-stale",
+			Data:    "vpnonly:restore:anthropic:" + vpnOnlyRestoreToken("ovpnc1"),
+			Message: &tgbotapi.Message{MessageID: 105, Chat: &tgbotapi.Chat{ID: 744}},
+		})
+
+		if cfg.updateCalls != 0 || cfg.savedConfig != nil || vpn.applyVPNOnlyCalls != 0 {
+			t.Fatalf("must not save or apply wgc1 when stale ovpnc1 restore button was tapped")
+		}
+		if len(sender.editTexts) != 1 || !strings.Contains(sender.editTexts[0], "wgc1") {
+			t.Fatalf("expected changed-tunnel notice naming wgc1, got %v", sender.editTexts)
+		}
+		assertValidMarkdownV2(t, sender.editTexts[0])
+		if len(sender.editMarkups) != 1 || !hasCallback(sender.editMarkups[0], "vpnonly:restore:anthropic:"+vpnOnlyRestoreToken("wgc1")) {
+			t.Errorf("expected refreshed keyboard offering Restore via wgc1, got %v", sender.editMarkups)
+		}
+	})
+
 	t.Run("invalid restore callbacks ignored", func(t *testing.T) {
-		for _, data := range []string{"vpnonly:restore:", "vpnonly:restore:unknown", "vpnonly:restore:anthropic:extra"} {
+		for _, data := range []string{
+			"vpnonly:restore:",
+			"vpnonly:restore:anthropic",
+			"vpnonly:restore:unknown:" + vpnOnlyRestoreToken("ovpnc1"),
+			"vpnonly:restore:anthropic:not-a-hex-token",
+			"vpnonly:restore:anthropic:" + vpnOnlyRestoreToken("ovpnc1") + ":extra",
+		} {
 			sender := &vpnOnlyTestSender{}
 			cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
 			vpn := &vpnOnlyTestDirector{}

@@ -43,7 +43,7 @@
 #
 # Public API:
 #   vpnonly_apply()              - apply enabled services (Layer 1 + VPD_VPN_ONLY_FORCED + Layer 2)
-#   vpnonly_stop()               - config-independent teardown using fixed identifiers (always rc 0)
+#   vpnonly_stop()               - config-independent teardown using fixed identifiers (rc 1 on flush/svcroute error)
 #   vpnonly_active()             - rc 0 if VPN_ONLY_STATE_FILE exists and is non-empty, else rc 1
 #   vpnonly_route_tunnels()      - print unique valid forced tunnel IDs, one per line
 #   vpnonly_forced_entries()     - print "<service> <tunnel> <cidr>" in catalog order, deduplicated
@@ -110,6 +110,8 @@ _VPNONLY_RESOLVE_ERR=""
 
 # Module-internal REJECT fallback tracker (used during _vpnonly_build_chain)
 _VPNONLY_REJECT_OK=1
+# Module-internal last filter VPD_VPN_ONLY listing captured by _vpnonly_layer1_ok
+_VPNONLY_LAST_CHAIN_OUT=""
 
 # Module-internal live route status arrays (populated by _vpnonly_collect_route_statuses)
 _VPNONLY_ST_SVCS=()
@@ -140,13 +142,13 @@ _vpnonly_state_get() {
 }
 
 # _vpnonly_state_write <services> <routes> <route_ifaces> <forced_cidrs> <prefixes> \
-#                      <l1_ok> <l2_active> <l2_cidrs> <last_err> [route_max] [xray_chain]
+#                      <l1_ok> <l2_active> <l2_cidrs> <last_err> [route_max] [xray_chain] [forced_filter]
 # Atomically writes VPN_ONLY_STATE_FILE (mktemp + chmod 644 + mv) inside an ensure_owned_dir-vetted
 # directory, refusing symlinks for both the directory and the state file itself.
 _vpnonly_state_write() {
     local services="$1" routes="$2" route_ifaces="$3" forced_cidrs="$4" prefixes="$5"
     local l1_ok="$6" l2_active="$7" l2_cidrs="$8" last_err="$9"
-    local route_max="${10:-}" xray_chain="${11:-}"
+    local route_max="${10:-}" xray_chain="${11:-}" forced_filter="${12:-}"
     local file="$VPN_ONLY_STATE_FILE" dir tmp
 
     dir="${file%/*}"
@@ -177,10 +179,12 @@ _vpnonly_state_write() {
     route_ifaces="${route_ifaces//$'\r'/ }"
     xray_chain="${xray_chain//$'\n'/ }"
     xray_chain="${xray_chain//$'\r'/ }"
+    forced_filter="${forced_filter//$'\n'/ }"
+    forced_filter="${forced_filter//$'\r'/ }"
 
     if ! {
-        printf 'SERVICES=%s\nROUTES=%s\nROUTE_IFACES=%s\nFORCED_CIDRS=%s\nPREFIXES=%s\nROUTE_MAX=%s\nXRAY_CHAIN=%s\nLAYER1_OK=%s\nLAYER2_ACTIVE=%s\nLAYER2_CIDRS=%s\nLAST_ERROR=%s\n' \
-            "$services" "$routes" "$route_ifaces" "$forced_cidrs" "$prefixes" \
+        printf 'SERVICES=%s\nROUTES=%s\nROUTE_IFACES=%s\nFORCED_CIDRS=%s\nFORCED_FILTER=%s\nPREFIXES=%s\nROUTE_MAX=%s\nXRAY_CHAIN=%s\nLAYER1_OK=%s\nLAYER2_ACTIVE=%s\nLAYER2_CIDRS=%s\nLAST_ERROR=%s\n' \
+            "$services" "$routes" "$route_ifaces" "$forced_cidrs" "$forced_filter" "$prefixes" \
             "$route_max" "$xray_chain" "$l1_ok" "$l2_active" "$l2_cidrs" "$last_err" > "$tmp" &&
         chmod 644 "$tmp" &&
         mv -f "$tmp" "$file"
@@ -590,68 +594,83 @@ _vpnonly_allowed_ifaces() {
     done <<< "$(iftunnel_list 2>/dev/null || true)"
 }
 
-# _vpnonly_iface_safe <iface> <lan_list> <wan_if> - returns 0 iff <iface> is a valid single
-# kernel interface name (no wildcards/spaces) and is not main, lo, a LAN interface, or the WAN.
+# _vpnonly_iface_safe <iface> <lan_list> <wan_if> [fw_vpn_patterns] - returns 0 iff <iface> is a
+# valid single kernel interface name (no wildcards/spaces) and is not main, lo, a LAN interface,
+# or the physical WAN. When <fw_vpn_patterns> is supplied (for a firmware-managed VPN tunnel,
+# never for arbitrary interface tunnels), <iface> == <wan_if> is permitted ONLY if <iface> matches
+# <fw_vpn_patterns> (supporting KeeneticOS VPN-as-default where platform_wan_if returns e.g. nwg0).
 _vpnonly_iface_safe() {
-    local iface="${1:-}" lan_list="${2:- }" wan_if="${3:-}"
+    local iface="${1:-}" lan_list="${2:- }" wan_if="${3:-}" fw_vpn_patterns="${4:-}"
     [[ -n $iface ]] || return 1
     iftunnel_name_ok "$iface" || return 1
     [[ $iface != main && $iface != lo ]] || return 1
     [[ $lan_list != *" $iface "* ]] || return 1
-    [[ -z $wan_if || $iface != "$wan_if" ]] || return 1
+    if [[ -n $wan_if && $iface == "$wan_if" ]]; then
+        [[ -n $fw_vpn_patterns ]] && _vpnonly_dev_is_allowed "$iface" "$fw_vpn_patterns" >/dev/null || return 1
+    fi
     return 0
 }
 
-# _vpnonly_resolve_target_iface <svc> <tunnel> <vpd_set> <has_fw_tunnels> <lan_list> <wan_if>
+# _vpnonly_resolve_target_iface <svc> <tunnel> <vpd_set> <has_fw_tunnels> <lan_list> <wan_if> [fw_vpn_patterns] [quiet]
 # Resolves the strict egress interface strictly through the vpd_* layer. Sets
 # _VPNONLY_RESOLVED_IFACE and _VPNONLY_RESOLVE_ERR in the caller's shell (no subshell).
 # Returns 0 when valid & routable; returns 1 (with empty _VPNONLY_RESOLVED_IFACE) when fail-closed.
 _vpnonly_resolve_target_iface() {
     local svc="$1" tunnel="$2" vpd_set="$3" has_fw_tunnels="$4" lan_list="$5" wan_if="$6"
-    local reason="" iface=""
+    local fw_vpn_patterns="" quiet="${8:-0}"
+    local reason="" iface="" safe_fw_patterns=""
+
+    if (( $# >= 7 )); then
+        fw_vpn_patterns="$7"
+    else
+        fw_vpn_patterns="$(platform_vpn_iface_patterns 2>/dev/null || true)"
+    fi
+    if ! iftunnel_is "$tunnel"; then
+        safe_fw_patterns="$fw_vpn_patterns"
+    fi
 
     _VPNONLY_RESOLVED_IFACE=""
     _VPNONLY_RESOLVE_ERR=""
 
     if ! _vpnonly_tunnel_id_valid "$tunnel"; then
         _VPNONLY_RESOLVE_ERR="Invalid forced tunnel target '${tunnel}' for VPN-only service '${svc}' (failing closed)"
-        log -l ERROR "$_VPNONLY_RESOLVE_ERR"
+        (( quiet )) || log -l ERROR "$_VPNONLY_RESOLVE_ERR"
         return 1
     fi
 
     if vpd_tunnel_retired "$tunnel" 2>/dev/null; then
         _VPNONLY_RESOLVE_ERR="Forced tunnel '${tunnel}' for VPN-only service '${svc}' is a retired interface (failing closed)"
-        log -l ERROR "$_VPNONLY_RESOLVE_ERR"
+        (( quiet )) || log -l ERROR "$_VPNONLY_RESOLVE_ERR"
         return 1
     fi
 
     if [[ $vpd_set == *" $tunnel "* ]]; then
-        if iface="$(vpd_tunnel_iface "$tunnel" 2>/dev/null)" && _vpnonly_iface_safe "$iface" "$lan_list" "$wan_if"; then
+        if iface="$(vpd_tunnel_iface "$tunnel" 2>/dev/null)" && _vpnonly_iface_safe "$iface" "$lan_list" "$wan_if" "$safe_fw_patterns"; then
             _VPNONLY_RESOLVED_IFACE="$iface"
             return 0
         fi
         _VPNONLY_RESOLVE_ERR="Forced tunnel '${tunnel}' for VPN-only service '${svc}' has no valid egress interface (failing closed)"
-        log -l ERROR "$_VPNONLY_RESOLVE_ERR"
+        (( quiet )) || log -l ERROR "$_VPNONLY_RESOLVE_ERR"
         return 1
     fi
 
     if reason="$(vpd_tunnel_unlisted_reason "$tunnel" 2>/dev/null)"; then
         _VPNONLY_RESOLVE_ERR="Forced tunnel '${tunnel}' for VPN-only service '${svc}' is unavailable: ${reason:-unlisted} (failing closed)"
-        log -l ERROR "$_VPNONLY_RESOLVE_ERR"
+        (( quiet )) || log -l ERROR "$_VPNONLY_RESOLVE_ERR"
         return 1
     fi
 
     # When no firmware tunnel was listed (e.g. RCI silent or unreadable rt_tables) and the tunnel
     # is neither explicitly unlisted nor retired, tolerate convention interface resolution via vpd_*.
     if (( has_fw_tunnels == 0 )); then
-        if iface="$(vpd_tunnel_iface "$tunnel" 2>/dev/null)" && _vpnonly_iface_safe "$iface" "$lan_list" "$wan_if"; then
+        if iface="$(vpd_tunnel_iface "$tunnel" 2>/dev/null)" && _vpnonly_iface_safe "$iface" "$lan_list" "$wan_if" "$safe_fw_patterns"; then
             _VPNONLY_RESOLVED_IFACE="$iface"
             return 0
         fi
     fi
 
     _VPNONLY_RESOLVE_ERR="Forced tunnel '${tunnel}' for VPN-only service '${svc}' is not listed by platform (failing closed)"
-    log -l ERROR "$_VPNONLY_RESOLVE_ERR"
+    (( quiet )) || log -l ERROR "$_VPNONLY_RESOLVE_ERR"
     return 1
 }
 
@@ -739,6 +758,20 @@ _vpnonly_ipset_sync() {
     return 0
 }
 
+# _vpnonly_forced_ipset_flush_if_exists - flush (NEVER destroy!) VPD_VPN_ONLY_FORCED if present.
+# Lists all ipset names via `ipset list -n` so an ipset/kernel error is never mistaken for an
+# absent set. Returns 0 when flushed or confirmed absent; returns 1 on list or flush failure.
+_vpnonly_forced_ipset_flush_if_exists() {
+    local name="$VPN_ONLY_FORCED_IPSET" sets
+    if ! sets="$(ipset list -n 2>/dev/null)"; then
+        return 1
+    fi
+    if [[ $'\n'$sets$'\n' == *$'\n'"$name"$'\n'* ]]; then
+        ipset flush "$name" 2>/dev/null || return 1
+    fi
+    return 0
+}
+
 # _vpnonly_forced_ipset_sync [cidr]... - sync VPD_VPN_ONLY_FORCED atomically via _NEW shadow swap
 # when CIDRs are given, or flush (NEVER destroy!) VPD_VPN_ONLY_FORCED when empty so fwsnap's
 # mangle snapshot referencing Rule 4b always remains restorable.
@@ -747,11 +780,9 @@ _vpnonly_forced_ipset_sync() {
 
     if (( $# == 0 )); then
         ipset destroy "$shadow" 2>/dev/null || true
-        if ipset list -n "$name" >/dev/null 2>&1; then
-            if ! ipset flush "$name" 2>/dev/null; then
-                log -l ERROR "Failed to flush ipset $name"
-                return 1
-            fi
+        if ! _vpnonly_forced_ipset_flush_if_exists; then
+            log -l ERROR "Failed to verify or flush ipset $name"
+            return 1
         fi
         return 0
     fi
@@ -1247,8 +1278,10 @@ _vpnonly_first_rule() {
 
 # _vpnonly_layer1_ok - live kernel check (no jq, no config.sh): filter FORWARD pos 1 is
 # -j VPD_VPN_ONLY, filter OUTPUT pos 1 is -j VPD_VPN_ONLY, and VPD_VPN_ONLY chain is non-empty.
+# Populates _VPNONLY_LAST_CHAIN_OUT with the filter VPD_VPN_ONLY listing on success.
 _vpnonly_layer1_ok() {
     local fwd_out out_out chain_out first
+    _VPNONLY_LAST_CHAIN_OUT=""
 
     fwd_out="$(iptables -t filter -S FORWARD 2>/dev/null)" || return 1
     first="$(_vpnonly_first_rule "$fwd_out" FORWARD)" || return 1
@@ -1261,6 +1294,7 @@ _vpnonly_layer1_ok() {
     chain_out="$(iptables -t filter -S "$VPN_ONLY_CHAIN" 2>/dev/null)" || return 1
     _vpnonly_first_rule "$chain_out" "$VPN_ONLY_CHAIN" >/dev/null || return 1
 
+    _VPNONLY_LAST_CHAIN_OUT="$chain_out"
     return 0
 }
 
@@ -1454,25 +1488,23 @@ _vpnonly_preempting_rule() {
     return 1
 }
 
-# _vpnonly_svcroute_stale_prefs <norm_rules> <active_pref> - check all prefs in
-# guard_svcroute_prefs and _guard_record svcroute (when declared) that differ from <active_pref>.
-# Prints space-separated prefs that still hold a live svcroute-shaped rule and returns 0;
-# returns 1 when none linger.
+# _vpnonly_svcroute_stale_prefs <norm_rules> <active_pref> - check all owned prefs recorded in
+# _guard_record svcroute (without mixing in default guard_svcroute_prefs, since config-free callers
+# like status vpn-only and ensure-routes do not know custom pref_base) that differ from
+# <active_pref>. Prints space-separated prefs that still hold a live svcroute-shaped rule and
+# returns 0; returns 1 when none linger.
 _vpnonly_svcroute_stale_prefs() {
     local norm_rules="${1:-}" active_pref="${2:-}"
     [[ -n $norm_rules && -n $active_pref ]] || return 1
 
-    local cur_prefs="" rec_prefs="" cand_prefs="" p seen=" " line stale=""
-    if declare -F guard_svcroute_prefs >/dev/null 2>&1; then
-        cur_prefs="$(guard_svcroute_prefs 2>/dev/null || true)"
-    fi
+    local rec_prefs="" p seen=" " line stale=""
     if declare -F _guard_record >/dev/null 2>&1; then
         rec_prefs="$(_guard_record svcroute 2>/dev/null || true)"
     fi
-    cand_prefs="$cur_prefs $rec_prefs"
+    [[ -n $rec_prefs ]] || return 1
 
     local -a prefs_arr=()
-    read -ra prefs_arr <<< "$cand_prefs" || true
+    read -ra prefs_arr <<< "$rec_prefs" || true
     for p in ${prefs_arr[@]+"${prefs_arr[@]}"}; do
         [[ $p =~ ^[0-9]+$ ]] || continue
         [[ $p != "$active_pref" ]] || continue
@@ -1594,8 +1626,8 @@ _vpnonly_collect_route_statuses() {
         [[ -n $xray_missing_chain ]] || xray_missing_chain="$xray_chain"
 
         local fallback_pref="" _p1=""
-        if declare -F guard_svcroute_prefs >/dev/null 2>&1; then
-            read -r fallback_pref _p1 <<< "$(guard_svcroute_prefs 2>/dev/null || true)" || true
+        if declare -F _guard_record >/dev/null 2>&1; then
+            read -r fallback_pref _p1 <<< "$(_guard_record svcroute 2>/dev/null || true)" || true
         fi
 
         local tok svc tunnel iface svc_rec_tun svc_table svc_table_label svc_tun_mismatch svc_no_table
@@ -1987,12 +2019,11 @@ vpnonly_stop() {
 
     # Flush (NEVER destroy!) VPD_VPN_ONLY_FORCED first so Xray clients immediately resume proxying
     # via Xray without a WAN leak window, while keeping fwsnap's mangle snapshot restorable.
-    # If flushing fails, abort BEFORE removing any protection layer or snapshot.
-    if ipset list -n "$VPN_ONLY_FORCED_IPSET" >/dev/null 2>&1; then
-        if ! ipset flush "$VPN_ONLY_FORCED_IPSET" 2>/dev/null; then
-            log -l ERROR "Failed to flush ipset $VPN_ONLY_FORCED_IPSET; keeping VPN-only protection intact to prevent WAN leak"
-            return 1
-        fi
+    # Verify existence via `ipset list -n` (all sets) so an ipset/kernel error is never mistaken
+    # for an absent set; abort BEFORE removing any protection layer or snapshot on failure.
+    if ! _vpnonly_forced_ipset_flush_if_exists; then
+        log -l ERROR "Failed to verify or flush ipset $VPN_ONLY_FORCED_IPSET; keeping VPN-only protection intact to prevent WAN leak"
+        return 1
     fi
     ipset destroy "${VPN_ONLY_FORCED_IPSET}_NEW" 2>/dev/null || true
 
@@ -2084,13 +2115,13 @@ vpnonly_apply() {
     allowed_ifaces="$(_vpnonly_allowed_ifaces)"
 
     # Resolve target interfaces for forced-routed services strictly via vpd_* layer.
-    local -a route_ifaces_arr=() err_msgs=()
+    local -a route_ifaces_arr=() err_msgs=() forced_filter_arr=()
     local forced_rules=""
     [[ -z $_VPNONLY_RES_WARN ]] || err_msgs+=("$_VPNONLY_RES_WARN")
 
     if (( ${#_VPNONLY_RES_ROUTES[@]} > 0 )); then
         local if_raw vpd_raw tid if_set=" " vpd_set=" " has_fw_tunnels=0
-        local lan_raw lan_list wan_if
+        local lan_raw lan_list wan_if fw_vpn_patterns
         if_raw="$(iftunnel_list 2>/dev/null || true)"
         while IFS= read -r tid; do
             [[ -n $tid ]] || continue
@@ -2109,12 +2140,13 @@ vpnonly_apply() {
         lan_raw="$(platform_lan_ifaces 2>/dev/null || true)"
         lan_list=" ${lan_raw//$'\n'/ } "
         wan_if="$(platform_wan_if 2>/dev/null || true)"
+        fw_vpn_patterns="$(platform_vpn_iface_patterns 2>/dev/null || true)"
 
         local entry svc tunnel iface f_svc _f_tun f_cidr
         for entry in "${_VPNONLY_RES_ROUTES[@]}"; do
             svc="${entry%%=*}"
             tunnel="${entry#*=}"
-            if _vpnonly_resolve_target_iface "$svc" "$tunnel" "$vpd_set" "$has_fw_tunnels" "$lan_list" "$wan_if"; then
+            if _vpnonly_resolve_target_iface "$svc" "$tunnel" "$vpd_set" "$has_fw_tunnels" "$lan_list" "$wan_if" "$fw_vpn_patterns"; then
                 iface="$_VPNONLY_RESOLVED_IFACE"
             else
                 iface=""
@@ -2128,30 +2160,21 @@ vpnonly_apply() {
             read -r f_svc _f_tun f_cidr <<< "$entry"
             iface="$(_vpnonly_kv_get "$route_ifaces_lookup" "$f_svc" || true)"
             forced_rules+="${f_cidr}=${iface}"$'\n'
+            forced_filter_arr+=("${f_cidr}=${iface}")
         done
     fi
 
     local has_block_only=0
     (( ${#_VPNONLY_RES_BLOCK_ONLY[@]} > 0 )) && has_block_only=1
 
-    # Layer 1: VPD_VPN_ONLY ipset + VPD_VPN_ONLY_FORCED ipset + strict filter chain atomic swap.
+    # Layer 1: VPD_VPN_ONLY ipset + strict filter chain atomic swap FIRST, and publish/flush
+    # VPD_VPN_ONLY_FORCED only after the strict filter is in place so off -> tunnel never exposes
+    # Xray clients to WAN between Rule 4b bypass and filter installation.
     # On runtime failure, still sync Layer 2 and record error in state file.
     local l1_ok=1 forced_ipset_ok=1
     if ! _vpnonly_ipset_sync "${_VPNONLY_RES_ALL_CIDRS[@]}"; then
         l1_ok=0
         err_msgs=("Failed to sync ipset $VPN_ONLY_IPSET" ${err_msgs[@]+"${err_msgs[@]}"})
-    fi
-
-    if (( ${#_VPNONLY_RES_FORCED_CIDRS[@]} > 0 )); then
-        if ! _vpnonly_forced_ipset_sync "${_VPNONLY_RES_FORCED_CIDRS[@]}"; then
-            forced_ipset_ok=0
-            err_msgs=("Failed to sync ipset $VPN_ONLY_FORCED_IPSET" ${err_msgs[@]+"${err_msgs[@]}"})
-        fi
-    else
-        if ! _vpnonly_forced_ipset_sync; then
-            forced_ipset_ok=0
-            err_msgs=("Failed to flush ipset $VPN_ONLY_FORCED_IPSET" ${err_msgs[@]+"${err_msgs[@]}"})
-        fi
     fi
 
     if (( l1_ok == 1 )); then
@@ -2161,10 +2184,24 @@ vpnonly_apply() {
         fi
     fi
 
-    # When no forced routes remain and Layer 1 switched cleanly to block-only, immediately clear
-    # any live svcroute ip rules/records so they cannot linger if tunnel_apply later aborts.
+    if (( l1_ok == 1 )); then
+        if (( ${#_VPNONLY_RES_FORCED_CIDRS[@]} > 0 )); then
+            if ! _vpnonly_forced_ipset_sync "${_VPNONLY_RES_FORCED_CIDRS[@]}"; then
+                forced_ipset_ok=0
+                err_msgs=("Failed to sync ipset $VPN_ONLY_FORCED_IPSET" ${err_msgs[@]+"${err_msgs[@]}"})
+            fi
+        else
+            if ! _vpnonly_forced_ipset_sync; then
+                forced_ipset_ok=0
+                err_msgs=("Failed to flush ipset $VPN_ONLY_FORCED_IPSET" ${err_msgs[@]+"${err_msgs[@]}"})
+            fi
+        fi
+    fi
+
+    # When no forced routes remain and Layer 1 + forced-ipset flush succeeded cleanly, immediately
+    # clear any live svcroute ip rules/records so they cannot linger if tunnel_apply later aborts.
     local svcroute_clear_ok=1
-    if (( ${#_VPNONLY_RES_FORCED_CIDRS[@]} == 0 && l1_ok == 1 )); then
+    if (( ${#_VPNONLY_RES_FORCED_CIDRS[@]} == 0 && l1_ok == 1 && forced_ipset_ok == 1 )); then
         local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
         if [[ -e $gdir/svcroute || -e $gdir/svcroute.lines || -e $gdir/svcroute.tables ]] &&
            declare -F guard_clear_svcroute >/dev/null 2>&1; then
@@ -2185,10 +2222,11 @@ vpnonly_apply() {
         sep="; "
     done
 
-    local routes_str="" route_ifaces_str="" forced_cidrs_str=""
+    local routes_str="" route_ifaces_str="" forced_cidrs_str="" forced_filter_str=""
     (( ${#_VPNONLY_RES_ROUTES[@]} > 0 )) && routes_str="${_VPNONLY_RES_ROUTES[*]}"
     (( ${#route_ifaces_arr[@]} > 0 )) && route_ifaces_str="${route_ifaces_arr[*]}"
     (( ${#_VPNONLY_RES_FORCED_CIDRS[@]} > 0 )) && forced_cidrs_str="${_VPNONLY_RES_FORCED_CIDRS[*]}"
+    (( ${#forced_filter_arr[@]} > 0 )) && forced_filter_str="${forced_filter_arr[*]}"
 
     _vpnonly_state_write \
         "${_VPNONLY_RES_SERVICES[*]}" \
@@ -2201,7 +2239,8 @@ vpnonly_apply() {
         "$_VPNONLY_L2_CIDRS" \
         "$last_err" \
         "$route_max" \
-        "$xray_chain_val" || true
+        "$xray_chain_val" \
+        "$forced_filter_str" || true
 
     local -a l2_arr=()
     [[ -z $_VPNONLY_L2_CIDRS ]] || read -ra l2_arr <<< "$_VPNONLY_L2_CIDRS" || true
@@ -2216,23 +2255,159 @@ vpnonly_apply() {
 }
 
 # -------------------------------------------------------------------------------------------------
+# vpnonly_filter_ifaces_stale - check whether forced-route egress interfaces changed since apply
+# -------------------------------------------------------------------------------------------------
+# Runs in a subshell with fresh iftunnel_init / vpd_tunnels / vpd_tunnel_iface so full apply and
+# update can keep the early fail-closed filter ahead of _ipset_boot_wait and then refresh VPD_VPN_ONLY
+# once interfaces finish coming up by the end of tunnel_apply. Returns 0 if any service's resolved
+# egress interface differs from ROUTE_IFACES in vpn_only.state; returns 1 when up-to-date or inactive.
+# -------------------------------------------------------------------------------------------------
+vpnonly_filter_ifaces_stale() {
+    vpnonly_active || return 1
+    local routes_str ifaces_str
+    routes_str="$(_vpnonly_state_get ROUTES || true)"
+    [[ -n $routes_str ]] || return 1
+    ifaces_str="$(_vpnonly_state_get ROUTE_IFACES || true)"
+
+    (
+        _iftunnel_checked_once=0
+        iftunnel_init
+        local if_raw vpd_raw tid if_set=" " vpd_set=" " has_fw_tunnels=0
+        local lan_raw lan_list wan_if fw_vpn_patterns
+        if_raw="$(iftunnel_list 2>/dev/null || true)"
+        while IFS= read -r tid; do
+            [[ -n $tid ]] || continue
+            if_set+="$tid "
+        done <<< "$if_raw"
+
+        vpd_raw="$(vpd_tunnels 2>/dev/null || true)"
+        while IFS= read -r tid; do
+            [[ -n $tid ]] || continue
+            vpd_set+="$tid "
+            if [[ $tid != main && $if_set != *" $tid "* ]]; then
+                has_fw_tunnels=1
+            fi
+        done <<< "$vpd_raw"
+
+        lan_raw="$(platform_lan_ifaces 2>/dev/null || true)"
+        lan_list=" ${lan_raw//$'\n'/ } "
+        wan_if="$(platform_wan_if 2>/dev/null || true)"
+        fw_vpn_patterns="$(platform_vpn_iface_patterns 2>/dev/null || true)"
+
+        local -a route_toks=()
+        local tok svc tunnel rec_iface cur_iface
+        read -ra route_toks <<< "$routes_str" || true
+        for tok in ${route_toks[@]+"${route_toks[@]}"}; do
+            [[ $tok == *=* ]] || continue
+            svc="${tok%%=*}"
+            tunnel="${tok#*=}"
+            rec_iface="$(_vpnonly_kv_get "$ifaces_str" "$svc" || true)"
+            if _vpnonly_resolve_target_iface "$svc" "$tunnel" "$vpd_set" "$has_fw_tunnels" "$lan_list" "$wan_if" "$fw_vpn_patterns" 1; then
+                cur_iface="$_VPNONLY_RESOLVED_IFACE"
+            else
+                cur_iface=""
+            fi
+            if [[ $cur_iface != "$rec_iface" ]]; then
+                exit 0
+            fi
+        done
+        exit 1
+    )
+}
+
+# -------------------------------------------------------------------------------------------------
+# _vpnonly_forced_filter_needs_repair <chain_out> - config-independent check for strict per-CIDR
+# rules inside filter VPD_VPN_ONLY (no jq when FORCED_FILTER is recorded in vpn_only.state).
+# Returns 0 (needs repair) if any forced CIDR's strict allow+deny (or fail-closed deny-only) rule
+# is missing or displaced behind a broad -o ... -j RETURN rule; returns 1 when healthy.
+# -------------------------------------------------------------------------------------------------
+_vpnonly_forced_filter_needs_repair() {
+    local chain_out="${1:-}" forced_filter forced_cidrs routes_str ifaces_str tok cidr iface
+    local -a toks=() route_toks=() cidrs_arr=()
+
+    forced_filter="$(_vpnonly_state_get FORCED_FILTER || true)"
+    if [[ -n $forced_filter ]]; then
+        read -ra toks <<< "$forced_filter" || true
+        for tok in ${toks[@]+"${toks[@]}"}; do
+            [[ $tok == *=* ]] || continue
+            cidr="${tok%%=*}"
+            iface="${tok#*=}"
+            if [[ -n $iface ]]; then
+                _vpnonly_filter_route_ok "$chain_out" "$iface" "$cidr" || return 0
+            else
+                _vpnonly_filter_route_deny_ok "$chain_out" "$cidr" || return 0
+            fi
+        done
+        return 1
+    fi
+
+    routes_str="$(_vpnonly_state_get ROUTES || true)"
+    forced_cidrs="$(_vpnonly_state_get FORCED_CIDRS || true)"
+    [[ -n $routes_str && -n $forced_cidrs ]] || return 1
+    ifaces_str="$(_vpnonly_state_get ROUTE_IFACES || true)"
+    read -ra route_toks <<< "$routes_str" || true
+    if (( ${#route_toks[@]} == 1 )); then
+        local svc="${route_toks[0]%%=*}"
+        iface="$(_vpnonly_kv_get "$ifaces_str" "$svc" || true)"
+        read -ra cidrs_arr <<< "$forced_cidrs" || true
+        if [[ -n $iface ]]; then
+            _vpnonly_filter_route_ok "$chain_out" "$iface" "${cidrs_arr[@]}" || return 0
+        else
+            _vpnonly_filter_route_deny_ok "$chain_out" "${cidrs_arr[@]}" || return 0
+        fi
+        return 1
+    fi
+
+    local svc cat_cidrs claimed=" "
+    for tok in ${route_toks[@]+"${route_toks[@]}"}; do
+        [[ $tok == *=* ]] || continue
+        svc="${tok%%=*}"
+        iface="$(_vpnonly_kv_get "$ifaces_str" "$svc" || true)"
+        cidrs_arr=()
+        if cat_cidrs="$(_vpnonly_catalog_cidrs "$svc" 2>/dev/null)"; then
+            while IFS= read -r cidr; do
+                [[ -n $cidr ]] || continue
+                [[ $claimed != *" $cidr "* ]] || continue
+                claimed+="$cidr "
+                cidrs_arr+=("$cidr")
+            done <<< "$cat_cidrs"
+        fi
+        (( ${#cidrs_arr[@]} > 0 )) || continue
+        if [[ -n $iface ]]; then
+            _vpnonly_filter_route_ok "$chain_out" "$iface" "${cidrs_arr[@]}" || return 0
+        else
+            _vpnonly_filter_route_deny_ok "$chain_out" "${cidrs_arr[@]}" || return 0
+        fi
+    done
+    return 1
+}
+
+# -------------------------------------------------------------------------------------------------
 # _vpnonly_forced_bypass_needs_repair - config-independent check for VPD_VPN_ONLY_FORCED + Rule 4b
 # -------------------------------------------------------------------------------------------------
-# Returns 0 (needs repair) when vpn_only.state records non-empty FORCED_CIDRS and either:
-#   1. any CIDR in FORCED_CIDRS is missing from VPD_VPN_ONLY_FORCED, OR
-#   2. any live mangle Xray chain (XRAY_CHAIN or PREROUTING-referenced XRAY_CHAIN_NEW) is missing
-#      Rule 4b before -j TPROXY.
-# Returns 1 when healthy or when no forced CIDRs are recorded.
+# Returns 0 (needs repair) when:
+#   - FORCED_CIDRS is empty (block mode) yet VPD_VPN_ONLY_FORCED still contains members (e.g. a
+#     prior tunnel -> block ipset flush failed) or `ipset list -n` fails, OR
+#   - FORCED_CIDRS is non-empty and VPD_VPN_ONLY_FORCED members do not match FORCED_CIDRS exactly
+#     (missing or extra members), OR any live mangle Xray chain (XRAY_CHAIN or PREROUTING-referenced
+#     XRAY_CHAIN_NEW) is missing Rule 4b before -j TPROXY.
+# Returns 1 when healthy.
 # Always-on: intentionally does NOT check VPD_STOPPED_FILE or TUN_DIR_STOPPED_FILE because
 # VPD_VPN_ONLY_FORCED (and Rule 4b whenever Xray stays running, e.g. after stop tunnel) must stay
 # intact to keep forced services fail-closed against Xray proxying.
 # -------------------------------------------------------------------------------------------------
 _vpnonly_forced_bypass_needs_repair() {
-    local forced_cidrs
+    local forced_cidrs sets members_raw members_set=" " expected_set=" " m cidr norm
     forced_cidrs="$(_vpnonly_state_get FORCED_CIDRS || true)"
-    [[ -n $forced_cidrs ]] || return 1
+    if [[ -z $forced_cidrs ]]; then
+        sets="$(ipset list -n 2>/dev/null)" || return 0
+        if [[ $'\n'$sets$'\n' == *$'\n'"$VPN_ONLY_FORCED_IPSET"$'\n'* ]]; then
+            members_raw="$(_vpnonly_ipset_members "$VPN_ONLY_FORCED_IPSET" 2>/dev/null)" || return 0
+            [[ -z $members_raw ]] || return 0
+        fi
+        return 1
+    fi
 
-    local members_raw members_set=" " m cidr norm
     members_raw="$(_vpnonly_ipset_members "$VPN_ONLY_FORCED_IPSET" 2>/dev/null)" || return 0
     while IFS= read -r m; do
         [[ -n $m ]] || continue
@@ -2244,10 +2419,17 @@ _vpnonly_forced_bypass_needs_repair() {
     for cidr in ${expected[@]+"${expected[@]}"}; do
         [[ -n $cidr ]] || continue
         norm="${cidr%/32}"
+        expected_set+="$norm "
         if [[ $members_set != *" $norm "* ]]; then
             return 0
         fi
     done
+    while IFS= read -r m; do
+        [[ -n $m ]] || continue
+        if [[ $expected_set != *" $m "* ]]; then
+            return 0
+        fi
+    done <<< "$members_raw"
 
     local xray_chain="${XRAY_CHAIN:-$(_vpnonly_state_get XRAY_CHAIN 2>/dev/null || true)}"
     local xray_chains_raw="" xc
@@ -2269,10 +2451,12 @@ _vpnonly_forced_bypass_needs_repair() {
 # vpnonly_needs_repair - fast drift check (no jq, no config.sh) for cmd_ensure_routes
 # -------------------------------------------------------------------------------------------------
 # Returns 0 (needs repair) if VPN_ONLY_STATE_FILE is active AND any always-on protection drifted:
-#   - Layer 1 (LAYER1_OK=0, FORWARD pos 1, OUTPUT pos 1, non-empty VPD_VPN_ONLY),
+#   - Layer 1 (LAYER1_OK=0, FORWARD pos 1, OUTPUT pos 1, non-empty VPD_VPN_ONLY, strict per-CIDR
+#     allow/deny filter rules matching FORCED_FILTER),
 #   - Layer 2 (any recorded proto 199 route missing when LAYER2_ACTIVE=1),
-#   - Forced-service Xray bypass (VPD_VPN_ONLY_FORCED missing members or active Xray chain missing
-#     Rule 4b before -j TPROXY, including while TUN_DIR_STOPPED_FILE or VPD_STOPPED_FILE is set), OR
+#   - Forced-service Xray bypass (VPD_VPN_ONLY_FORCED non-empty in block mode, missing/extra members
+#     in tunnel mode, or active Xray chain missing Rule 4b before -j TPROXY, including while
+#     TUN_DIR_STOPPED_FILE or VPD_STOPPED_FILE is set), OR
 #   - Uncleaned svcroute records lingering after switching to block-only (FORCED_CIDRS empty).
 # Returns 1 when healthy or inactive.
 # -------------------------------------------------------------------------------------------------
@@ -2284,6 +2468,10 @@ vpnonly_needs_repair() {
     fi
 
     if ! _vpnonly_layer1_ok; then
+        return 0
+    fi
+
+    if _vpnonly_forced_filter_needs_repair "$_VPNONLY_LAST_CHAIN_OUT"; then
         return 0
     fi
 
@@ -2364,9 +2552,10 @@ vpnonly_routes_needs_repair() {
     if ! [[ -f $tables_file && ! -L $tables_file && -O $tables_file && -s $tables_file ]]; then
         return 0
     fi
-    local routes_str tables_content tok svc tun rec_tun _rec_tbl r_svc _r_rest
+    local routes_str route_ifaces_str tables_content tok svc tun rec_tun rec_tbl rec_iface r_svc _r_rest
     local -a route_toks=()
     routes_str="$(_vpnonly_state_get ROUTES || true)"
+    route_ifaces_str="$(_vpnonly_state_get ROUTE_IFACES || true)"
     tables_content="$(cat "$tables_file" 2>/dev/null || true)"
     [[ -n $routes_str && -n $tables_content ]] || return 0
     read -ra route_toks <<< "$routes_str" || true
@@ -2374,11 +2563,20 @@ vpnonly_routes_needs_repair() {
         [[ $tok == *=* ]] || continue
         svc="${tok%%=*}"
         tun="${tok#*=}"
-        read -r rec_tun _rec_tbl <<< "$(_vpnonly_svcroute_table_for "$tables_content" "$svc")"
+        read -r rec_tun rec_tbl <<< "$(_vpnonly_svcroute_table_for "$tables_content" "$svc")"
         if [[ -z $tun ]]; then
-            [[ ( $rec_tun == "?" || $rec_tun == "-" ) && $_rec_tbl == "-" ]] || return 0
+            [[ ( $rec_tun == "?" || $rec_tun == "-" ) && $rec_tbl == "-" ]] || return 0
         elif [[ $rec_tun != "$tun" ]]; then
             return 0
+        fi
+        # If the tunnel's routing table already carries a default route, verify that ROUTE_IFACES
+        # matches its egress dev (catches early boot applies that recorded an empty iface before
+        # the tunnel interface finished coming up).
+        if [[ -n $rec_tbl && $rec_tbl != "-" ]] && _vpnonly_table_has_default "$rec_tbl"; then
+            rec_iface="$(_vpnonly_kv_get "$route_ifaces_str" "$svc" || true)"
+            if [[ -z $rec_iface ]] || ! _vpnonly_table_has_default "$rec_tbl" "$rec_iface"; then
+                return 0
+            fi
         fi
     done
     while read -r r_svc _r_rest; do

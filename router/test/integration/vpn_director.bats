@@ -3593,21 +3593,21 @@ EOF
     assert_output "755"
     rm -rf "$tmp_sub"
 
-    # 2. 1-level path directly under /tmp (/tmp/...) refuses cleanly without crashing or chmodding /tmp.
+    # 2. 1-level path directly under /tmp (/tmp/...) refuses cleanly, exits 1, and does not stop routes or chmod /tmp.
     local one_level="/tmp/bats_test_1level_tun_stopped_$$"
     rm -f "$one_level"
     PATH="$BATS_TEST_TMPDIR/chmod_spy:$PATH" TUN_DIR_STOPPED_FILE="$one_level" run_cli stop tunnel
-    assert_success
+    assert_failure 1
     refute_output --partial "UNEXPECTED_CHMOD_ON_ROOT_OR_TMP"
     assert_output --partial "Refusing to write tunnel stopped marker in untrusted directory '/tmp'"
     [ ! -e "$one_level" ]
 
-    # 3. Symlinked parent directory must be refused by OwnedDir vetting (never creates target).
+    # 3. Symlinked parent directory must be refused by OwnedDir vetting, exit 1, and never create target.
     local real_target="$BATS_TEST_TMPDIR/real_target"
     mkdir -p "$real_target"
     ln -s "$real_target" "$BATS_TEST_TMPDIR/sym_parent"
     TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/sym_parent/sub/stopped" run_cli stop tunnel
-    assert_success
+    assert_failure 1
     assert_output --partial "Refusing to write tunnel stopped marker in untrusted directory"
     [ ! -e "$real_target/sub/stopped" ]
 
@@ -4001,4 +4001,96 @@ EOF
     run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
     assert_success
     echo "$output" | jq -e '.stopped == true and .routes.anthropic.tunnel == "ovpnc2" and .routes.anthropic.state == "active"' >/dev/null
+}
+
+@test "vpn-director: full apply keeps early fail-closed filter before boot wait and refreshes strict egress iface once ready" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    local boot_done="$BATS_TEST_TMPDIR/boot_wait_done"
+    local early_rules="$BATS_TEST_TMPDIR/early_vpd_vpn_only.txt"
+    run bash -c '
+        script=$1
+        boot_done=$2
+        early_rules=$3
+        source "$script" --source-only apply
+        _load_modules
+        acquire_lock() { :; }
+        eval "_orig_vpd_tunnel_iface() $(declare -f vpd_tunnel_iface | tail -n +2)"
+        vpd_tunnel_iface() {
+            if [[ ! -f $boot_done ]]; then
+                return 1
+            fi
+            _orig_vpd_tunnel_iface "$@"
+        }
+        _ipset_boot_wait() {
+            iptables -t filter -S VPD_VPN_ONLY > "$early_rules"
+            : > "$boot_done"
+        }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh" "$boot_done" "$early_rules"
+    assert_success
+
+    # Before boot wait: fail-closed REJECT rule was in place with NO -o tun11 -j RETURN.
+    run cat "$early_rules"
+    assert_line --partial "-A VPD_VPN_ONLY -d 153.61.0.0/16 -j REJECT"
+    refute_line --partial "-o tun11 -j RETURN"
+
+    # After full apply completed: filter, state, and status MUST reflect tun11 and active!
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN"
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.iface == "tun11" and .routes.anthropic.state == "active" and .routes.anthropic.route_ok == true' >/dev/null
+}
+
+@test "vpn-director: ensure-routes restores deleted strict per-CIDR allow rule in VPD_VPN_ONLY" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN"
+
+    # Delete strict allow rule while keeping VPD_VPN_ONLY chain non-empty and FORWARD/OUTPUT #1 jumps intact.
+    iptables -t filter -D VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "degraded"' >/dev/null
+
+    run_cli ensure-routes
+    assert_success
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN"
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "active"' >/dev/null
+}
+
+@test "vpn-director: stop tunnel refuses to tear down routes when marker cannot be written (including write error)" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+
+    # 1. Symlinked marker target -> exit 1 and keep routes/svcroute intact.
+    mkdir -p "$BATS_TEST_TMPDIR/td"
+    ln -s "$BATS_TEST_TMPDIR/sym_target" "$BATS_TEST_TMPDIR/td/stopped"
+    TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/td/stopped" run_cli stop tunnel
+    assert_failure 1
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+    rm -f "$BATS_TEST_TMPDIR/td/stopped"
+
+    # 2. Directory at marker path (causes printf redirection failure inside _write_safe_marker) -> exit 1 and keep routes.
+    mkdir -p "$BATS_TEST_TMPDIR/td/stopped_is_dir"
+    TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/td/stopped_is_dir" run_cli stop tunnel
+    assert_failure 1
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+    rmdir "$BATS_TEST_TMPDIR/td/stopped_is_dir"
 }

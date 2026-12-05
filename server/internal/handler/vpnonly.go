@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -11,7 +13,28 @@ import (
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
 )
 
-const telegramCallbackLimit = 64
+const (
+	telegramCallbackLimit   = 64
+	vpnOnlyRestoreTokenSize = 16
+)
+
+func vpnOnlyRestoreToken(tunnel string) string {
+	sum := sha256.Sum256([]byte(tunnel))
+	return hex.EncodeToString(sum[:vpnOnlyRestoreTokenSize/2])
+}
+
+func isValidRestoreToken(token string) bool {
+	if len(token) != vpnOnlyRestoreTokenSize {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
 
 // VPNOnlyHandler handles /vpnonly and its vpnonly:* inline callbacks.
 type VPNOnlyHandler struct {
@@ -209,15 +232,16 @@ func (h *VPNOnlyHandler) HandleCallback(cb *tgbotapi.CallbackQuery) {
 		h.handleReapply(chatID, msgID, spec)
 
 	case strings.HasPrefix(action, "restore:"):
-		id := strings.TrimPrefix(action, "restore:")
-		if id == "" || strings.Contains(id, ":") {
+		rest := strings.TrimPrefix(action, "restore:")
+		id, expectedToken, ok := strings.Cut(rest, ":")
+		if !ok || id == "" || !isValidRestoreToken(expectedToken) {
 			return
 		}
 		spec, known := vpnconfig.FindVPNOnlyService(id)
 		if !known {
 			return
 		}
-		h.handleRestoreTunnel(chatID, msgID, spec)
+		h.handleRestoreTunnel(chatID, msgID, spec, expectedToken)
 
 	case strings.HasPrefix(action, "tun:"):
 		rest := strings.TrimPrefix(action, "tun:")
@@ -370,7 +394,7 @@ func (h *VPNOnlyHandler) handleReapply(chatID int64, msgID int, spec vpnconfig.V
 	h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 }
 
-func (h *VPNOnlyHandler) handleRestoreTunnel(chatID int64, msgID int, spec vpnconfig.VPNOnlyServiceSpec) {
+func (h *VPNOnlyHandler) handleRestoreTunnel(chatID int64, msgID int, spec vpnconfig.VPNOnlyServiceSpec, expectedToken string) {
 	var status vpnconfig.VPNOnlyRuntimeStatus
 	var statusErr error
 	if h.deps.VPN == nil {
@@ -397,6 +421,16 @@ func (h *VPNOnlyHandler) handleRestoreTunnel(chatID int64, msgID int, spec vpnco
 			return
 		}
 		text, kb := h.buildView(cfg, false, "No valid active forced tunnel to restore.")
+		h.deps.Sender.EditMessage(chatID, msgID, text, kb)
+		return
+	}
+	if vpnOnlyRestoreToken(rt.Tunnel) != expectedToken {
+		cfg, err := h.deps.Config.LoadVPNConfig()
+		if err != nil {
+			h.deps.Sender.EditMessage(chatID, msgID, telegram.EscapeMarkdownV2(fmt.Sprintf("Config load error: %v", err)), noButtons())
+			return
+		}
+		text, kb := h.buildView(cfg, false, fmt.Sprintf("Active forced tunnel changed to %s; please choose again.", rt.Tunnel))
 		h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 		return
 	}
@@ -490,7 +524,10 @@ func (h *VPNOnlyHandler) buildView(cfg *vpnconfig.VPNDirectorConfig, reconnectHi
 		if runtimeKnown && view.Mode == vpnconfig.VPNOnlyModeBlock && view.RuntimeMode == vpnconfig.VPNOnlyModeTunnel {
 			kb.Row()
 			if vpnconfig.ValidateVPNOnlyTunnel(view.RuntimeTunnel) == nil {
-				kb.Button("🔁 Restore via "+view.RuntimeTunnel, fmt.Sprintf("vpnonly:restore:%s", spec.ID))
+				restoreData := fmt.Sprintf("vpnonly:restore:%s:%s", spec.ID, vpnOnlyRestoreToken(view.RuntimeTunnel))
+				if len(restoreData) <= telegramCallbackLimit {
+					kb.Button("🔁 Restore via "+view.RuntimeTunnel, restoreData)
+				}
 			}
 			kb.Button("🛡 Switch to block", fmt.Sprintf("vpnonly:block:%s", spec.ID))
 			kb.Row()

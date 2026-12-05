@@ -268,7 +268,10 @@ _write_safe_marker() {
         log -l WARN "Refusing to write $label through symlink '$path'"
         return 1
     fi
-    printf '1\n' > "$path"
+    if ! printf '1\n' > "$path" 2>/dev/null; then
+        log -l ERROR "Failed to write $label '$path'"
+        return 1
+    fi
     return 0
 }
 
@@ -437,6 +440,15 @@ _apply_vpnonly_soft() {
     fi
     if _vpnonly_state_active; then
         _routes_cron_sync
+    fi
+}
+
+# _reconcile_vpnonly_after_routing - re-check forced-route egress interfaces after boot wait and
+# tunnel_apply so an early fail-closed filter (when a tunnel interface was not yet addressed before
+# _ipset_boot_wait) upgrades to strict -o <iface> -j RETURN once the interface is ready.
+_reconcile_vpnonly_after_routing() {
+    if [[ ${_VPNONLY_APPLY_FAILED:-0} -eq 1 ]] || vpnonly_filter_ifaces_stale; then
+        _apply_vpnonly_soft
     fi
 }
 
@@ -681,7 +693,8 @@ cmd_apply() {
         local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
         # Capture BEFORE vpnonly_apply: explicit disable runs vpnonly_stop and removes both.
         if [[ -f $gdir/svcroute || -f $gdir/svcroute.lines || -f $gdir/svcroute.tables ]] ||
-           [[ -n $(_vpnonly_state_get FORCED_CIDRS 2>/dev/null || true) ]]; then
+           [[ -n $(_vpnonly_state_get FORCED_CIDRS 2>/dev/null || true) ]] ||
+           [[ -n $(_vpnonly_ipset_members "$VPN_ONLY_FORCED_IPSET" 2>/dev/null || true) ]]; then
             had_forced_routes=1
         fi
 
@@ -871,11 +884,14 @@ cmd_apply() {
                     _apply_all_routing
                 fi
             fi
+            _reconcile_vpnonly_after_routing
             _routes_cron_sync
             FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
             ;;
         tunnel)
+            local vpnonly_relevant=0 started_marker_ok=1
             if vpnonly_active || [[ -n ${VPN_ONLY_SERVICES:-} || -n ${VPN_ONLY_ROUTES:-} ]]; then
+                vpnonly_relevant=1
                 _apply_vpnonly_soft
             fi
             required_ipsets=$(tunnel_get_required_ipsets)
@@ -888,13 +904,19 @@ cmd_apply() {
             # record that Tunnel Director itself is explicitly running so "apply vpn-only", status,
             # and ensure-routes reconcile svcroute without clearing watchd's stopped marker.
             if [[ -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
-                _write_safe_marker "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}" "tunnel started marker" || true
+                if ! _write_safe_marker "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}" "tunnel started marker"; then
+                    started_marker_ok=0
+                fi
+            fi
+            if [[ $vpnonly_relevant -eq 1 ]]; then
+                _reconcile_vpnonly_after_routing
             fi
             # With the anchor in place, the pairs follow the clients and the records the rules;
             # without it nothing goes in (guard_fuse_settle).
             guard_fuse_settle tunnel
             _routes_cron_sync
             FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
+            [[ $started_marker_ok -eq 1 ]] || return 1
             ;;
         xray|tproxy)
             required_ipsets=$(tproxy_get_required_ipsets)
@@ -956,8 +978,11 @@ cmd_stop() {
             rm -f "$tun_stopped" "$tun_started"
             ;;
         tunnel)
+            if ! _write_safe_marker "$tun_stopped" "tunnel stopped marker"; then
+                log -l ERROR "Cannot write $tun_stopped; Tunnel Director not stopped"
+                return 1
+            fi
             rm -f "$tun_started"
-            _write_safe_marker "$tun_stopped" "tunnel stopped marker" || true
             ;;
     esac
     # Then the snapshot of the rules goes, whichever component stops, before any teardown: the
@@ -968,6 +993,7 @@ cmd_stop() {
     # rebuild after it brings the other component's chain back at once, where its clients would sit
     # on their guards until the hook's apply. An unknown component stops nothing and keeps the
     # snapshot.
+    local stop_rc=0
     case "$COMPONENT" in
         ""|all)
             fwsnap_remove
@@ -975,15 +1001,17 @@ cmd_stop() {
             # whose anchor went first would refuse its client for the rest of the teardown.
             guard_fuse_clear
             tproxy_stop
-            tunnel_stop
+            tunnel_stop || stop_rc=$?
             if vpnonly_active; then
                 log "VPN-only direct block remains active (use 'vpn-director.sh stop vpn-only' to disable it)"
             fi
+            return "$stop_rc"
             ;;
         tunnel)
             fwsnap_remove
-            tunnel_stop
+            tunnel_stop || stop_rc=$?
             FWSNAP_SKIP_FILTER=1 fwsnap_save
+            return "$stop_rc"
             ;;
         xray|tproxy)
             fwsnap_remove
@@ -1123,6 +1151,7 @@ cmd_update() {
     # Make before break, for the reason spelled out in cmd_apply, the fuse's commit, and the
     # snapshot of the rules last, as there.
     _apply_all_routing
+    _reconcile_vpnonly_after_routing
     _routes_cron_sync
     FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
 

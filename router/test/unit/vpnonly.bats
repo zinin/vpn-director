@@ -3363,11 +3363,16 @@ EOF
     run vpnonly_apply
     assert_success
 
-    # Simulate failed filter swap during block -> tunnel: state has forced route ovpnc1 (tun11) and
-    # VPD_VPN_ONLY_FORCED is populated, but VPD_VPN_ONLY still holds the old block-only chain.
+    # Simulate failed filter swap during block -> tunnel: state records forced route ovpnc1 (tun11),
+    # while VPD_VPN_ONLY still holds the old block-only chain (and VPD_VPN_ONLY_FORCED was not published).
     VPN_ONLY_ROUTES="anthropic=ovpnc1"
     run eval '_vpnonly_swap_chain() { return 1; }; vpnonly_apply'
     assert_failure 1
+    # Populate VPD_VPN_ONLY_FORCED manually so bypass_ok is true and strict filter check alone drives degraded.
+    ipset create -exist VPD_VPN_ONLY_FORCED hash:net family inet
+    ipset add -exist VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    ipset add -exist VPD_VPN_ONLY_FORCED 160.79.104.0/21
+    ipset add -exist VPD_VPN_ONLY_FORCED 216.73.216.0/22
 
     # After stop tunnel, status MUST report degraded (NOT stopped!) because filter still permits any VPN.
     : > "$TUN_DIR_STOPPED_FILE"
@@ -3434,4 +3439,256 @@ EOF
     assert_success
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "true"
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+}
+
+@test "vpnonly_apply: installs strict filter chain before publishing VPD_VPN_ONLY_FORCED and leaves forced ipset empty on filter failure" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # 1. off -> tunnel when _vpnonly_swap_chain fails: VPD_VPN_ONLY_FORCED must NOT be populated.
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run eval '_vpnonly_swap_chain() { return 1; }; vpnonly_apply'
+    assert_failure 1
+    run _vpnonly_ipset_members VPD_VPN_ONLY_FORCED
+    assert_failure
+
+    # 2. off -> tunnel ordering: _vpnonly_swap_chain MUST run before _vpnonly_forced_ipset_sync.
+    local order_log="$BATS_TEST_TMPDIR/apply_order.log"
+    : > "$order_log"
+    run eval '
+        eval "_orig_swap() $(declare -f _vpnonly_swap_chain | tail -n +2)"
+        eval "_orig_forced_sync() $(declare -f _vpnonly_forced_ipset_sync | tail -n +2)"
+        _vpnonly_swap_chain() { echo "swap_chain" >> "'"$order_log"'"; _orig_swap "$@"; }
+        _vpnonly_forced_ipset_sync() { echo "forced_ipset_sync" >> "'"$order_log"'"; _orig_forced_sync "$@"; }
+        vpnonly_apply
+    '
+    assert_success
+    run cat "$order_log"
+    assert_output $'swap_chain\nforced_ipset_sync'
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+}
+
+@test "vpnonly_stop: aborts without removing protection when ipset list -n fails" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+    mkdir -p "$FWSNAP_DIR"
+    printf '*filter\n:VPD_VPN_ONLY - [0:0]\nCOMMIT\n' > "$FWSNAP_DIR/filter.rules"
+
+    # Simulate ipset unavailable / kernel error on list -n.
+    ipset() {
+        if [[ ${1:-} == list ]]; then
+            return 127
+        fi
+        command ipset "$@"
+    }
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    run vpnonly_stop
+    assert_failure 1
+
+    unset -f ipset
+    [ -f "$FWSNAP_DIR/filter.rules" ]
+    [ -f "$VPN_ONLY_STATE_FILE" ]
+    run fw_chain_exists filter VPD_VPN_ONLY
+    assert_success
+    run guard_list_svcroute
+    assert_line --partial 'to 153.61.0.0/16 lookup 2000'
+    run ip -4 route show table main proto 199
+    assert_line --partial 'prohibit 153.61.0.0/16'
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+}
+
+@test "vpnonly_apply: permits firmware VPN tunnel when it is the default route on Keenetic while still rejecting WAN iftunnels" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # Simulate Keenetic VPN-as-default: platform_wan_if returns nwg0 (default dev nwg0),
+    # platform_vpn_iface_patterns returns ovpn_br+ and nwg+, and Wireguard0 maps to nwg0.
+    platform_vpn_iface_patterns() { printf 'ovpn_br+\nnwg+\n'; }
+    platform_wan_if() { printf 'nwg0\n'; }
+    platform_tunnels() { printf 'Wireguard0\nmain\n'; }
+    platform_tunnel_iface() {
+        case "${1:-}" in
+            Wireguard0) printf 'nwg0\n' ;;
+            *) return 1 ;;
+        esac
+    }
+    platform_tunnel_unlisted_reason() { return 1; }
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=Wireguard0"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic=nwg0"
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line "-A VPD_VPN_ONLY -d 153.61.0.0/16 -o nwg0 -j RETURN"
+
+    # Physical WAN (eth3) returned by broken/arbitrary resolver MUST still be rejected.
+    platform_wan_if() { printf 'eth3\n'; }
+    platform_tunnel_iface() {
+        case "${1:-}" in
+            Wireguard0) printf 'eth3\n' ;;
+            *) return 1 ;;
+        esac
+    }
+    run vpnonly_apply
+    assert_success
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic="
+    run iptables -t filter -S VPD_VPN_ONLY
+    refute_line --partial "-o eth3 -j RETURN"
+
+    # Arbitrary interface tunnel matching wan_if (e.g. awg0 when default dev awg0) must stay rejected.
+    platform_wan_if() { printf 'awg0\n'; }
+    TUN_DIR_INTERFACES="awg0"
+    VPN_ONLY_ROUTES="anthropic=awg0"
+    run vpnonly_apply
+    assert_success
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic="
+    run iptables -t filter -S VPD_VPN_ONLY
+    refute_line --partial "-o awg0 -j RETURN"
+}
+
+@test "vpnonly_needs_repair: detects missing strict per-CIDR filter allow/deny rules inside non-empty VPD_VPN_ONLY" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    # Healthy right after apply.
+    run vpnonly_needs_repair
+    assert_failure
+
+    # Remove -d 153.61.0.0/16 -o tun11 -j RETURN while keeping jumps and remaining rules intact.
+    iptables -t filter -D VPD_VPN_ONLY -d 153.61.0.0/16 -o tun11 -j RETURN
+    run vpnonly_needs_repair
+    assert_success
+}
+
+@test "vpnonly_needs_repair: retries failed VPD_VPN_ONLY_FORCED flush in block mode even with empty FORCED_CIDRS" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # 1. Apply forced tunnel mode.
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    run vpnonly_apply
+    assert_success
+
+    # 2. Switch tunnel -> block while ipset flush VPD_VPN_ONLY_FORCED fails.
+    VPN_ONLY_ROUTES=""
+    ipset() {
+        if [[ ${1:-} == flush && ${2:-} == VPD_VPN_ONLY_FORCED ]]; then
+            return 2
+        fi
+        command ipset "$@"
+    }
+    run vpnonly_apply
+    assert_failure 1
+    unset -f ipset
+
+    # FORCED_CIDRS is empty in state, yet VPD_VPN_ONLY_FORCED still holds CIDRs.
+    assert_equal "$(_vpnonly_state_get FORCED_CIDRS || true)" ""
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+
+    # Minute check MUST report needs repair (rc 0) so ensure-routes retries flushing VPD_VPN_ONLY_FORCED.
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    run vpnonly_needs_repair
+    assert_success
+
+    # After flushing VPD_VPN_ONLY_FORCED, minute check reports healthy (rc 1).
+    ipset flush VPD_VPN_ONLY_FORCED
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_status_json and vpnonly_routes_needs_repair: ignore foreign 16382 rule when custom pref_base=20000 is recorded" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # Admin has an unrelated destination ip rule at default pref 16382 and configured pref_base=20000.
+    ip rule add pref 16382 from all to 198.51.100.0/24 lookup 500
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    TUN_DIR_PREF_BASE=20000
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Simulate config-free status vpn-only and ensure-routes: TUN_DIR_PREF_BASE is unset!
+    unset TUN_DIR_PREF_BASE VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" ""
+
+    run vpnonly_routes_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_routes_needs_repair: detects empty ROUTE_IFACES when svcroute table already carries a default route" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # Early apply failed to resolve iface -> ROUTE_IFACES is empty while svcroute table 2000 has default dev tun11.
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    run eval 'vpd_tunnel_iface() { return 1; }; vpnonly_apply'
+    assert_success
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic="
+
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    run vpnonly_routes_needs_repair
+    assert_success
 }

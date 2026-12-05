@@ -79,6 +79,13 @@ case "$cmd" in
         exec "$stateless" "$@"
         ;;
 esac
+if [[ $cmd == list && ${args[1]:-} == -n && -z $name ]]; then
+    for f in "$dir"/*; do
+        [[ -f $f ]] || continue
+        printf '%s\n' "${f##*/}"
+    done
+    exec "$stateless" "$@"
+fi
 if ! remembered "$name" && ! remembered "$other"; then
     exec "$stateless" "$@"
 fi

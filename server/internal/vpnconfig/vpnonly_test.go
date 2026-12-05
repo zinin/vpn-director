@@ -221,8 +221,8 @@ func TestSetVPNOnlyService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal after enable: %v", err)
 	}
-	if !strings.Contains(string(out), `"vpn_only":{"services":["anthropic"],"routes":{}}`) {
-		t.Errorf("marshalled JSON = %s, want \"vpn_only\":{\"services\":[\"anthropic\"],\"routes\":{}}", out)
+	if !strings.Contains(string(out), `"vpn_only":{"services":["anthropic"]}`) || strings.Contains(string(out), `"routes"`) {
+		t.Errorf("marshalled JSON = %s, want \"vpn_only\":{\"services\":[\"anthropic\"]} (omitting routes for legacy enable on nil VPNOnly)", out)
 	}
 
 	// Enable twice -> idempotent, no duplicate.
@@ -712,6 +712,41 @@ func TestSetVPNOnlyService_Case3NilRoutesPreservesOmission(t *testing.T) {
 	}
 	if cfgOther.VPNOnly.Routes != nil {
 		t.Fatalf("Routes = %#v, want nil", cfgOther.VPNOnly.Routes)
+	}
+
+	// Case 1 recovery: when an older daemon stripped the entire vpn_only section (cfg.VPNOnly == nil),
+	// legacy SetVPNOnlyService(true) must also keep Routes == nil so JSON omits "routes" and shell
+	// preserves any active forced tunnel from vpn_only.state instead of downgrading to block.
+	cfgNil := &VPNDirectorConfig{}
+	if err := SetVPNOnlyService(cfgNil, "anthropic", true); err != nil {
+		t.Fatalf("SetVPNOnlyService(true) on nil VPNOnly: %v", err)
+	}
+	if !reflect.DeepEqual(cfgNil.VPNOnly.Services, []string{"anthropic"}) {
+		t.Fatalf("Services = %#v, want [\"anthropic\"]", cfgNil.VPNOnly.Services)
+	}
+	if cfgNil.VPNOnly.Routes != nil {
+		t.Fatalf("Routes on nil VPNOnly = %#v, want nil to preserve state recovery", cfgNil.VPNOnly.Routes)
+	}
+	outNil, err := json.Marshal(cfgNil)
+	if err != nil {
+		t.Fatalf("marshal nil VPNOnly: %v", err)
+	}
+	if strings.Contains(string(outNil), `"routes"`) {
+		t.Errorf("legacy enable on nil VPNOnly must omit routes key, got %s", outNil)
+	}
+
+	// Explicit modern config with non-nil empty Routes keeps "routes":{}.
+	cfgModern := &VPNDirectorConfig{
+		VPNOnly: &VPNOnlyConfig{
+			Services: []string{},
+			Routes:   map[string]string{},
+		},
+	}
+	if err := SetVPNOnlyService(cfgModern, "anthropic", true); err != nil {
+		t.Fatalf("SetVPNOnlyService(true) on modern empty Routes: %v", err)
+	}
+	if cfgModern.VPNOnly.Routes == nil {
+		t.Fatal("Routes became nil on already-explicit modern config")
 	}
 
 	// Explicit SetVPNOnlyPolicy(..., VPNOnlyModeBlock, "") MUST still write explicit "routes":{}.

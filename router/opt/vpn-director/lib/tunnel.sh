@@ -1216,6 +1216,8 @@ _tunnel_svcroute_sync() {
     local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
 
     if [[ ${forced_resolve_err:-0} -eq 1 ]]; then
+        # shellcheck disable=SC2034
+        svcroute_rules_synced=0
         TUNNEL_SVCROUTE_OK=0
         return 1
     fi
@@ -1225,6 +1227,8 @@ _tunnel_svcroute_sync() {
     elif declare -F vpnonly_forced_entries >/dev/null 2>&1; then
         if ! entries="$(vpnonly_forced_entries)"; then
             log -l ERROR "Tunnel Director: failed to resolve VPN-only forced routes; preserving existing service routes"
+            # shellcheck disable=SC2034
+            svcroute_rules_synced=0
             TUNNEL_SVCROUTE_OK=0
             return 1
         fi
@@ -1236,6 +1240,8 @@ _tunnel_svcroute_sync() {
     if [[ -z $entries ]]; then
         if [[ -e $gdir/svcroute || -e $gdir/svcroute.lines || -e $gdir/svcroute.tables ]]; then
             if ! guard_clear_svcroute; then
+                # shellcheck disable=SC2034
+                svcroute_rules_synced=0
                 TUNNEL_SVCROUTE_OK=0
                 return 1
             fi
@@ -1307,6 +1313,12 @@ _tunnel_svcroute_sync() {
     if [[ -z $rule_lines ]]; then
         local clear_rc=0
         guard_clear_svcroute || clear_rc=$?
+        if (( clear_rc != 0 )); then
+            # shellcheck disable=SC2034
+            svcroute_rules_synced=0
+            TUNNEL_SVCROUTE_OK=0
+            return 1
+        fi
         if (( cap_exceeded == 1 )); then
             local table_lines="" rec_tbl
             for (( idx = 0; idx < ${#svc_order[@]}; idx++ )); do
@@ -1315,10 +1327,6 @@ _tunnel_svcroute_sync() {
                 table_lines+="${svc_order[idx]} ${svc_tuns[idx]} ${rec_tbl}"$'\n'
             done
             _tunnel_svcroute_tables_write "$table_lines" || true
-            TUNNEL_SVCROUTE_OK=0
-            return 1
-        fi
-        if (( clear_rc != 0 )); then
             TUNNEL_SVCROUTE_OK=0
             return 1
         fi
@@ -1787,8 +1795,12 @@ tunnel_stop() {
 
     # Remove forced VPN-only service routes and their records before releasing
     # slot tables (Option A: forced routing stops while VPD_VPN_ONLY filter and
-    # Layer 2 prohibit proto 199 remain active).
-    guard_clear_svcroute || true
+    # Layer 2 prohibit proto 199 remain active). When clearing fails, keep slot
+    # bindings whose tables are still referenced by live svcroute rules and fail.
+    local svcroute_clear_ok=1
+    if ! guard_clear_svcroute; then
+        svcroute_clear_ok=0
+    fi
 
     # The guards, and with them the direct rule once neither module needs it:
     # guard_direct_release leaves it while XRAY_TPROXY is in mangle or Xray's
@@ -1798,25 +1810,102 @@ tunnel_stop() {
     guard_clear tunnel
     guard_direct_release
 
+    local keep_tables=" " keep_all_slots=0
+    if (( svcroute_clear_ok == 0 )); then
+        local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
+        local _rsvc _rtun rtbl rlabel rline rpref live_rules norm_rules
+        local rec_prefs=""
+        if [[ -f $gdir/svcroute.tables && ! -L $gdir/svcroute.tables && -O $gdir/svcroute.tables ]]; then
+            while read -r _rsvc _rtun rtbl _; do
+                [[ -n $rtbl && $rtbl != "-" ]] || continue
+                keep_tables+="$rtbl "
+                rlabel="$(rt_table_label "$rtbl" 2>/dev/null || printf '%s' "$rtbl")"
+                [[ $keep_tables == *" $rlabel "* ]] || keep_tables+="$rlabel "
+            done < "$gdir/svcroute.tables"
+        fi
+        if [[ -f $gdir/svcroute.lines && ! -L $gdir/svcroute.lines && -O $gdir/svcroute.lines ]]; then
+            while IFS= read -r rline; do
+                if [[ $rline == *" lookup "* ]]; then
+                    rtbl="${rline##* lookup }"
+                    rtbl="${rtbl%% *}"
+                    [[ -n $rtbl ]] || continue
+                    [[ $keep_tables == *" $rtbl "* ]] || keep_tables+="$rtbl "
+                fi
+            done < "$gdir/svcroute.lines"
+        fi
+        rec_prefs="$(_guard_record svcroute 2>/dev/null || true)"
+        if live_rules="$(ip rule show 2>/dev/null)"; then
+            norm_rules="$(_guard_listing_norm "$live_rules")"
+            for rpref in $rec_prefs; do
+                while IFS= read -r rline; do
+                    [[ $rline == "${rpref}: "* ]] || continue
+                    _guard_is svcroute "${rline#*: }" || continue
+                    if [[ $rline == *" lookup "* ]]; then
+                        rtbl="${rline##* lookup }"
+                        rtbl="${rtbl%% *}"
+                        [[ -n $rtbl ]] || continue
+                        [[ $keep_tables == *" $rtbl "* ]] || keep_tables+="$rtbl "
+                    fi
+                done <<< "$norm_rules"
+            done
+        else
+            # Cannot inspect live ip rules -> conservatively keep all slot table bindings.
+            keep_all_slots=1
+        fi
+        if [[ $keep_tables == " " ]]; then
+            keep_all_slots=1
+        fi
+    fi
+
     # Release the tunnel tables this module owns; the platform may also clear
     # a default route that Tunnel Director left in a table it no longer uses.
     # A slot the layer names no table for goes as the slot's own interface
     # table where its lookup rule was there: an interface whose record is gone.
     # The rules a former pref_base left of a slot go with it: the loop above
-    # covers the current range only.
+    # covers the current range only. Slots still referenced by uncleaned
+    # svcroute rules stay bound in TUN_DIR_TABLES so a retry can release them.
+    local keep_slots_lines="" tlabel=""
     if [[ -f $TUN_DIR_TABLES ]]; then
         while read -r idx tunnel; do
             [[ -n $tunnel ]] || continue
+            if (( svcroute_clear_ok == 0 )); then
+                table="$(vpd_tunnel_slot_table "$tunnel" "$idx" 2>/dev/null || true)"
+                tlabel=""
+                [[ -n $table ]] && tlabel="$(rt_table_label "$table" 2>/dev/null || printf '%s' "$table")"
+                if (( keep_all_slots == 1 )) ||
+                   [[ -n $table && $keep_tables == *" $table "* ]] ||
+                   [[ -n $tlabel && $keep_tables == *" $tlabel "* ]]; then
+                    keep_slots_lines+="$idx $tunnel"$'\n'
+                    continue
+                fi
+            fi
             routed=0
             [[ $routed_slots != *" $idx "* ]] || routed=1
             vpd_tunnel_slot_release "$tunnel" "$idx" "$routed"
             _tunnel_stale_rules_release "$idx"
         done < "$TUN_DIR_TABLES"
-        rm -f "$TUN_DIR_TABLES"
+        if [[ -n $keep_slots_lines ]]; then
+            mkdir -p "$(dirname "$TUN_DIR_TABLES")"
+            printf '%s' "$keep_slots_lines" > "$TUN_DIR_TABLES.new" &&
+                mv -f "$TUN_DIR_TABLES.new" "$TUN_DIR_TABLES"
+        else
+            rm -f "$TUN_DIR_TABLES"
+        fi
     fi
 
-    # Clear hash file
-    rm -f "$TUN_DIR_HASH" "$TUN_DIR_RESTORED" "$TUN_DIR_FAILOVER_READY" "$IFTUNNEL_STATE_FILE" "$TUN_DIR_ROUTES"
+    # Clear hash/ready/routes files; preserve IFTUNNEL_STATE_FILE only for retained slots.
+    rm -f "$TUN_DIR_HASH" "$TUN_DIR_RESTORED" "$TUN_DIR_FAILOVER_READY" "$TUN_DIR_ROUTES"
+    if [[ -n $keep_slots_lines && -f $TUN_DIR_TABLES ]]; then
+        iftunnel_state_write "$TUN_DIR_TABLES" || true
+    else
+        rm -f "$IFTUNNEL_STATE_FILE"
+    fi
+
+    if (( svcroute_clear_ok == 0 )); then
+        TUNNEL_SVCROUTE_OK=0
+        log -l ERROR "Tunnel Director stop incomplete: failed to clear VPN-only svcroute ip rules; keeping referenced slot table bindings"
+        return 1
+    fi
 
     log "Tunnel Director stopped"
     return 0
@@ -1914,7 +2003,10 @@ tunnel_apply() {
         if [[ -f $TUN_DIR_HASH || -f $TUN_DIR_TABLES ||
               -e $gdir/svcroute || -e $gdir/svcroute.lines || -e $gdir/svcroute.tables ]] ||
             fw_chain_exists mangle "$TUN_DIR_CHAIN"; then
-            tunnel_stop
+            if ! tunnel_stop; then
+                TUNNEL_SVCROUTE_OK=0
+                return 1
+            fi
         fi
         return 0
     fi

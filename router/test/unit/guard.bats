@@ -2290,3 +2290,40 @@ EOF
     run ip rule show
     refute_line --partial '16382:'
 }
+
+@test "guard_sync_svcroute: refuses to clobber foreign svcroute-shaped rules on unowned pref at first install or pref_base move" {
+    load_guard
+
+    # 1. Pre-existing admin destination rule on 16382 before forced routing was ever enabled.
+    ip rule add pref 16382 from all to 10.99.0.0/16 lookup 500
+
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    assert_output --partial "foreign ip rule at pref 16382"
+
+    # Admin rule on 16382 stays untouched, nothing added on 16383, no ownership files created.
+    run ip rule show
+    assert_line $'16382:\tfrom all to 10.99.0.0/16 lookup 500'
+    refute_line --partial '16383:'
+    refute_line --partial '153.61.0.0/16'
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+
+    # 2. Moving to custom pref_base=20000 succeeds without touching 16382.
+    TUN_DIR_PREF_BASE=20000
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 10.99.0.0/16 lookup 500'
+    assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2000'
+
+    # 3. Moving pref_base back to 16384 conflicts with the foreign rule on 16382 and keeps 19998 intact.
+    TUN_DIR_PREF_BASE=16384
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    run ip rule show
+    assert_line $'16382:\tfrom all to 10.99.0.0/16 lookup 500'
+    assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2000'
+    refute_line --partial '16383:'
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "19998 19999"
+}

@@ -4962,3 +4962,88 @@ tun11_and_tun12_addressed() {
     [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
     [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
 }
+
+@test "tunnel_apply: keeps old route-only slot and table in TUN_DIR_TABLES when guard_clear_svcroute fails on tunnel -> block" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    run grep -E '^[0-9]+ ovpnc1$' "$TUN_DIR_TABLES"
+    assert_success
+    local ovpn_idx="${output%% *}"
+    local ovpn_tbl
+    ovpn_tbl="$(vpd_tunnel_table ovpnc1 "$ovpn_idx")"
+
+    # Switch anthropic to block-only while ip rule del on 16382 fails (wgc1 stays as regular tunnel).
+    VPN_ONLY_ROUTES=""
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == del && ${4:-} == 16382 ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 0
+    # Old route-only slot ovpnc1 MUST remain in TUN_DIR_TABLES while live svcroute rules still reference it.
+    run grep -qxF "$ovpn_idx ovpnc1" "$TUN_DIR_TABLES"
+    assert_success
+    run ip route show table "$ovpn_tbl"
+    assert_line --partial "default"
+
+    # Once ip rule del succeeds, next tunnel_apply clears svcroute and releases ovpnc1 slot.
+    unset -f ip
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    run grep -qxF "$ovpn_idx ovpnc1" "$TUN_DIR_TABLES"
+    assert_failure
+}
+
+@test "tunnel_stop: returns 1 and preserves svcroute-referenced slot table bindings when guard_clear_svcroute fails" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    run grep -E '^[0-9]+ ovpnc1$' "$TUN_DIR_TABLES"
+    assert_success
+    local ovpn_idx="${output%% *}"
+    local ovpn_tbl
+    ovpn_tbl="$(vpd_tunnel_table ovpnc1 "$ovpn_idx")"
+
+    # Fail ip rule del on 16382 during tunnel_stop.
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == del && ${4:-} == 16382 ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    run tunnel_stop
+    assert_failure 1
+
+    # Slot referenced by live svcroute rules stays recorded in TUN_DIR_TABLES and its table is NOT flushed;
+    # unreferenced wgc1 slot is released.
+    unset -f ip
+    [ -f "$TUN_DIR_TABLES" ]
+    run grep -qxF "$ovpn_idx ovpnc1" "$TUN_DIR_TABLES"
+    assert_success
+    run grep -E '^[0-9]+ wgc1$' "$TUN_DIR_TABLES"
+    assert_failure
+    run ip route show table "$ovpn_tbl"
+    assert_line --partial "default"
+    [ -f "$GUARD_STATE_DIR/svcroute" ]
+
+    # Retry succeeds and cleans up remaining slot and records.
+    run tunnel_stop
+    assert_success
+    [ ! -e "$TUN_DIR_TABLES" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+}

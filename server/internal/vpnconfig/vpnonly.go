@@ -368,11 +368,13 @@ func SetVPNOnlyPolicy(cfg *VPNDirectorConfig, id, mode, tunnel string) error {
 }
 
 // SetVPNOnlyService enables or disables the cataloged service id in cfg.
-// Disabling clears both Services and Routes for id. Enabling preserves an
-// existing forced tunnel route if id is already in tunnel mode (ensuring id is
-// in Services), preserves Routes == nil for Case 3 mixed-version configs
-// (Routes == nil with non-empty Services) so JSON continues omitting "routes",
-// and otherwise sets block mode with explicit "routes": {}.
+// Disabling clears both Services and Routes for id and writes explicit
+// "routes": {}. Enabling preserves an existing forced tunnel route if id is
+// already in tunnel mode (ensuring id is in Services), preserves Routes == nil
+// whenever cfg.VPNOnly == nil or cfg.VPNOnly.Routes == nil so JSON omits
+// "routes" (letting shell Case 1/Case 3 recovery keep any live forced route
+// from vpn_only.state while still applying block mode on a fresh router), and
+// keeps "routes": {} when cfg.VPNOnly.Routes is already non-nil.
 func SetVPNOnlyService(cfg *VPNDirectorConfig, id string, enabled bool) error {
 	if cfg == nil {
 		return errors.New("vpn config is nil")
@@ -389,7 +391,7 @@ func SetVPNOnlyService(cfg *VPNDirectorConfig, id string, enabled bool) error {
 		setVPNOnlyState(cfg, spec, VPNOnlyModeTunnel, existing)
 		return nil
 	}
-	if cfg.VPNOnly != nil && cfg.VPNOnly.Routes == nil && len(cfg.VPNOnly.Services) > 0 {
+	if cfg.VPNOnly == nil || cfg.VPNOnly.Routes == nil {
 		setVPNOnlyState(cfg, spec, VPNOnlyModeBlock, "")
 		cfg.VPNOnly.Routes = nil
 		return nil
