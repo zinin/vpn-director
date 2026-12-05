@@ -208,6 +208,17 @@ func (h *VPNOnlyHandler) HandleCallback(cb *tgbotapi.CallbackQuery) {
 		}
 		h.handleReapply(chatID, msgID, spec)
 
+	case strings.HasPrefix(action, "restore:"):
+		id := strings.TrimPrefix(action, "restore:")
+		if id == "" || strings.Contains(id, ":") {
+			return
+		}
+		spec, known := vpnconfig.FindVPNOnlyService(id)
+		if !known {
+			return
+		}
+		h.handleRestoreTunnel(chatID, msgID, spec)
+
 	case strings.HasPrefix(action, "tun:"):
 		rest := strings.TrimPrefix(action, "tun:")
 		id, tunnel, ok := strings.Cut(rest, ":")
@@ -359,6 +370,40 @@ func (h *VPNOnlyHandler) handleReapply(chatID int64, msgID int, spec vpnconfig.V
 	h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 }
 
+func (h *VPNOnlyHandler) handleRestoreTunnel(chatID int64, msgID int, spec vpnconfig.VPNOnlyServiceSpec) {
+	var status vpnconfig.VPNOnlyRuntimeStatus
+	var statusErr error
+	if h.deps.VPN == nil {
+		statusErr = errors.New("vpn director unavailable")
+	} else {
+		status, statusErr = h.deps.VPN.VPNOnlyStatus()
+	}
+	if statusErr != nil {
+		cfg, err := h.deps.Config.LoadVPNConfig()
+		if err != nil {
+			h.deps.Sender.EditMessage(chatID, msgID, telegram.EscapeMarkdownV2(fmt.Sprintf("Config load error: %v", err)), noButtons())
+			return
+		}
+		text, kb := h.buildView(cfg, false, fmt.Sprintf("Runtime status unavailable: %v", statusErr))
+		h.deps.Sender.EditMessage(chatID, msgID, text, kb)
+		return
+	}
+
+	rt, ok := findRuntimeRoute(status.Routes, spec.ID)
+	if !ok || vpnconfig.ValidateVPNOnlyTunnel(rt.Tunnel) != nil {
+		cfg, err := h.deps.Config.LoadVPNConfig()
+		if err != nil {
+			h.deps.Sender.EditMessage(chatID, msgID, telegram.EscapeMarkdownV2(fmt.Sprintf("Config load error: %v", err)), noButtons())
+			return
+		}
+		text, kb := h.buildView(cfg, false, "No valid active forced tunnel to restore.")
+		h.deps.Sender.EditMessage(chatID, msgID, text, kb)
+		return
+	}
+
+	h.applyPolicyAndEdit(chatID, msgID, spec.ID, vpnconfig.VPNOnlyModeTunnel, rt.Tunnel, true)
+}
+
 func (h *VPNOnlyHandler) setPolicy(serviceID, mode, tunnel string) (*vpnconfig.VPNDirectorConfig, error, error) {
 	var savedCfg *vpnconfig.VPNDirectorConfig
 	err := h.deps.Config.UpdateVPNConfig(func(cfg *vpnconfig.VPNDirectorConfig) error {
@@ -442,13 +487,22 @@ func (h *VPNOnlyHandler) buildView(cfg *vpnconfig.VPNDirectorConfig, reconnectHi
 		}
 
 		kb.Button("⚙️ "+spec.Name, fmt.Sprintf("vpnonly:cfg:%s", spec.ID))
-		if showReapply {
-			kb.Button("🔄 Re-apply "+spec.Name, fmt.Sprintf("vpnonly:reapply:%s", spec.ID))
+		if runtimeKnown && view.Mode == vpnconfig.VPNOnlyModeBlock && view.RuntimeMode == vpnconfig.VPNOnlyModeTunnel {
+			kb.Row()
+			if vpnconfig.ValidateVPNOnlyTunnel(view.RuntimeTunnel) == nil {
+				kb.Button("🔁 Restore via "+view.RuntimeTunnel, fmt.Sprintf("vpnonly:restore:%s", spec.ID))
+			}
+			kb.Button("🛡 Switch to block", fmt.Sprintf("vpnonly:block:%s", spec.ID))
+			kb.Row()
+		} else {
+			if showReapply {
+				kb.Button("🔄 Re-apply "+spec.Name, fmt.Sprintf("vpnonly:reapply:%s", spec.ID))
+			}
+			if showDisable {
+				kb.Button("Disable "+spec.Name, fmt.Sprintf("vpnonly:off:%s", spec.ID))
+			}
+			kb.Row()
 		}
-		if showDisable {
-			kb.Button("Disable "+spec.Name, fmt.Sprintf("vpnonly:off:%s", spec.ID))
-		}
-		kb.Row()
 	}
 
 	if !runtimeKnown {
@@ -511,6 +565,9 @@ func formatVPNOnlyServiceStatus(view vpnconfig.VPNOnlyServiceView, runtimeKnown 
 	case vpnconfig.VPNOnlyModeBlock:
 		if view.Active && view.RouteState != "degraded" {
 			return "✅ Active (any VPN)", "", false, false
+		}
+		if view.RuntimeMode == vpnconfig.VPNOnlyModeTunnel {
+			return "⚠️ Degraded", view.RouteError, false, false
 		}
 		return "⚠️ Degraded", view.RouteError, true, false
 
@@ -693,6 +750,45 @@ func findPlatformTunnel(info vpnconfig.PlatformInfo, id string) (vpnconfig.Platf
 		}
 	}
 	return vpnconfig.PlatformTunnel{}, false
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	changed := false
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return string(b)
+}
+
+func findRuntimeRoute(routes map[string]vpnconfig.VPNOnlyRouteRuntimeStatus, canonicalID string) (vpnconfig.VPNOnlyRouteRuntimeStatus, bool) {
+	if len(routes) == 0 {
+		return vpnconfig.VPNOnlyRouteRuntimeStatus{}, false
+	}
+	key := asciiLower(canonicalID)
+	if rt, ok := routes[key]; ok {
+		return rt, true
+	}
+	bestKey := ""
+	var bestVal vpnconfig.VPNOnlyRouteRuntimeStatus
+	found := false
+	for k, v := range routes {
+		if asciiLower(k) != key {
+			continue
+		}
+		if !found || k < bestKey {
+			bestKey = k
+			bestVal = v
+			found = true
+		}
+	}
+	return bestVal, found
 }
 
 func parseVPNOnlyLegacyAction(action string) (enabled bool, ok bool) {

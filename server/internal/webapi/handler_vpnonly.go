@@ -236,3 +236,21 @@ func handleSetVPNOnly(deps *Deps) http.HandlerFunc {
 		}))
 	}
 }
+
+// handleReapplyVPNOnly returns a handler that runs `apply vpn-only` without
+// rewriting vpn-director.json.
+func handleReapplyVPNOnly(deps *Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		unlock, ok := lockLongOp(w, r, deps, applyDeadline)
+		if !ok {
+			return
+		}
+		defer unlock()
+
+		if err := deps.VPN.ApplyVPNOnly(); err != nil {
+			jsonError(w, http.StatusInternalServerError, "failed to apply vpn-only configuration: "+lastErrorLine(err))
+			return
+		}
+		jsonOK(w, map[string]bool{"ok": true})
+	}
+}

@@ -564,16 +564,18 @@ func TestRouter_VPNOnlyRoutesProtectedAndWired(t *testing.T) {
 	// Unauthenticated requests are rejected with 401.
 	for _, tc := range []struct {
 		method string
+		path   string
 		body   string
 	}{
-		{"GET", ""},
-		{"POST", `{"service":"anthropic","enabled":true}`},
+		{"GET", "/api/vpn-only", ""},
+		{"POST", "/api/vpn-only", `{"service":"anthropic","enabled":true}`},
+		{"POST", "/api/vpn-only/reapply", ""},
 	} {
-		req := httptest.NewRequest(tc.method, "/api/vpn-only", strings.NewReader(tc.body))
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("%s /api/vpn-only without auth: got %d, want 401", tc.method, rec.Code)
+			t.Fatalf("%s %s without auth: got %d, want 401", tc.method, tc.path, rec.Code)
 		}
 	}
 
@@ -588,6 +590,21 @@ func TestRouter_VPNOnlyRoutesProtectedAndWired(t *testing.T) {
 		t.Fatalf("GET /api/vpn-only: got %d: %s", getRec.Code, getRec.Body.String())
 	}
 
+	// Authenticated POST /api/vpn-only/reapply runs ApplyVPNOnly without writing config.
+	reapplyReq := httptest.NewRequest("POST", "/api/vpn-only/reapply", nil)
+	reapplyReq.AddCookie(&http.Cookie{Name: "token", Value: token})
+	reapplyRec := httptest.NewRecorder()
+	router.ServeHTTP(reapplyRec, reapplyReq)
+	if reapplyRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/vpn-only/reapply: got %d: %s", reapplyRec.Code, reapplyRec.Body.String())
+	}
+	if mc.savedCfg != nil {
+		t.Errorf("POST /api/vpn-only/reapply must not write config, got %+v", mc.savedCfg)
+	}
+	if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
+		t.Errorf("after reapply calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+	}
+
 	// Authenticated POST reaches handler and invokes ApplyVPNOnly.
 	postReq := httptest.NewRequest("POST", "/api/vpn-only", strings.NewReader(`{"service":"anthropic","enabled":true}`))
 	postReq.AddCookie(&http.Cookie{Name: "token", Value: token})
@@ -596,8 +613,8 @@ func TestRouter_VPNOnlyRoutesProtectedAndWired(t *testing.T) {
 	if postRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/vpn-only: got %d: %s", postRec.Code, postRec.Body.String())
 	}
-	if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
-		t.Errorf("router POST /api/vpn-only calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+	if vpn.applyVPNOnlyCalls != 2 || vpn.applyCalls != 0 {
+		t.Errorf("router POST /api/vpn-only calls = (applyVPNOnly=%d, apply=%d), want (2, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
 	}
 }
 
@@ -1444,4 +1461,111 @@ func TestHandleGetVPNOnly_RuntimeUnknownInTunnelMode(t *testing.T) {
 		svc.RuntimeMode != "" || svc.RuntimeTunnel != "" || svc.RouteState != "" || svc.RouteIface != "" || svc.RouteError != "" {
 		t.Errorf("unexpected service view when runtime_known=false: %+v", svc)
 	}
+}
+
+func TestHandleReapplyVPNOnly(t *testing.T) {
+	t.Run("success applies vpn-only without writing config", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+		}}
+		vpn := &mockVPN{}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := newDeadlineRecorder()
+		handleReapplyVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only/reapply", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		assertDeadlineAbout(t, rec, applyDeadline)
+		if mc.savedCfg != nil {
+			t.Errorf("reapply must not write config, got %+v", mc.savedCfg)
+		}
+		if vpn.applyVPNOnlyCalls != 1 || vpn.applyCalls != 0 {
+			t.Errorf("calls = (applyVPNOnly=%d, apply=%d), want (1, 0)", vpn.applyVPNOnlyCalls, vpn.applyCalls)
+		}
+		var resp map[string]bool
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !resp["ok"] {
+			t.Errorf("resp = %v, want ok=true", resp)
+		}
+	})
+
+	t.Run("apply error returns 500 with lastErrorLine and no config write", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{applyVPNOnlyErr: errors.New("line 1\n[ERROR] ipset swap failed")}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleReapplyVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only/reapply", nil))
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg != nil {
+			t.Errorf("reapply error must not write config")
+		}
+		var resp map[string]interface{}
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		wantErr := "failed to apply vpn-only configuration: [ERROR] ipset swap failed"
+		if resp["error"] != wantErr {
+			t.Errorf("error = %q, want %q", resp["error"], wantErr)
+		}
+	})
+
+	t.Run("lock contention waits on OpMutex and drops canceled client cleanly without apply", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		deps.OpMutex.Lock()
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest("POST", "/api/vpn-only/reapply", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleReapplyVPNOnly(deps).ServeHTTP(rec, req)
+		}()
+
+		// Handler must block while OpMutex is held.
+		select {
+		case <-done:
+			deps.OpMutex.Unlock()
+			t.Fatal("handler returned while OpMutex was still held")
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		// Cancel client while queued, then release OpMutex -> must drop without applying or writing config.
+		cancel()
+		deps.OpMutex.Unlock()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("handler did not return after OpMutex was released")
+		}
+
+		if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 || vpn.applyCalls != 0 {
+			t.Errorf("contended canceled reapply must not save or apply (saved=%v applyVPNOnly=%d apply=%d)",
+				mc.savedCfg != nil, vpn.applyVPNOnlyCalls, vpn.applyCalls)
+		}
+		// OpMutex must be released.
+		locked := make(chan struct{})
+		go func() { deps.OpMutex.Lock(); deps.OpMutex.Unlock(); close(locked) }()
+		select {
+		case <-locked:
+		case <-time.After(time.Second):
+			t.Fatal("OpMutex still held after abandoned reapply")
+		}
+	})
 }

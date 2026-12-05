@@ -619,12 +619,13 @@ async function test(name, fn) {
       assert.equal(findRowButtons(page).length, 0)
     }
 
-    // 6. Degraded (tunnel mismatch) + route_error + Re-apply button
+    // 6. Degraded (tunnel mismatch) + route_error + Re-apply button calling POST /api/vpn-only/reapply (no config write)
     {
       const http = makeHTTP()
       http.set('/api/vpn-only', anthropicDegradedMismatch)
       const page = instantiateSettings(http)
       await page.mount()
+      await page.x.toggleConfig() // Open config viewer to verify reload on success.
       const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
       assert.equal(badge.label, 'Degraded')
       assert.match(badge.cls, /badge-red/)
@@ -635,16 +636,35 @@ async function test(name, fn) {
       assert.equal(text(buttons[0]), 'Re-apply')
       assert.match(String(buttons[0].props.class), /btn-yellow/)
 
+      const cfgGetsBefore = http.requests.filter(r => r.method === 'GET' && r.url === '/api/config').length
       http.set('/api/vpn-only', anthropicTunnelDown)
       const reapplyPromise = buttons[0].props.onClick()
-      const postReq = http.pending('/api/vpn-only', 'POST')[0]
-      assert.ok(postReq, 'Re-apply must POST /api/vpn-only')
-      assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'tunnel', tunnel: 'ovpnc2' })
+      assert.equal(http.pending('/api/vpn-only', 'POST').length, 0, 'Ordinary Re-apply must NOT POST /api/vpn-only')
+      const postReq = http.pending('/api/vpn-only/reapply', 'POST')[0]
+      assert.ok(postReq, 'Re-apply must POST /api/vpn-only/reapply')
+      assert.equal(postReq.body, undefined)
       http.answer(postReq, { ok: true })
       await reapplyPromise
+      assert.equal(page.x.vpnOnlyBusy.value, '')
+      assert.equal(page.x.showReconnectHint.value, true)
+      assert.equal(http.requests.filter(r => r.method === 'GET' && r.url === '/api/config').length, cfgGetsBefore + 1)
+
+      // Error on POST /api/vpn-only/reapply surfaces error, reloads /api/vpn-only, and clears busy state.
+      http.set('/api/vpn-only', anthropicDegradedMismatch)
+      await page.x.loadVPNOnly()
+      const vpnGetsBefore = http.requests.filter(r => r.method === 'GET' && r.url === '/api/vpn-only').length
+      const errButtons = findRowButtons(page)
+      const failPromise = errButtons[0].props.onClick()
+      const failReq = http.pending('/api/vpn-only/reapply', 'POST')[0]
+      assert.ok(failReq)
+      http.reject(failReq, { response: { status: 500, data: { error: 'failed to apply vpn-only configuration: boom' } } })
+      await failPromise
+      assert.equal(page.x.vpnOnlyError.value, 'failed to apply vpn-only configuration: boom')
+      assert.equal(page.x.vpnOnlyBusy.value, '')
+      assert.equal(http.requests.filter(r => r.method === 'GET' && r.url === '/api/vpn-only').length, vpnGetsBefore + 1)
     }
 
-    // 7. Degraded (block mode with stale kernel tunnel) + route_error + Re-apply
+    // 7. Case 3 Degraded (block mode with active kernel tunnel) -> Restore via <tunnel> + Switch to block (no Re-apply)
     {
       const http = makeHTTP()
       http.set('/api/vpn-only', anthropicDegradedBlockMismatch)
@@ -655,15 +675,44 @@ async function test(name, fn) {
       assert.match(badge.cls, /badge-red/)
       assert.match(text(page.render()), /config specifies block-only, but kernel still enforces tunnel "ovpnc1"/)
       const buttons = findRowButtons(page)
-      assert.equal(buttons.length, 1)
-      assert.equal(text(buttons[0]), 'Re-apply')
+      assert.equal(buttons.length, 2)
+      assert.equal(text(buttons[0]), 'Restore via ovpnc1')
+      assert.match(String(buttons[0].props.class), /btn-yellow/)
+      assert.equal(text(buttons[1]), 'Switch to block')
 
+      // 7a. Restore via ovpnc1 posts { service, mode: 'tunnel', tunnel: 'ovpnc1' }.
+      http.set('/api/vpn-only', anthropicTunnelActive)
+      const restorePromise = buttons[0].props.onClick()
+      const restoreReq = http.pending('/api/vpn-only', 'POST')[0]
+      assert.ok(restoreReq, 'Restore must POST /api/vpn-only')
+      assert.deepEqual(restoreReq.body, { service: 'anthropic', mode: 'tunnel', tunnel: 'ovpnc1' })
+      http.answer(restoreReq, { ok: true })
+      await restorePromise
+      assert.equal(page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0]).label, 'Active · via ovpnc1')
+
+      // 7b. Switch to block posts { service, mode: 'block' }.
+      http.set('/api/vpn-only', anthropicDegradedBlockMismatch)
+      await page.x.loadVPNOnly()
+      const recoveryButtons = findRowButtons(page)
+      assert.equal(recoveryButtons.length, 2)
       http.set('/api/vpn-only', anthropicBlockActive)
-      const reapplyPromise = buttons[0].props.onClick()
-      const postReq = http.pending('/api/vpn-only', 'POST')[0]
-      assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'block' })
-      http.answer(postReq, { ok: true })
-      await reapplyPromise
+      const switchPromise = recoveryButtons[1].props.onClick()
+      const switchReq = http.pending('/api/vpn-only', 'POST')[0]
+      assert.ok(switchReq, 'Switch to block must POST /api/vpn-only')
+      assert.deepEqual(switchReq.body, { service: 'anthropic', mode: 'block' })
+      http.answer(switchReq, { ok: true })
+      await switchPromise
+      assert.equal(page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0]).label, 'Active · Any VPN')
+
+      // 7c. Invalid runtime_tunnel in block-vs-tunnel mismatch hides Restore and shows only Switch to block.
+      http.set('/api/vpn-only', {
+        ...anthropicDegradedBlockMismatch,
+        services: [{ ...anthropicDegradedBlockMismatch.services[0], runtime_tunnel: 'xray' }],
+      })
+      await page.x.loadVPNOnly()
+      const invalidRecoveryButtons = findRowButtons(page)
+      assert.equal(invalidRecoveryButtons.length, 1)
+      assert.equal(text(invalidRecoveryButtons[0]), 'Switch to block')
     }
 
     // 8. Active (not in config) + red Disable button posting mode: 'off'

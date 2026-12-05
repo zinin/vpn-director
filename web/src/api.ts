@@ -154,6 +154,8 @@ export default {
       mode,
       ...(mode === 'tunnel' ? { tunnel } : {}),
     }),
+  reapplyVPNOnly: () =>
+    api.post<OkResponse>('/api/vpn-only/reapply'),
 
   // Logs & Config
   // /api/logs answers with two different shapes, so it gets two methods: one
