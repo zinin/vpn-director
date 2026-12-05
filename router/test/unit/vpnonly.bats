@@ -3052,3 +3052,74 @@ EOF
     run vpnonly_routes_needs_repair
     assert_success
 }
+
+@test "vpnonly_needs_repair: detects VPD_VPN_ONLY_FORCED and Rule 4b drift even while TUN_DIR_STOPPED_FILE or VPD_STOPPED_FILE is set" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    # Simulate stop tunnel: TUN_DIR_STOPPED_FILE present, svcroute cleared, live XRAY_TPROXY with Rule 4b.
+    : > "$TUN_DIR_STOPPED_FILE"
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    # 1. Healthy stop-tunnel state -> vpnonly_needs_repair returns 1 (healthy), vpnonly_routes_needs_repair suppressed (1).
+    run vpnonly_needs_repair
+    assert_failure
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 2. Drop a member from VPD_VPN_ONLY_FORCED while TUN_DIR_STOPPED_FILE is set -> vpnonly_needs_repair returns 0.
+    ipset del VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    run vpnonly_needs_repair
+    assert_success
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # Restore member -> healthy again.
+    ipset add VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    run vpnonly_needs_repair
+    assert_failure
+
+    # 3. Delete Rule 4b from live XRAY_TPROXY while TUN_DIR_STOPPED_FILE is set -> vpnonly_needs_repair returns 0.
+    iptables -t mangle -D XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run vpnonly_needs_repair
+    assert_success
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 4. Misplaced Rule 4b after -j TPROXY while TUN_DIR_STOPPED_FILE is set -> vpnonly_needs_repair returns 0.
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run vpnonly_needs_repair
+    assert_success
+
+    # Restore Rule 4b before -j TPROXY -> healthy again.
+    iptables -t mangle -D XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    iptables -t mangle -I XRAY_TPROXY 2 -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run vpnonly_needs_repair
+    assert_failure
+
+    # 5. Full stop (VPD_STOPPED_FILE, no XRAY_TPROXY): intact VPD_VPN_ONLY_FORCED -> healthy; flushed -> needs repair.
+    rm -f "$TUN_DIR_STOPPED_FILE"
+    : > "$VPD_STOPPED_FILE"
+    iptables -t mangle -F XRAY_TPROXY
+    iptables -t mangle -X XRAY_TPROXY
+    run vpnonly_needs_repair
+    assert_failure
+    ipset flush VPD_VPN_ONLY_FORCED
+    run vpnonly_needs_repair
+    assert_success
+}

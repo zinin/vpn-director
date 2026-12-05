@@ -3849,3 +3849,63 @@ EOF
     assert_line --partial "--set-xmark 0x400/0x400"
     assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
 }
+
+@test "vpn-director: ensure-routes repairs VPD_VPN_ONLY_FORCED and Rule 4b drift while TUN_DIR_STOPPED_FILE is set without starting Tunnel Director" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+
+    run_cli stop tunnel
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+
+    # 1. Delete Rule 4b from live XRAY_TPROXY while Tunnel Director is stopped -> ensure-routes restores it
+    #    in-place (and refreshes mangle.rules) without starting Tunnel Director or clearing TUN_DIR_STOPPED_FILE.
+    iptables -t mangle -D XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "degraded" and .routes.anthropic.bypass_ok == false' >/dev/null
+
+    run_cli ensure-routes
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line --index 3 "-A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN"
+    assert_line --index 4 "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    run grep -Fq -- "-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN" "$FWSNAP_DIR/mangle.rules"
+    assert_success
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "stopped" and .routes.anthropic.bypass_ok == true' >/dev/null
+
+    # 2. Flush VPD_VPN_ONLY_FORCED while Tunnel Director is stopped -> ensure-routes repopulates it
+    #    without starting Tunnel Director or clearing TUN_DIR_STOPPED_FILE.
+    ipset flush VPD_VPN_ONLY_FORCED
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "degraded" and .routes.anthropic.bypass_ok == false' >/dev/null
+
+    run_cli ensure-routes
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 160.79.104.0/21
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 216.73.216.0/22
+    assert_success
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "stopped" and .routes.anthropic.bypass_ok == true' >/dev/null
+}

@@ -48,7 +48,7 @@
 #   vpnonly_route_tunnels()      - print unique valid forced tunnel IDs, one per line
 #   vpnonly_forced_entries()     - print "<service> <tunnel> <cidr>" in catalog order, deduplicated
 #   vpnonly_forced_cidrs()       - print unique IPv4 CIDRs of all forced-routed services
-#   vpnonly_needs_repair()       - fast check (no jq, no config.sh): rc 0 if L1/L2 drifted, else 1
+#   vpnonly_needs_repair()       - fast check (no jq, no config.sh): rc 0 if L1/L2/forced-bypass drifted, else 1
 #   vpnonly_routes_needs_repair()- fast check (no jq, no config.sh): rc 0 if forced routes drifted
 #   vpnonly_status()             - human-readable status (VPN_ONLY_STATUS_BRIEF=1 for 1-2 lines)
 #   vpnonly_status_json()        - single-line JSON document reporting live kernel state
@@ -2060,11 +2060,56 @@ vpnonly_apply() {
 }
 
 # -------------------------------------------------------------------------------------------------
+# _vpnonly_forced_bypass_needs_repair - config-independent check for VPD_VPN_ONLY_FORCED + Rule 4b
+# -------------------------------------------------------------------------------------------------
+# Returns 0 (needs repair) when vpn_only.state records non-empty FORCED_CIDRS and either:
+#   1. any CIDR in FORCED_CIDRS is missing from VPD_VPN_ONLY_FORCED, OR
+#   2. live mangle XRAY_CHAIN exists without Rule 4b before -j TPROXY.
+# Returns 1 when healthy or when no forced CIDRs are recorded.
+# Always-on: intentionally does NOT check VPD_STOPPED_FILE or TUN_DIR_STOPPED_FILE because
+# VPD_VPN_ONLY_FORCED (and Rule 4b whenever Xray stays running, e.g. after stop tunnel) must stay
+# intact to keep forced services fail-closed against Xray proxying.
+# -------------------------------------------------------------------------------------------------
+_vpnonly_forced_bypass_needs_repair() {
+    local forced_cidrs
+    forced_cidrs="$(_vpnonly_state_get FORCED_CIDRS || true)"
+    [[ -n $forced_cidrs ]] || return 1
+
+    local members_raw members_set=" " m cidr norm
+    members_raw="$(_vpnonly_ipset_members "$VPN_ONLY_FORCED_IPSET" 2>/dev/null)" || return 0
+    while IFS= read -r m; do
+        [[ -n $m ]] || continue
+        members_set+="$m "
+    done <<< "$members_raw"
+
+    local -a expected=()
+    read -ra expected <<< "$forced_cidrs" || true
+    for cidr in ${expected[@]+"${expected[@]}"}; do
+        [[ -n $cidr ]] || continue
+        norm="${cidr%/32}"
+        if [[ $members_set != *" $norm "* ]]; then
+            return 0
+        fi
+    done
+
+    local xray_chain="${XRAY_CHAIN:-$(_vpnonly_state_get XRAY_CHAIN 2>/dev/null || true)}"
+    xray_chain="${xray_chain:-XRAY_TPROXY}"
+    if fw_chain_exists mangle "$xray_chain" && ! _vpnonly_xray_has_forced_bypass "$xray_chain"; then
+        return 0
+    fi
+
+    return 1
+}
+
+# -------------------------------------------------------------------------------------------------
 # vpnonly_needs_repair - fast drift check (no jq, no config.sh) for cmd_ensure_routes
 # -------------------------------------------------------------------------------------------------
-# Returns 0 (needs repair) if VPN_ONLY_STATE_FILE is active AND either Layer 1 (FORWARD pos 1,
-# OUTPUT pos 1, non-empty VPD_VPN_ONLY) or any recorded Layer 2 route (when LAYER2_ACTIVE=1) is
-# missing/displaced. Returns 1 when healthy or inactive.
+# Returns 0 (needs repair) if VPN_ONLY_STATE_FILE is active AND any always-on protection drifted:
+#   - Layer 1 (LAYER1_OK=0, FORWARD pos 1, OUTPUT pos 1, non-empty VPD_VPN_ONLY),
+#   - Layer 2 (any recorded proto 199 route missing when LAYER2_ACTIVE=1), OR
+#   - Forced-service Xray bypass (VPD_VPN_ONLY_FORCED missing members or live XRAY_CHAIN missing
+#     Rule 4b before -j TPROXY, including while TUN_DIR_STOPPED_FILE or VPD_STOPPED_FILE is set).
+# Returns 1 when healthy or inactive.
 # -------------------------------------------------------------------------------------------------
 vpnonly_needs_repair() {
     vpnonly_active || return 1
@@ -2100,6 +2145,10 @@ vpnonly_needs_repair() {
         fi
     fi
 
+    if _vpnonly_forced_bypass_needs_repair; then
+        return 0
+    fi
+
     return 1
 }
 
@@ -2111,7 +2160,7 @@ vpnonly_needs_repair() {
 #   1. any CIDR in FORCED_CIDRS is missing from VPD_VPN_ONLY_FORCED,
 #   2. live mangle XRAY_CHAIN exists without Rule 4b before -j TPROXY, OR
 #   3. $GUARD_STATE_DIR/svcroute.lines is missing, empty, or untrusted (symlink / not owned), or
-#      any recorded line is missing from live ip rules.
+#      any recorded line is missing from live ip rules, or stale svcroute prefs linger.
 # Returns 1 when healthy, inactive, or stopped (VPD_STOPPED_FILE or TUN_DIR_STOPPED_FILE present).
 # -------------------------------------------------------------------------------------------------
 vpnonly_routes_needs_repair() {
@@ -2126,26 +2175,7 @@ vpnonly_routes_needs_repair() {
     forced_cidrs="$(_vpnonly_state_get FORCED_CIDRS || true)"
     [[ -n $forced_cidrs ]] || return 1
 
-    local members_raw members_set=" " m cidr norm
-    members_raw="$(_vpnonly_ipset_members "$VPN_ONLY_FORCED_IPSET" 2>/dev/null)" || return 0
-    while IFS= read -r m; do
-        [[ -n $m ]] || continue
-        members_set+="$m "
-    done <<< "$members_raw"
-
-    local -a expected=()
-    read -ra expected <<< "$forced_cidrs" || true
-    for cidr in ${expected[@]+"${expected[@]}"}; do
-        [[ -n $cidr ]] || continue
-        norm="${cidr%/32}"
-        if [[ $members_set != *" $norm "* ]]; then
-            return 0
-        fi
-    done
-
-    local xray_chain="${XRAY_CHAIN:-$(_vpnonly_state_get XRAY_CHAIN 2>/dev/null || true)}"
-    xray_chain="${xray_chain:-XRAY_TPROXY}"
-    if fw_chain_exists mangle "$xray_chain" && ! _vpnonly_xray_has_forced_bypass "$xray_chain"; then
+    if _vpnonly_forced_bypass_needs_repair; then
         return 0
     fi
 

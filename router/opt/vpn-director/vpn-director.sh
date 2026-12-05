@@ -1166,11 +1166,13 @@ _routes_cron_wanted() {
 ###################################################################################################
 # cmd_ensure_routes - the minute check: VPN-only drift, the fuse, and lost tunnel routes
 # -------------------------------------------------------------------------------------------------
-# VPN-only services survive full stop, so VPN-only direct-WAN drift (vpnonly_needs_repair) is
-# checked BEFORE returning on VPD_STOPPED_FILE: first try the fast POSIX fwsnap-restore.sh filter
-# (no lock, no jq, no config), and only if Layer 1 or Layer 2 is still drifted acquire the lock,
-# re-check, and run "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply" without removing
-# VPD_STOPPED_FILE (never reinstalling svcroute rules while stopped).
+# VPN-only services survive full stop and stop tunnel, so always-on protection drift
+# (vpnonly_needs_repair: Layer 1, Layer 2, VPD_VPN_ONLY_FORCED membership, and Rule 4b in live
+# XRAY_TPROXY) is checked BEFORE returning on VPD_STOPPED_FILE: first try the fast POSIX
+# fwsnap-restore.sh filter (no lock, no jq, no config), and only if protection is still drifted
+# acquire the lock, re-check, and run "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply" without
+# removing VPD_STOPPED_FILE or TUN_DIR_STOPPED_FILE (never reinstalling svcroute rules while
+# stopped).
 #
 # When VPD_STOPPED_FILE is absent, also checks the fuse (guard_fuse_check), and when
 # TUN_DIR_STOPPED_FILE is absent checks lost tunnel routes (vpd_routes_missing) and forced-tunnel
