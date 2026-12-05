@@ -1022,6 +1022,67 @@ async function test(name, fn) {
     }
   })
 
+  await test('configured_tunnels unlisted by platform appear in select with (unknown) and trigger confirmUnlistedTunnel', async () => {
+    const http = makeHTTP()
+    http.set('/api/vpn-only', {
+      ...anthropicOff,
+      configured_tunnels: ['awg9', 'ovpnc1', 'XRAY'],
+    })
+    const page = instantiateSettings(http, { confirmReply: false })
+    await page.mount()
+
+    const opts = selectOptions(findPolicySelect(page))
+    // ovpnc1 is deduplicated (keeps platform description); awg9 appears with (unknown); invalid XRAY is skipped.
+    assert.equal(opts.filter(o => o.value === 'tunnel:ovpnc1').length, 1)
+    assert.equal(opts.find(o => o.value === 'tunnel:ovpnc1').label, 'Force via ovpnc1 — Netherlands')
+    const awg9Opt = opts.find(o => o.value === 'tunnel:awg9')
+    assert.ok(awg9Opt, 'Expected configured unlisted tunnel awg9 in <select>')
+    assert.equal(awg9Opt.label, 'Force via awg9 (unknown)')
+    assert.equal(awg9Opt.disabled, false)
+    assert.equal(opts.some(o => o.value === 'tunnel:XRAY'), false)
+
+    // Selecting awg9 prompts confirmUnlistedTunnel: Cancel reverts with 0 POSTs, OK sends POST.
+    const cancelTarget = { value: 'tunnel:awg9' }
+    await findPolicySelect(page).props.onChange({ target: cancelTarget })
+    assert.equal(page.confirms.length, 1)
+    assert.match(page.confirms[0], /awg9 is not on the router's tunnel list/)
+    assert.equal(http.requests.filter(r => r.method === 'POST').length, 0)
+    assert.equal(cancelTarget.value, 'off')
+
+    page.setConfirm(true)
+    const okTarget = { value: 'tunnel:awg9' }
+    const okPromise = findPolicySelect(page).props.onChange({ target: okTarget })
+    assert.equal(page.confirms.length, 2)
+    const postReq = http.pending('/api/vpn-only', 'POST')[0]
+    assert.ok(postReq)
+    assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'tunnel', tunnel: 'awg9' })
+    http.answer(postReq, { ok: true })
+    await okPromise
+
+    // When /api/platform fails, configured_tunnels appear WITHOUT (unknown) suffix and select without confirm.
+    const httpErr = makeHTTP()
+    httpErr.failGet('/api/platform', { response: { status: 503, data: { error: 'platform down' } } })
+    httpErr.set('/api/vpn-only', {
+      ...anthropicOff,
+      configured_tunnels: ['awg9'],
+    })
+    const pageErr = instantiateSettings(httpErr)
+    await pageErr.mount()
+
+    const errOpt = selectOptions(findPolicySelect(pageErr)).find(o => o.value === 'tunnel:awg9')
+    assert.ok(errOpt, 'Expected configured tunnel awg9 when platform fails')
+    assert.equal(errOpt.label, 'Force via awg9')
+
+    const errTarget = { value: 'tunnel:awg9' }
+    const errPromise = findPolicySelect(pageErr).props.onChange({ target: errTarget })
+    assert.equal(pageErr.confirms.length, 0, 'Must not prompt unknown confirm when platform failed')
+    const errPost = httpErr.pending('/api/vpn-only', 'POST')[0]
+    assert.ok(errPost)
+    assert.deepEqual(errPost.body, { service: 'anthropic', mode: 'tunnel', tunnel: 'awg9' })
+    httpErr.answer(errPost, { ok: true })
+    await errPromise
+  })
+
   console.log(`RESULT ${passes} PASS / ${failures} FAIL`)
   if (failures > 0) process.exit(1)
 })()

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
@@ -31,15 +32,44 @@ type vpnOnlyServiceItem struct {
 
 // vpnOnlyResponse is the JSON payload returned by GET /api/vpn-only.
 type vpnOnlyResponse struct {
-	RuntimeKnown bool                 `json:"runtime_known"`
-	RuntimeError string               `json:"runtime_error"`
-	Stopped      bool                 `json:"stopped"`
-	IPv6Enabled  bool                 `json:"ipv6_enabled"`
-	Layer1OK     bool                 `json:"layer1_ok"`
-	Layer2Active bool                 `json:"layer2_active"`
-	Layer2Routes int                  `json:"layer2_routes"`
-	LastError    string               `json:"last_error"`
-	Services     []vpnOnlyServiceItem `json:"services"`
+	RuntimeKnown      bool                 `json:"runtime_known"`
+	RuntimeError      string               `json:"runtime_error"`
+	Stopped           bool                 `json:"stopped"`
+	IPv6Enabled       bool                 `json:"ipv6_enabled"`
+	Layer1OK          bool                 `json:"layer1_ok"`
+	Layer2Active      bool                 `json:"layer2_active"`
+	Layer2Routes      int                  `json:"layer2_routes"`
+	LastError         string               `json:"last_error"`
+	ConfiguredTunnels []string             `json:"configured_tunnels,omitempty"`
+	Services          []vpnOnlyServiceItem `json:"services"`
+}
+
+func configuredVPNOnlyTunnels(cfg *vpnconfig.VPNDirectorConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	for name := range cfg.TunnelDirector.Tunnels {
+		if vpnconfig.ValidateVPNOnlyTunnel(name) == nil {
+			seen[name] = struct{}{}
+		}
+	}
+	if cfg.VPNOnly != nil {
+		for _, name := range cfg.VPNOnly.Routes {
+			if vpnconfig.ValidateVPNOnlyTunnel(name) == nil {
+				seen[name] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // setVPNOnlyRequest is the expected JSON body for POST /api/vpn-only.
@@ -67,7 +97,8 @@ func handleGetVPNOnly(deps *Deps) http.HandlerFunc {
 
 		catalog := vpnconfig.KnownVPNOnlyServices()
 		resp := vpnOnlyResponse{
-			Services: make([]vpnOnlyServiceItem, 0, len(catalog)),
+			ConfiguredTunnels: configuredVPNOnlyTunnels(cfg),
+			Services:          make([]vpnOnlyServiceItem, 0, len(catalog)),
 		}
 
 		status, statusErr := deps.VPN.VPNOnlyStatus()

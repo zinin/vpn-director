@@ -139,6 +139,11 @@ function servicePolicyOptions(svc: VPNOnlyServiceItem): VPNOnlyPolicyOption[] {
     opts.push({ value: val, label: `Force via ${tunnel}${suffix}` })
   }
 
+  for (const t of vpnOnly.value?.configured_tunnels ?? []) {
+    if (isValidTunnelTarget(t)) {
+      ensureTunnelOption(t)
+    }
+  }
   if (svc.mode === 'tunnel') {
     ensureTunnelOption(svc.tunnel)
   }

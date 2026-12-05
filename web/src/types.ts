@@ -266,5 +266,6 @@ export interface VPNOnlyResponse {
   layer2_active: boolean
   layer2_routes: number
   last_error: string
+  configured_tunnels?: string[]
   services: VPNOnlyServiceItem[] | null
 }

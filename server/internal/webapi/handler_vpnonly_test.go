@@ -1569,3 +1569,77 @@ func TestHandleReapplyVPNOnly(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleGetVPNOnly_ConfiguredTunnels(t *testing.T) {
+	t.Run("collects sorted unique valid tunnels from TunnelDirector and VPNOnly.Routes", func(t *testing.T) {
+		deps := newTestDeps(t)
+		deps.Config = &mockConfig{
+			cfg: &vpnconfig.VPNDirectorConfig{
+				TunnelDirector: vpnconfig.TunnelDirectorConfig{
+					Tunnels: map[string]vpnconfig.TunnelConfig{
+						"wgc2":   {},
+						"ovpnc1": {},
+						"main":   {},
+						"XRAY":   {},
+						"wg:0":   {},
+					},
+				},
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes: map[string]string{
+						"anthropic": "awg1",
+						"dup":       "ovpnc1",
+						"bad_xray":  "xray",
+						"bad_dot":   "..",
+						"bad_empty": "",
+					},
+				},
+			},
+		}
+		deps.VPN = &mockVPN{vpnOnlyStatus: vpnconfig.VPNOnlyRuntimeStatus{Active: false, Services: []string{}}}
+
+		rec := httptest.NewRecorder()
+		handleGetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("GET", "/api/vpn-only", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp vpnOnlyResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		want := []string{"awg1", "ovpnc1", "wgc2"}
+		if len(resp.ConfiguredTunnels) != len(want) {
+			t.Fatalf("configured_tunnels = %v, want %v", resp.ConfiguredTunnels, want)
+		}
+		for i := range want {
+			if resp.ConfiguredTunnels[i] != want[i] {
+				t.Errorf("configured_tunnels[%d] = %q, want %q", i, resp.ConfiguredTunnels[i], want[i])
+			}
+		}
+	})
+
+	t.Run("omits configured_tunnels when none are valid", func(t *testing.T) {
+		deps := newTestDeps(t)
+		deps.Config = &mockConfig{
+			cfg: &vpnconfig.VPNDirectorConfig{
+				TunnelDirector: vpnconfig.TunnelDirectorConfig{
+					Tunnels: map[string]vpnconfig.TunnelConfig{"main": {}, "xray": {}},
+				},
+			},
+		}
+		deps.VPN = &mockVPN{}
+
+		rec := httptest.NewRecorder()
+		handleGetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("GET", "/api/vpn-only", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var raw map[string]interface{}
+		if err := json.NewDecoder(rec.Body).Decode(&raw); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if _, has := raw["configured_tunnels"]; has {
+			t.Errorf("expected configured_tunnels to be omitted when empty, got %v", raw["configured_tunnels"])
+		}
+	})
+}
