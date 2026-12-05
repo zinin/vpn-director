@@ -423,6 +423,61 @@ _apply_all_routing() {
 }
 
 ###################################################################################################
+# _recover_xray_fuse_while_tunnel_stopped <vpnonly_broken> - restore Xray and the fuse alone
+# -------------------------------------------------------------------------------------------------
+# Called under the vpn-director lock by cmd_ensure_routes when the fuse is blown while
+# TUN_DIR_STOPPED_FILE is in place: restores Xray (and VPN-only direct block if drifted) and
+# commits Xray's fuse anchor without calling tunnel_apply or removing TUN_DIR_STOPPED_FILE.
+###################################################################################################
+_recover_xray_fuse_while_tunnel_stopped() {
+    local vpnonly_broken="${1:-0}"
+    _load_modules
+    if UNLESS_STOPPED=1 _skip_when_stopped apply; then
+        return 0
+    fi
+
+    _VPNONLY_APPLY_FAILED=0
+    if [[ $vpnonly_broken -eq 1 ]]; then
+        _apply_vpnonly_soft
+    fi
+
+    local required_ipsets
+    required_ipsets=$(tproxy_get_required_ipsets)
+    if [[ -n $required_ipsets ]]; then
+        # shellcheck disable=SC2086
+        _ensure_ipsets $required_ipsets
+    fi
+
+    local attempt rc committed=0
+    for attempt in 1 2 3; do
+        tproxy_apply
+        _prune_keeping "$(tunnel_clients)"
+        rc=0
+        guard_fuse_commit || rc=$?
+        if [[ $rc -ne 2 ]]; then
+            committed=1
+            break
+        fi
+        if [[ $attempt -lt 3 ]]; then
+            log -l WARN "The ip rules changed under the apply; applying Xray routing again (attempt $((attempt + 1)) of 3)"
+        fi
+    done
+    if [[ $committed -eq 0 ]]; then
+        log -l ERROR "The fuse's anchor did not go in after 3 attempts; protected clients are refused until an apply puts it in"
+        guard_fuse_withdraw
+        rm -f "$XRAY_TPROXY_READY"
+    fi
+
+    _routes_cron_sync
+    if [[ $vpnonly_broken -eq 1 ]]; then
+        FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
+    else
+        FWSNAP_SKIP_FILTER=1 fwsnap_save
+    fi
+    return 0
+}
+
+###################################################################################################
 # --unless-stopped is for automatic callers - watchd's subscription watch. Once stop has
 # left its marker, only an apply without it turns routing back on. The commands check right after
 # taking the lock, so an apply that queued behind that stop still sees the marker it left.
@@ -1217,7 +1272,10 @@ cmd_ensure_routes() {
         log "Tunnel interface back without its route: ${missing//$'\n'/ }; applying Tunnel Director"
     fi
     [[ $vpnonly_broken -eq 1 || $vpnonly_routes_broken -eq 1 || $fuse -eq 1 || -n $missing ]] || return 0
-    if [[ $fuse -eq 1 ]]; then
+    if [[ $fuse -eq 1 && -e $tun_stopped ]]; then
+        log "Tunnel Director is stopped; restoring Xray and the fuse without starting Tunnel Director"
+        _recover_xray_fuse_while_tunnel_stopped "$vpnonly_broken"
+    elif [[ $fuse -eq 1 ]]; then
         # The fuse comes back with a full apply alone: only its commit puts the anchor in.
         # Full apply also enforces VPN-only before boot wait and country ipsets.
         UNLESS_STOPPED=1 COMPONENT=all cmd_apply

@@ -3229,6 +3229,72 @@ EOF
     [ ! -e "$TUN_DIR_STOPPED_FILE" ]
 }
 
+@test "vpn-director: ensure-routes recovers blown Xray fuse while TUN_DIR_STOPPED_FILE stays in place without restarting Tunnel Director" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+    assert_line $'0:\tfrom 192.168.1.100 iif br0 goto 1'
+    assert_line $'0:\tfrom 192.168.50.0/24 iif br0 goto 1'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+
+    # Stop Tunnel Director alone: Xray's fuse pairs and anchor stay active while TD and svcroute stop.
+    run_cli stop tunnel
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    [ ! -e "$VPD_STOPPED_FILE" ]
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+    assert_line $'0:\tfrom 192.168.1.100 iif br0 goto 1'
+    assert_line $'0:\tfrom 192.168.1.100 iif br0 prohibit'
+    refute_line --partial "192.168.50.0/24"
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+
+    # Simulate a Merlin firmware flush wiping the pref 1 anchor and ip rules while pref 0 pairs remain.
+    ip rule flush
+    iptables -t mangle -F XRAY_TPROXY
+    run ip rule show
+    refute_line $'1:\tfrom all nop'
+    assert_line $'0:\tfrom 192.168.1.100 iif br0 goto 1 [unresolved]'
+
+    # ensure-routes must restore Xray (with Rule 4b), Xray's fuse pairs, and the pref 1 anchor
+    # WITHOUT removing TUN_DIR_STOPPED_FILE or recreating TUN_DIR / svcroute.
+    run_cli ensure-routes
+    assert_success
+    assert_output --partial "Tunnel Director is stopped; restoring Xray and the fuse without starting Tunnel Director"
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    [ ! -e "$VPD_STOPPED_FILE" ]
+
+    # Tunnel Director and svcroute remain stopped.
+    run iptables -t mangle -S TUN_DIR
+    assert_failure
+    run ip rule show
+    refute_line --partial "16382:"
+    refute_line --partial "16383:"
+    refute_line --partial "192.168.50.0/24"
+
+    # Xray chain (with Rule 4b), VPD_VPN_ONLY_FORCED, Xray fuse pairs, and pref 1 anchor are restored.
+    assert_line $'1:\tfrom all nop'
+    assert_line $'0:\tfrom 192.168.1.100 iif br0 goto 1'
+    assert_line $'0:\tfrom 192.168.1.100 iif br0 prohibit'
+    assert_line $'200:\tfrom all fwmark 0x100/0x100 lookup wan0'
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_success
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    assert_line "-A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100"
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.active == true and .stopped == false and .routes.anthropic.state == "stopped" and .routes.anthropic.bypass_ok == true' >/dev/null
+}
+
 @test "vpn-director: stop vpn-only with corrupt config after mangle flush clears svcroute, flushes not destroys VPD_VPN_ONLY_FORCED, and fwsnap-restore mangle succeeds" {
     forced_env_init
     forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
