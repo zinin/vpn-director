@@ -1024,3 +1024,104 @@ func TestReconcileVPNOnlyService(t *testing.T) {
 		})
 	}
 }
+
+func TestVPNOnlyConfig_UnmarshalJSON_NonStringAndShapeParity(t *testing.T) {
+	t.Run("non-string route values map to ? and fail closed without breaking LoadVPNDirectorConfig", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			val  string
+		}{
+			{"number", `42`},
+			{"bool true", `true`},
+			{"bool false", `false`},
+			{"null", `null`},
+			{"array", `["ovpnc1"]`},
+			{"object", `{"id":"ovpnc1"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "vpn-director.json")
+				raw := `{"vpn_only":{"services":["anthropic"],"routes":{"anthropic":` + tc.val + `}}}`
+				if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+				cfg, err := LoadVPNDirectorConfig(path)
+				if err != nil {
+					t.Fatalf("LoadVPNDirectorConfig(%s) failed: %v", tc.name, err)
+				}
+				mode, tun := VPNOnlyPolicy(cfg, "anthropic")
+				if mode != VPNOnlyModeTunnel || tun != "?" {
+					t.Fatalf("VPNOnlyPolicy = (%q, %q), want (tunnel, \"?\")", mode, tun)
+				}
+				if err := ValidateVPNOnlyTunnel(tun); !errors.Is(err, ErrInvalidVPNOnlyTunnel) {
+					t.Errorf("ValidateVPNOnlyTunnel(%q) = %v, want ErrInvalidVPNOnlyTunnel", tun, err)
+				}
+			})
+		}
+	})
+
+	t.Run("valid string and empty string routes alongside non-string values", func(t *testing.T) {
+		raw := `{"services":["anthropic"],"routes":{"anthropic":"ovpnc1","bad_num":42,"bad_null":null,"bad_arr":[],"empty_str":""}}`
+		var vc VPNOnlyConfig
+		if err := json.Unmarshal([]byte(raw), &vc); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		want := map[string]string{
+			"anthropic": "ovpnc1",
+			"bad_num":   "?",
+			"bad_null":  "?",
+			"bad_arr":   "?",
+			"empty_str": "",
+		}
+		if !reflect.DeepEqual(vc.Routes, want) {
+			t.Fatalf("Routes = %#v, want %#v", vc.Routes, want)
+		}
+	})
+
+	t.Run("omitted, null, and non-object routes decode as nil and omit on marshal", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{"omitted", `{"services":["anthropic"]}`},
+			{"null", `{"services":["anthropic"],"routes":null}`},
+			{"array", `{"services":["anthropic"],"routes":[]}`},
+			{"number", `{"services":["anthropic"],"routes":123}`},
+			{"string", `{"services":["anthropic"],"routes":"ovpnc1"}`},
+			{"bool", `{"services":["anthropic"],"routes":true}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var vc VPNOnlyConfig
+				if err := json.Unmarshal([]byte(tc.raw), &vc); err != nil {
+					t.Fatalf("unmarshal(%s): %v", tc.name, err)
+				}
+				if vc.Routes != nil {
+					t.Fatalf("Routes = %#v, want nil", vc.Routes)
+				}
+				out, err := json.Marshal(vc)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				if strings.Contains(string(out), `"routes"`) {
+					t.Errorf("marshalled JSON must omit routes, got %s", out)
+				}
+			})
+		}
+	})
+
+	t.Run("explicit empty routes object decodes as non-nil empty map and marshals routes:{}", func(t *testing.T) {
+		var vc VPNOnlyConfig
+		if err := json.Unmarshal([]byte(`{"services":["anthropic"],"routes":{}}`), &vc); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if vc.Routes == nil || len(vc.Routes) != 0 {
+			t.Fatalf("Routes = %#v, want non-nil empty map", vc.Routes)
+		}
+		out, err := json.Marshal(vc)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if string(out) != `{"services":["anthropic"],"routes":{}}` {
+			t.Errorf("marshalled JSON = %s, want {\"services\":[\"anthropic\"],\"routes\":{}}", out)
+		}
+	})
+}

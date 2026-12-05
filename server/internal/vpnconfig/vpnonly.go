@@ -1,6 +1,7 @@
 package vpnconfig
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +54,50 @@ func (c VPNOnlyConfig) MarshalJSON() ([]byte, error) {
 		plain
 		Routes *map[string]string `json:"routes,omitempty"`
 	}{plain: plain(c), Routes: routes})
+}
+
+// UnmarshalJSON decodes VPNOnlyConfig matching router/opt/vpn-director/lib/config.sh:
+// absent, null, or non-object "routes" leaves Routes == nil (preserving Case 3
+// recovery); an object "routes" allocates a non-nil map (preserving explicit
+// "routes": {}) and maps any non-string value (number, bool, null, array,
+// object) to "?" so hand-edited configs fail closed instead of blocking startup.
+func (c *VPNOnlyConfig) UnmarshalJSON(data []byte) error {
+	var aux struct {
+		Services []string        `json:"services"`
+		Routes   json.RawMessage `json:"routes"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	c.Services = aux.Services
+	c.Routes = nil
+
+	trimmed := bytes.TrimSpace(aux.Routes)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] != '{' {
+		return nil
+	}
+
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+		return err
+	}
+	routes := make(map[string]string, len(rawMap))
+	for k, rawVal := range rawMap {
+		tv := bytes.TrimSpace(rawVal)
+		if len(tv) > 0 && tv[0] == '"' {
+			var s string
+			if err := json.Unmarshal(tv, &s); err == nil {
+				routes[k] = s
+				continue
+			}
+		}
+		routes[k] = "?"
+	}
+	c.Routes = routes
+	return nil
 }
 
 // VPNOnlyServiceSpec describes one static service entry in the VPN-only
