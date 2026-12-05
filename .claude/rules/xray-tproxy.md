@@ -168,7 +168,7 @@ In `vpn-director.json`:
 | `xray.exclude_sets` | `[]` | Country codes/ipsets to skip |
 | `advanced.xray.tproxy_port` | `12345` | Xray dokodemo-door port |
 | `advanced.xray.route_table` | `100` | ip route table number |
-| `advanced.xray.rule_pref` | `200` | ip rule priority. Below the direct rule (`pref_base + 2 × field_max`, 16894 with the defaults; `lib/guard.sh`): a packet TPROXY takes carries the direct mark too, and meeting the direct rule first it would go to main and be dropped. A decimal number without a leading zero: ip reads `0x4200` as 16896 and `016000` as octal. `guard_layout_check` refuses, with an ERROR, a value set otherwise, one at or above that preference and one at or below 1, the fuse's anchor |
+| `advanced.xray.rule_pref` | `200` | ip rule priority. Below the direct rule (`pref_base + 2 × field_max`, 16894 with the defaults; `lib/guard.sh`): a packet TPROXY takes carries the direct mark too, and meeting the direct rule first it would go to main and be dropped. A decimal number without a leading zero: ip reads `0x4200` as 16896 and `016000` as octal. `guard_layout_check` refuses, with an ERROR, a value set otherwise, one at or above that preference, one at or below 1 (the fuse's anchor), and — when `VPN_ONLY_ROUTES` is non-empty — `pref_base - 2` or `pref_base - 1` (`svcroute` preferences) |
 | `advanced.xray.fwmark` | `0x100` | Routing fwmark (bit 8) |
 | `advanced.xray.fwmark_mask` | `0x100` | Fwmark mask |
 | `advanced.xray.chain` | `XRAY_TPROXY` | mangle chain name |
@@ -188,6 +188,7 @@ put the inbound back on 12345.
 |------|------|---------|
 | `XRAY_CLIENTS_IPSET` | `hash:net` | Source clients |
 | `TPROXY_BYPASS` | `hash:net` | Bypass set (servers + user excludes + OpenVPN endpoints) |
+| `VPD_VPN_ONLY_FORCED` | `hash:net` | Forced-tunnel VPN-only CIDRs (`lib/vpnonly.sh` owns its entries; `tproxy.sh` creates with `-exist` and references via Rule 4b; never destroyed at runtime so `fwsnap/mangle.rules` stays restorable) |
 
 ## Chain Structure
 
@@ -197,7 +198,8 @@ PREROUTING (pos 1)
           ├─ ! src clients → RETURN
           ├─ → MARK 0x200 (direct)
           ├─ → PPE                     (Keenetic only)
-          ├─ dst servers → RETURN
+          ├─ dst servers → RETURN                       (TPROXY_BYPASS)
+          ├─ dst VPD_VPN_ONLY_FORCED → RETURN           (Rule 4b: forced-tunnel VPN-only bypass)
           ├─ dst 127.0.0.0/8 → RETURN
           ├─ dst 10.0.0.0/8 → RETURN
           ├─ dst 172.16.0.0/12 → RETURN
@@ -216,7 +218,17 @@ mangle INPUT (Keenetic, pos 1):
 
 Every packet of an Xray client gets the direct mark (`advanced.tunnel_director.direct_mark`,
 `0x200`; `lib/guard.sh`) right after rule 1. What the RETURNs let go leaves the chain with it, and
-so does a protocol TPROXY does not take, such as ICMP. The direct rule at 16894,
+so does a protocol TPROXY does not take, such as ICMP. For forced-tunnel VPN-only CIDRs, Rule 4b
+(`-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN`, placed right after `TPROXY_BYPASS`) returns
+the packet without Xray's `0x100` mark so `ip rule` at `pref_base - 2`/`- 1` (`16382`/`16383`)
+routes it strictly into the chosen tunnel's table (or `prohibit` if down) ahead of `TUN_DIR` and the
+direct rule. `_tproxy_build_chain` creates `VPD_VPN_ONLY_FORCED` with `-exist` without modifying its
+entries (a failure sets `narrow_rc=1` and withholds `XRAY_TPROXY_READY` just like `TPROXY_BYPASS`);
+`lib/vpnonly.sh` owns its members and only **flushes** (never destroys) it on disable or config-independent
+`stop vpn-only` so `fwsnap/mangle.rules` remains restorable; `tproxy_stop` leaves `VPD_VPN_ONLY_FORCED`
+untouched. If a pre-upgrade `XRAY_TPROXY` lacks Rule 4b when `apply vpn-only` enables forced routing,
+`vpn-director.sh` inserts Rule 4b in-place without invoking `tproxy_apply` or DNS resolution. For
+normal bypassed/excluded traffic, the direct rule at 16894,
 `fwmark 0x200/0x200 lookup main`, sends it to main ahead of the guards, which would refuse it. A
 packet TPROXY takes gets Xray's mark beside it and meets the rule at 200 first. `TUN_DIR` tests
 its own field alone, so what Xray lets through of a client that is on a tunnel too is still

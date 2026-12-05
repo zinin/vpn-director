@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/zinin/vpn-director/master/install.s
 # VPN Director CLI
 /opt/vpn-director/vpn-director.sh status              # Show all status
 /opt/vpn-director/vpn-director.sh apply               # Apply configuration
-/opt/vpn-director/vpn-director.sh stop                # Stop Xray/routing; fence automation, leave daemons & vpn-only block running
+/opt/vpn-director/vpn-director.sh stop                # Stop Xray/routing (incl. forced vpn-only routes); fence automation, leave daemons & vpn-only direct-WAN block running
 /opt/vpn-director/vpn-director.sh restart             # Restart Xray, rebuild all in place without a stop
 /opt/vpn-director/vpn-director.sh update              # Update ipsets + reapply; --force also accepts a list that shrank
 /opt/vpn-director/vpn-director.sh update --accept CC=FP  # Take the refused file of CC the bot asked about (its button runs this; FP: pending[].fingerprint in freshness.json)
@@ -27,9 +27,9 @@ curl -fsSL https://raw.githubusercontent.com/zinin/vpn-director/master/install.s
 
 # Component-specific commands
 /opt/vpn-director/vpn-director.sh status tunnel       # Tunnel Director status only
-/opt/vpn-director/vpn-director.sh status vpn-only     # VPN-only direct-WAN block status (--json for live kernel JSON)
-/opt/vpn-director/vpn-director.sh apply vpn-only      # Apply VPN-only direct-WAN block alone (leaves stopped marker intact)
-/opt/vpn-director/vpn-director.sh stop vpn-only       # Config-independent teardown of VPN-only direct-WAN block
+/opt/vpn-director/vpn-director.sh status vpn-only     # VPN-only services status: direct-WAN block + forced-tunnel routes (--json for live kernel JSON)
+/opt/vpn-director/vpn-director.sh apply vpn-only      # Apply VPN-only policy alone (zero DNS/network; updates forced routes if running; leaves stopped markers intact)
+/opt/vpn-director/vpn-director.sh stop vpn-only       # Config-independent teardown of VPN-only block, forced ipset flush, and svcroute rules
 /opt/vpn-director/vpn-director.sh restart xray        # Restart the Xray process, TPROXY applied again in place
 /opt/vpn-director/vpn-director.sh restart xray-process  # Restart the Xray process, TPROXY rules kept
 
@@ -74,9 +74,9 @@ cd server && go run ./cmd/watchd --dev
 | `router/opt/vpn-director/lib/ipset.sh` | IPSet module: ensure, update, status |
 | `router/opt/vpn-director/lib/tunnel.sh` | Tunnel Director module: apply, stop, status |
 | `router/opt/vpn-director/lib/tproxy.sh` | Xray TPROXY module: apply, stop, status |
-| `router/opt/vpn-director/lib/vpnonly.sh` | VPN-Only Services direct-WAN IPv4 block (`filter` `VPD_VPN_ONLY` + guarded `proto 199` `table main` routes): apply, config-independent stop, drift check, status |
+| `router/opt/vpn-director/lib/vpnonly.sh` | VPN-Only Services (`block` direct-WAN IPv4 + `tunnel` forced routing): strict `filter` `VPD_VPN_ONLY`, `VPD_VPN_ONLY_FORCED` Xray bypass, guarded `proto 199` `table main` routes, config/state recovery, drift checks, live JSON status |
 | `router/opt/vpn-director/lib/vpnonly-services.json` | Static VPN-only service catalog (single source of truth; Go parity tested in `server/internal/vpnconfig/vpnonly.go`) |
-| `router/opt/vpn-director/lib/guard.sh` | ip rule guards by source and LAN interface (16895-16898) and the direct rule (`fwmark 0x200/0x200 lookup main`, 16894): what keeps protected clients off the WAN while a firmware rebuild has taken our chains away; the fuse at pref 0 and its anchor at pref 1: what refuses them while a WAN event on Merlin has flushed the ip rules |
+| `router/opt/vpn-director/lib/guard.sh` | Forced service `svcroute` rules (`pref_base - 2`/`- 1`, 16382–16383, excluded from fuse), ip rule guards by source and LAN interface (16895–16898), direct rule (`fwmark 0x200/0x200 lookup main`, 16894), and Merlin's pref 0 fuse + pref 1 anchor |
 | `router/opt/vpn-director/lib/fwsnap.sh` | Snapshot of our mangle, nat, and filter (`VPD_VPN_ONLY`) rules after every apply (`/tmp/vpn-director/fwsnap/`); full `stop` removes `mangle.rules` and `nat.rules` while keeping `filter.rules` until `stop vpn-only` |
 | `router/opt/vpn-director/lib/fwsnap-restore.sh` | POSIX sh the firmware hooks run before their apply: puts the snapshot back (`iptables-restore --noflush`) unless the table still holds our rules; `filter` restores even while stopped |
 | `router/opt/vpn-director/lib/xrayconf.sh` | Xray config.json from a server's stored outbound (legacy VLESS records built), `xray run -test` before it replaces the live one |
@@ -165,7 +165,7 @@ shutdown, durable notification and recovery contracts.
   fills the tunnel's own table (2000+idx, never the firmware's `ovpncN`/`wgcN`); without it the
   peer of a point-to-point address, else the subnet's first host.
 
-**VPN-Only Services**: Opt-in direct-WAN IPv4 block (`vpn_only.services`, e.g. `["anthropic"]`) backed by the static catalog `lib/vpnonly-services.json` (zero network calls in `apply`/`update`/hooks; daily read-only drift alerts in `watchd`). Blocks direct ISP WAN IPv4 egress from all LAN devices and the router itself via Layer 1 (`ipset VPD_VPN_ONLY` + `filter FORWARD`/`OUTPUT` pos 1 `VPD_VPN_ONLY` chain, snapshotted in `fwsnap/filter.rules`) and Layer 2 (guarded `ip route add prohibit ... proto 199 table main`, bounded by optional `advanced.vpn_only.route_max`, default `64`, `0` disables Layer 2). Persists across `vpn-director.sh stop`, `S99vpn-director stop`/`restart`, and firmware firewall rebuilds; disarmed only by an explicit disable (`"vpn_only": {"services": []}` + apply) or config-independent `vpn-director.sh stop vpn-only` — a missing `.vpn_only` key while `/tmp/vpn-director/vpn_only.state` is active preserves live enforcement with a `WARN` to protect against older daemons dropping the key. IPv4 only; warns when router IPv6 is enabled. See `packet-flow.md`, `webui.md`, `telegram-bot.md`, and `watchd.md`.
+**VPN-Only Services**: Opt-in per-service IPv4 policy backed by the static catalog `lib/vpnonly-services.json` (zero network calls in `apply`/`update`/hooks; daily read-only drift alerts in `watchd`). Configured via `vpn_only.services` (superset of enabled IDs, e.g. `["anthropic"]`) and `vpn_only.routes` (`{"anthropic": "ovpnc1"}`; daemons always write explicit `"routes": {}` when clearing routes so a `v0.27.0` daemon stripping `routes` never downgrades live forced routing). Three modes per service: `off`, `block` (block direct ISP WAN IPv4 egress while allowing any VPN), and `tunnel` (force strictly through one Tunnel Director tunnel — OpenVPN, WireGuard, or `tunnel_director.interfaces`, never `xray`/`main` — even if that tunnel has zero regular clients, failing closed if down/unlisted). Enforced by: (1) dedicated `VPD_VPN_ONLY_FORCED` ipset matched by Rule 4b in `XRAY_TPROXY` (flushed on disable/`stop vpn-only`, never destroyed at runtime so `fwsnap/mangle.rules` stays restorable); (2) destination `ip rule`s at `pref_base - 2`/`- 1` (`16382`/`16383`, `from all to <cidr> lookup <table>` + `prohibit`, capped at `VPN_ONLY_FORCED_MAX_PREFIXES=128` prefixes, excluded from Merlin's fuse parts) routing into Tunnel Director's `2000+idx` slots; (3) strict Layer 1 `filter FORWARD`/`OUTPUT` pos 1 `VPD_VPN_ONLY` (`-d <cidr> -o <iface> -j RETURN` + `-d <cidr> -j REJECT` for forced CIDRs, any-VPN `-o` rules for block-only services, snapshotted in `fwsnap/filter.rules`); and (4) Layer 2 guarded `prohibit proto 199` in `table main` (`advanced.vpn_only.route_max`, default `64`, `0` disables Layer 2 only). Full `vpn-director.sh stop` (Option A) and `stop tunnel` (which writes `/tmp/tunnel_director/stopped`) tear down `svcroute` and tunnel tables while leaving `VPD_VPN_ONLY`, `VPD_VPN_ONLY_FORCED`, and Layer 2 active; only an explicit disable or config-independent `stop vpn-only` disarms everything. IPv4 only; warns when router IPv6 is enabled. See `packet-flow.md`, `tunnel-director.md`, `xray-tproxy.md`, `webui.md`, `telegram-bot.md`, and `watchd.md`.
 
 **IPSet Types**: Country sets — 2-letter ISO codes from multi-source download
 

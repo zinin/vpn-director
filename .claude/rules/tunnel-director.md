@@ -56,6 +56,8 @@ Routes LAN client traffic through VPN tunnels. All traffic goes through the tunn
 - A tunnel whose table holds no route refuses its clients' traffic instead of sending it to the WAN (see "The kill switch"); excluded destinations still go direct
 - Order of tunnels in JSON decides which rule a client meets first; a tunnel's fwmark comes from its slot, which it keeps while it has clients (see "Stable slots and the rebuild in place")
 
+- **Route-only slots & `svcroute` rules for `vpn_only.routes`**: `_tunnel_collect_applied` also allocates slots for unique valid tunnel IDs returned by `vpnonly_route_tunnels` (excluding `main`/`xray`), even when a tunnel has zero regular clients (`clients: []` kept for Keenetic `gateway` suppresses the `"has no clients; skipping"` `WARN`; unlisted forced tunnels still get a slot with `skipped_unknown=1` so the hash is withheld and the next apply retries). When `has_client_tunnels == 0` (only route-only slots), `tunnel_apply` skips building/jumping `TUN_DIR` (cleaning up any leftover `TUN_DIR` chain/jumps/tunnel guards and releasing the direct rule if unused) while still managing slots, tables `2000+idx`, default routes, NAT/MSS, `TUN_DIR_ROUTES`, `IFTUNNEL_STATE_FILE`, and forced service routes. `_tunnel_svcroute_sync` installs `from all to <cidr> lookup <table>` + `from all to <cidr> prohibit` (or `prohibit` alone when invalid/routeless) at `pref_base - 2`/`- 1` (`16382`/`16383`) via `guard_sync_svcroute` on both rebuild (Step 1.5, before dropping old slots) and up-to-date paths (where `_tunnel_svcroute_present` triggers repair), writes `$GUARD_STATE_DIR/svcroute.tables`, appends `vpn_only_routes` to `hash_input`, and sets `TUNNEL_SVCROUTE_OK` (`0` sets `incomplete=1` and fails `apply vpn-only`). `tunnel_stop` clears `svcroute` via `guard_clear_svcroute`; `svcroute` is deliberately excluded from Merlin's `_GUARD_FUSE_PARTS`. Under `TUN_DIR_OFFLINE_APPLY=1` (used by zero-network `apply vpn-only`), a valid 2-letter country exclusion whose ipset is not yet loaded sets `incomplete=1` so `TUN_DIR_HASH` is not recorded over a missing exclusion. `tunnel_status` prints a `--- Service Routes (vpn-only) ---` section when live `svcroute` rules exist.
+
 ## Which tunnels the platform lists
 
 `platform_tunnels` lists the firmware's tunnels Tunnel Director may route through; `vpd_tunnels`
@@ -191,7 +193,8 @@ an active VPN-only direct-WAN block (`VPN_ONLY_STATE_FILE`), or the fuse's pairs
 `_routes_cron_wanted`) - runs `vpn-director.sh ensure-routes` every minute: it checks VPN-only drift
 first (restoring `filter` from snapshot or reapplying `vpn-only` even while `stopped`), then when
 running checks tunnel interfaces that are UP with no default in their table (`vpd_routes_missing`,
-running `apply tunnel`) and a blown fuse (`guard_fuse_check`, running a full apply) - under the
+running `apply tunnel`), drifted forced-tunnel rules when `! -e $TUN_DIR_STOPPED_FILE` (`vpnonly_routes_needs_repair`,
+running `UNLESS_STOPPED=1 COMPONENT=tunnel cmd_apply`), and a blown fuse (`guard_fuse_check`, running a full apply) - under the
 lock, or in a later minute while another command holds it (no config, no jq on a quiet minute). The
 interface's own init script can
 run `vpn-director.sh --unless-stopped --wait apply tunnel` after bringing it up - in the background,
@@ -359,7 +362,11 @@ pair.
 - **Pref 1 is ours.** Another owner's rule at pref 1 would resolve the gotos after a flush and let
   the clients through. While one is there the fuse is off: a full apply removes every pair and our
   anchor, names the rule in an ERROR and keeps it in the record `off`, and the minute check leaves
-  the fuse alone. `guard_layout_check` refuses a `pref_base` or a `rule_pref` at or below 1.
+  the fuse alone. `guard_layout_check` refuses a `pref_base` or a `rule_pref` at or below 1, and
+  when `VPN_ONLY_ROUTES` is non-empty additionally requires `pref_base >= 4` (`pref_base - 2 > 1`)
+  and `XRAY_RULE_PREF` neither `pref_base - 2` nor `pref_base - 1`. Forced service routes
+  (`svcroute`) are deliberately excluded from `_GUARD_FUSE_PARTS` so a missing `svcroute` rule
+  never pulls the anchor and cuts off unrelated client traffic.
 - **Stop.** A full stop removes every pair, then the anchor (`guard_fuse_clear`). A component's
   stop (`guard_clear`) removes the pairs of the clients only it guards, and the anchor goes with the
   last pair. A stop puts no pair in.
@@ -522,7 +529,8 @@ changed, when they apply in full, with a WARN (`guard_layout_moved`, `guard_dire
 | `/tmp/tunnel_director/iftunnels` | The applied interface tunnels, `<iface> <table>` per line (`IFTUNNEL_STATE_FILE`) |
 | `/tmp/tunnel_director/routes` | The applied firmware tunnels the platform lists, `<iface> <table>` per line (`TUN_DIR_ROUTES`, `_tunnel_routes_write`): what the minute check looks at beside `iftunnels` (`vpd_routes_missing`) |
 | `/tmp/tunnel_director/routes_cron` | Marker: the cron job of `ensure-routes` is scheduled (`IFTUNNEL_CRON_MARKER`) |
-| `/tmp/vpn-director/guards/{direct,tunnel,xray}` | The preferences the direct rule and each owner's guards last went in at, one line each: `16894`, `16895 16896`, `16897 16898` with the defaults (`GUARD_STATE_DIR`, `lib/guard.sh`) |
+| `/tmp/tunnel_director/stopped` | Marker written by `stop tunnel` (`TUN_DIR_STOPPED_FILE`); respected by `ensure-routes` and `apply vpn-only`, cleared by full `apply`/`apply tunnel`/`restart`/`restart tunnel`/`update`/`stop` |
+| `/tmp/vpn-director/guards/{direct,tunnel,xray,svcroute}` | The preferences the direct rule, each owner's guards, and forced service routes (`16382 16383`) last went in at (`GUARD_STATE_DIR`, `lib/guard.sh`); `svcroute.lines` and `svcroute.tables` persist active `svcroute` lines and `<service> <tunnel> <table>` mappings |
 | `/tmp/vpn-director/guards/fuse/<part>` | The fuse's records ("The fuse"): per part - `direct`, `tunnel.slots`, `tunnel.guards`, `xray.rule`, `xray.guards`, `pairs` - the rules the anchor stands for, as `ip rule show` prints them; `off` the rule at pref 1 that turned the fuse off |
 | `/tmp/vpn-director/fwsnap/{mangle,nat,filter}.rules` | The snapshot of our rules the last apply left, as `iptables-restore --noflush` input (per-rule specs for `nat.rules`), for the firmware hooks to restore after a rebuild of the firewall (`FWSNAP_DIR`, `lib/fwsnap.sh`; `filter.rules` holds `VPD_VPN_ONLY` and survives full `stop`) |
 | `/tmp/tunnel_director/restored` | Marker: a firmware hook put the mangle rules back from the snapshot (`TUN_DIR_RESTORED`, `lib/fwsnap-restore.sh`); the next apply rebuilds, and no apply records the hash while it is there |
@@ -720,6 +728,8 @@ slot's table is never released: it is carrying traffic.
 | `_tunnel_not_carried(clients...)` | Add clients to `TUNNEL_UNCARRIED`, each once |
 | `_tunnel_not_carried_on(tunnel, clients...)` | The same for clients of one tunnel; nothing for `main` |
 | `_tunnel_not_carried_non_rfc1918()` | Add every client of a tunnel outside RFC1918 (the up-to-date path) |
+| `_tunnel_svcroute_sync(slots)` | Sync `pref_base - 2`/`- 1` `svcroute` rules via `guard_sync_svcroute` and write `$GUARD_STATE_DIR/svcroute.tables` (sets `TUNNEL_SVCROUTE_OK`) |
+| `_tunnel_svcroute_present()` | Fast check on the up-to-date path that recorded `svcroute` rules are still live in `ip rule show` |
 
 **Module state variables**:
 - `_tunnel_valid_tables` - space-separated tunnel ids from `vpd_tunnels`
@@ -737,7 +747,8 @@ From `lib/ipset.sh`: `_ipset_exists`, `parse_exclude_sets_from_json`, `TUN_DIR_H
 
 From `lib/guard.sh`: `guard_layout_check`, `guard_direct_mark_hex`, `guard_direct_ensure`,
 `guard_direct_release`, `guard_sync`, `guard_clear`, `guard_status`, `guard_held_reset`,
-`guard_held_add`
+`guard_held_add`, `guard_svcroute_prefs`, `guard_sync_svcroute`, `guard_clear_svcroute`,
+`guard_list_svcroute`
 
 Through the `vpd_*` layer of `lib/iftunnel.sh` (sourced by `common.sh`): `vpd_tunnels`,
 `vpd_tunnel_unlisted_reason`, `vpd_tunnel_table`, `vpd_tunnel_route_ensure`,

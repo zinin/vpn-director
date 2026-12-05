@@ -10,30 +10,55 @@ const sourceRoot = path.join(__dirname, '..', 'src')
 const compilerOptions = { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
 const clone = value => JSON.parse(JSON.stringify(value))
 
+const baseService = {
+  id: 'anthropic',
+  name: 'Anthropic',
+  description: 'Official Anthropic IPv4 subnets (AS399358 / ARIN AP-2440)',
+  asn: 'AS399358',
+  cidrs: ['153.61.0.0/16', '160.79.104.0/21', '216.73.216.0/22'],
+  configured: false,
+  active: false,
+  mode: 'off',
+  tunnel: '',
+  runtime_mode: 'off',
+  runtime_tunnel: '',
+  route_state: '',
+  route_iface: '',
+  route_error: '',
+}
+
+const defaultPlatform = {
+  platform: 'merlin',
+  arch: 'arm64',
+  password_file: '/etc/shadow',
+  lan_ifaces: ['br0'],
+  wan_if: 'eth0',
+  tunnels: [
+    { id: 'ovpnc1', iface: 'tun11', type: 'openvpn', connected: true, description: 'Netherlands' },
+    { id: 'ovpnc2', iface: 'tun12', type: 'openvpn', connected: false, description: 'Germany' },
+    { id: 'wgc1', iface: 'wgc1', type: 'wireguard', connected: true, description: 'WireGuard' },
+    { id: 'awg1', iface: 'awg1', type: 'interface', connected: true, description: '' },
+    { id: 'main', iface: '', type: 'main', connected: true, description: 'Direct WAN' },
+    { id: 'xray', iface: '', type: 'xray', connected: true, description: 'Xray' },
+  ],
+}
+
 const anthropicOff = {
   runtime_known: true,
   runtime_error: '',
+  stopped: false,
   ipv6_enabled: false,
   layer1_ok: false,
   layer2_active: false,
   layer2_routes: 0,
   last_error: '',
-  services: [
-    {
-      id: 'anthropic',
-      name: 'Anthropic',
-      description: 'Official Anthropic IPv4 subnets (AS399358 / ARIN AP-2440)',
-      asn: 'AS399358',
-      cidrs: ['153.61.0.0/16', '160.79.104.0/21', '216.73.216.0/22'],
-      configured: false,
-      active: false,
-    },
-  ],
+  services: [{ ...baseService }],
 }
 
-const anthropicActive = {
+const anthropicBlockActive = {
   runtime_known: true,
   runtime_error: '',
+  stopped: false,
   ipv6_enabled: true,
   layer1_ok: true,
   layer2_active: true,
@@ -41,16 +66,92 @@ const anthropicActive = {
   last_error: '',
   services: [
     {
-      ...anthropicOff.services[0],
+      ...baseService,
       configured: true,
       active: true,
+      mode: 'block',
+      runtime_mode: 'block',
     },
   ],
 }
 
-const anthropicDegraded = {
+const anthropicTunnelActive = {
   runtime_known: true,
   runtime_error: '',
+  stopped: false,
+  ipv6_enabled: true,
+  layer1_ok: true,
+  layer2_active: true,
+  layer2_routes: 3,
+  last_error: '',
+  services: [
+    {
+      ...baseService,
+      configured: true,
+      active: true,
+      mode: 'tunnel',
+      tunnel: 'ovpnc1',
+      runtime_mode: 'tunnel',
+      runtime_tunnel: 'ovpnc1',
+      route_state: 'active',
+      route_iface: 'tun11',
+    },
+  ],
+}
+
+const anthropicTunnelStopped = {
+  runtime_known: true,
+  runtime_error: '',
+  stopped: true,
+  ipv6_enabled: false,
+  layer1_ok: true,
+  layer2_active: true,
+  layer2_routes: 3,
+  last_error: '',
+  services: [
+    {
+      ...baseService,
+      configured: true,
+      active: true,
+      mode: 'tunnel',
+      tunnel: 'ovpnc1',
+      runtime_mode: 'tunnel',
+      runtime_tunnel: 'ovpnc1',
+      route_state: 'stopped',
+      route_iface: 'tun11',
+    },
+  ],
+}
+
+const anthropicTunnelDown = {
+  runtime_known: true,
+  runtime_error: '',
+  stopped: false,
+  ipv6_enabled: false,
+  layer1_ok: true,
+  layer2_active: true,
+  layer2_routes: 3,
+  last_error: '',
+  services: [
+    {
+      ...baseService,
+      configured: true,
+      active: true,
+      mode: 'tunnel',
+      tunnel: 'ovpnc2',
+      runtime_mode: 'tunnel',
+      runtime_tunnel: 'ovpnc2',
+      route_state: 'tunnel_down',
+      route_iface: 'tun12',
+      route_error: 'no default route in table 2001',
+    },
+  ],
+}
+
+const anthropicDegradedBlock = {
+  runtime_known: true,
+  runtime_error: '',
+  stopped: false,
   ipv6_enabled: false,
   layer1_ok: false,
   layer2_active: false,
@@ -58,9 +159,83 @@ const anthropicDegraded = {
   last_error: 'ipset create failed',
   services: [
     {
-      ...anthropicOff.services[0],
+      ...baseService,
       configured: true,
       active: false,
+      mode: 'block',
+      runtime_mode: 'off',
+    },
+  ],
+}
+
+const anthropicDegradedMismatch = {
+  runtime_known: true,
+  runtime_error: '',
+  stopped: false,
+  ipv6_enabled: false,
+  layer1_ok: true,
+  layer2_active: true,
+  layer2_routes: 3,
+  last_error: '',
+  services: [
+    {
+      ...baseService,
+      configured: true,
+      active: true,
+      mode: 'tunnel',
+      tunnel: 'ovpnc2',
+      runtime_mode: 'tunnel',
+      runtime_tunnel: 'ovpnc1',
+      route_state: 'degraded',
+      route_iface: 'tun11',
+      route_error: 'config specifies tunnel "ovpnc2", but kernel enforces "ovpnc1"',
+    },
+  ],
+}
+
+const anthropicDegradedBlockMismatch = {
+  runtime_known: true,
+  runtime_error: '',
+  stopped: false,
+  ipv6_enabled: false,
+  layer1_ok: true,
+  layer2_active: true,
+  layer2_routes: 3,
+  last_error: '',
+  services: [
+    {
+      ...baseService,
+      configured: true,
+      active: true,
+      mode: 'block',
+      tunnel: '',
+      runtime_mode: 'tunnel',
+      runtime_tunnel: 'ovpnc1',
+      route_state: 'degraded',
+      route_iface: 'tun11',
+      route_error: 'config specifies block-only, but kernel still enforces tunnel "ovpnc1"',
+    },
+  ],
+}
+
+const anthropicActiveNotInConfig = {
+  runtime_known: true,
+  runtime_error: '',
+  stopped: false,
+  ipv6_enabled: false,
+  layer1_ok: true,
+  layer2_active: true,
+  layer2_routes: 3,
+  last_error: '',
+  services: [
+    {
+      ...baseService,
+      configured: false,
+      active: true,
+      mode: 'off',
+      tunnel: '',
+      runtime_mode: 'block',
+      runtime_tunnel: '',
     },
   ],
 }
@@ -68,6 +243,7 @@ const anthropicDegraded = {
 const anthropicUnknown = {
   runtime_known: false,
   runtime_error: '[ERROR] iptables failed',
+  stopped: false,
   ipv6_enabled: false,
   layer1_ok: false,
   layer2_active: false,
@@ -75,9 +251,13 @@ const anthropicUnknown = {
   last_error: '',
   services: [
     {
-      ...anthropicOff.services[0],
+      ...baseService,
       configured: true,
       active: false,
+      mode: 'tunnel',
+      tunnel: 'ovpnc1',
+      runtime_mode: '',
+      runtime_tunnel: '',
     },
   ],
 }
@@ -93,22 +273,27 @@ async function flush() {
 }
 
 function makeHTTP() {
-  const requests = [], held = new Set()
+  const requests = [], held = new Set(), failures = new Map()
   const data = new Map([
     ['/api/version', { version: '1.0.0-test', commit: 'abc1234' }],
     ['/api/update/check', { update_available: false, dev: true }],
     ['/api/update/status', { in_progress: false }],
-    ['/api/config', { vpn_only: { services: [] } }],
+    ['/api/config', { vpn_only: { services: [], routes: {} } }],
     ['/api/vpn-only', anthropicOff],
+    ['/api/platform', defaultPlatform],
   ])
   function request(method, url, body, options) {
     const d = deferred()
-    const r = { method, url, body, options, ...d, settled: false }
+    const r = { method, url, body: body === undefined ? undefined : clone(body), options, ...d, settled: false }
     requests.push(r)
     if (method === 'GET' && !held.has(url)) {
       r.settled = true
-      assert.ok(data.has(url), 'Unexpected GET ' + url)
-      d.resolve({ data: clone(data.get(url)) })
+      if (failures.has(url)) {
+        d.reject(failures.get(url))
+      } else {
+        assert.ok(data.has(url), 'Unexpected GET ' + url)
+        d.resolve({ data: clone(data.get(url)) })
+      }
     }
     return d.promise
   }
@@ -120,7 +305,8 @@ function makeHTTP() {
   }
   return {
     http, requests,
-    set: (url, value) => data.set(url, clone(value)),
+    set: (url, value) => { failures.delete(url); data.set(url, clone(value)) },
+    failGet: (url, error) => failures.set(url, error),
     hold: url => held.add(url),
     release: url => held.delete(url),
     pending: (url, method) => requests.filter(r => r.url === url && (!method || r.method === method) && !r.settled),
@@ -151,9 +337,11 @@ function bindingNames(script) {
   return names
 }
 
-function instantiateSettings(http = makeHTTP()) {
+function instantiateSettings(http = makeHTTP(), opts = {}) {
   const filename = path.join(sourceRoot, 'components', 'SettingsTab.vue')
   const mounted = [], unmount = []
+  const confirms = []
+  let confirmReply = opts.confirmReply ?? (() => true)
   const cache = new Map()
   const vnode = (type, properties, children) => ({ type, props: properties ?? {}, children })
   const isRef = value => value && value.__v_isRef === true
@@ -197,7 +385,11 @@ function instantiateSettings(http = makeHTTP()) {
         assert.ok(name.startsWith('.'), 'Unexpected module ' + name)
         return load(path.resolve(currentDir, name + '.ts'))
       },
-      Date, setTimeout, clearTimeout, confirm: () => true,
+      Date, setTimeout, clearTimeout,
+      confirm: msg => {
+        confirms.push(msg)
+        return typeof confirmReply === 'function' ? confirmReply(msg) : Boolean(confirmReply)
+      },
       window: { location: { reload: () => {} } },
     }
   }
@@ -221,7 +413,8 @@ function instantiateSettings(http = makeHTTP()) {
   const render = () => renderContext.exports.render(scope, [])
 
   return {
-    x, http, render,
+    x, http, render, confirms,
+    setConfirm: fn => { confirmReply = fn },
     mount: async () => { mounted.forEach(fn => fn()); await flush() },
     unmount: () => unmount.forEach(fn => fn()),
   }
@@ -249,6 +442,26 @@ function findRefreshButton(page) {
   return buttons[0]
 }
 
+function findPolicySelect(page) {
+  const selects = nodes(page.render()).filter(n => n.type === 'select')
+  assert.equal(selects.length, 1, 'Expected one VPN-only policy <select>')
+  return selects[0]
+}
+
+function selectOptions(selectNode) {
+  return nodes(selectNode)
+    .filter(n => n.type === 'option')
+    .map(n => ({ value: n.props.value, label: text(n), disabled: !!n.props.disabled }))
+}
+
+function findRowButtons(page) {
+  const rows = nodes(page.render()).filter(
+    n => n.type === 'div' && String(n.props?.class ?? '').includes('vpnonly-row'),
+  )
+  assert.ok(rows.length >= 1, 'Expected at least one vpnonly-row')
+  return nodes(rows[0]).filter(n => n.type === 'button')
+}
+
 let passes = 0, failures = 0
 async function test(name, fn) {
   try { await fn(); passes++; console.log('PASS ' + name) }
@@ -256,7 +469,408 @@ async function test(name, fn) {
 }
 
 ;(async () => {
-  await test('fenced in-flight Refresh GET does not leave Refresh stuck disabled after 503 toggle failure', async () => {
+  await test('initial mount fetches /api/vpn-only and /api/platform and builds policy select options excluding xray/main', async () => {
+    const http = makeHTTP()
+    const page = instantiateSettings(http)
+    await page.mount()
+
+    assert.ok(http.requests.some(r => r.method === 'GET' && r.url === '/api/vpn-only'), 'Expected GET /api/vpn-only')
+    assert.ok(http.requests.some(r => r.method === 'GET' && r.url === '/api/platform'), 'Expected GET /api/platform')
+
+    const select = findPolicySelect(page)
+    assert.equal(select.props.value, 'off')
+    const opts = selectOptions(select)
+    assert.deepEqual(
+      opts.map(o => ({ value: o.value, label: o.label })),
+      [
+        { value: 'off', label: 'Off' },
+        { value: 'block', label: 'Block direct WAN (any VPN)' },
+        { value: 'tunnel:ovpnc1', label: 'Force via ovpnc1 — Netherlands' },
+        { value: 'tunnel:ovpnc2', label: 'Force via ovpnc2 — Germany (down)' },
+        { value: 'tunnel:wgc1', label: 'Force via wgc1 — WireGuard' },
+        { value: 'tunnel:awg1', label: 'Force via awg1' },
+      ],
+    )
+
+    // Clicking Refresh reloads both /api/vpn-only and /api/platform.
+    const vpnGetsBefore = http.requests.filter(r => r.method === 'GET' && r.url === '/api/vpn-only').length
+    const platGetsBefore = http.requests.filter(r => r.method === 'GET' && r.url === '/api/platform').length
+    await findRefreshButton(page).props.onClick()
+    await flush()
+    assert.equal(http.requests.filter(r => r.method === 'GET' && r.url === '/api/vpn-only').length, vpnGetsBefore + 1)
+    assert.equal(http.requests.filter(r => r.method === 'GET' && r.url === '/api/platform').length, platGetsBefore + 1)
+  })
+
+  await test('fallback options prevent blank select for unlisted configured tunnel and hand-edited empty tunnel', async () => {
+    const http = makeHTTP()
+    http.set('/api/vpn-only', {
+      ...anthropicTunnelActive,
+      services: [
+        {
+          ...baseService,
+          configured: true,
+          active: true,
+          mode: 'tunnel',
+          tunnel: 'ovpnc9',
+          runtime_mode: 'tunnel',
+          runtime_tunnel: 'ovpnc9',
+          route_state: 'degraded',
+          route_error: 'tunnel not listed',
+        },
+      ],
+    })
+    const page1 = instantiateSettings(http)
+    await page1.mount()
+
+    const select1 = findPolicySelect(page1)
+    assert.equal(select1.props.value, 'tunnel:ovpnc9')
+    const unknownOpt = selectOptions(select1).find(o => o.value === 'tunnel:ovpnc9')
+    assert.ok(unknownOpt, 'Expected fallback option for unlisted tunnel')
+    assert.equal(unknownOpt.label, 'Force via ovpnc9 (unknown)')
+
+    // Hand-edited empty tunnel: routes: { anthropic: "" }
+    http.set('/api/vpn-only', {
+      ...anthropicDegradedBlock,
+      services: [
+        {
+          ...baseService,
+          configured: true,
+          active: true,
+          mode: 'tunnel',
+          tunnel: '',
+          runtime_mode: 'tunnel',
+          runtime_tunnel: '',
+          route_state: 'degraded',
+          route_error: 'invalid tunnel target',
+        },
+      ],
+    })
+    const page2 = instantiateSettings(http)
+    await page2.mount()
+
+    const select2 = findPolicySelect(page2)
+    assert.equal(select2.props.value, 'tunnel:')
+    const invalidOpt = selectOptions(select2).find(o => o.value === 'tunnel:')
+    assert.ok(invalidOpt, 'Expected fallback option for empty hand-edited tunnel')
+    assert.equal(invalidOpt.label, 'Force via (invalid)')
+    assert.equal(page2.x.vpnOnlyBadge(page2.x.vpnOnly.value.services[0]).label, 'Degraded')
+    // No Re-apply button when tunnel is invalid (POST would 400).
+    assert.equal(findRowButtons(page2).filter(b => text(b) === 'Re-apply').length, 0)
+  })
+
+  await test('renders all status badges, notes, and Re-apply / Disable action buttons accurately', async () => {
+    // 1. Off
+    {
+      const http = makeHTTP()
+      http.set('/api/vpn-only', anthropicOff)
+      const page = instantiateSettings(http)
+      await page.mount()
+      const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
+      assert.equal(badge.label, 'Off')
+      assert.match(badge.cls, /badge-grey/)
+      assert.equal(findRowButtons(page).length, 0)
+    }
+
+    // 2. Active · Any VPN
+    {
+      const http = makeHTTP()
+      http.set('/api/vpn-only', anthropicBlockActive)
+      const page = instantiateSettings(http)
+      await page.mount()
+      const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
+      assert.equal(badge.label, 'Active · Any VPN')
+      assert.match(badge.cls, /badge-green/)
+      assert.equal(findRowButtons(page).length, 0)
+    }
+
+    // 3. Active · via ovpnc1
+    {
+      const http = makeHTTP()
+      http.set('/api/vpn-only', anthropicTunnelActive)
+      const page = instantiateSettings(http)
+      await page.mount()
+      const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
+      assert.equal(badge.label, 'Active · via ovpnc1')
+      assert.match(badge.cls, /badge-green/)
+      assert.equal(findRowButtons(page).length, 0)
+    }
+
+    // 4. Stopped · WAN blocked
+    {
+      const http = makeHTTP()
+      http.set('/api/vpn-only', anthropicTunnelStopped)
+      const page = instantiateSettings(http)
+      await page.mount()
+      const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
+      assert.equal(badge.label, 'Stopped · WAN blocked')
+      assert.match(badge.cls, /badge-warn/)
+      assert.equal(findRowButtons(page).length, 0)
+    }
+
+    // 5. ovpnc2 down · Blocked
+    {
+      const http = makeHTTP()
+      http.set('/api/vpn-only', anthropicTunnelDown)
+      const page = instantiateSettings(http)
+      await page.mount()
+      const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
+      assert.equal(badge.label, 'ovpnc2 down · Blocked')
+      assert.match(badge.cls, /badge-red/)
+      assert.equal(findRowButtons(page).length, 0)
+    }
+
+    // 6. Degraded (tunnel mismatch) + route_error + Re-apply button
+    {
+      const http = makeHTTP()
+      http.set('/api/vpn-only', anthropicDegradedMismatch)
+      const page = instantiateSettings(http)
+      await page.mount()
+      const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
+      assert.equal(badge.label, 'Degraded')
+      assert.match(badge.cls, /badge-red/)
+      const rendered = text(page.render())
+      assert.match(rendered, /config specifies tunnel "ovpnc2", but kernel enforces "ovpnc1"/)
+      const buttons = findRowButtons(page)
+      assert.equal(buttons.length, 1)
+      assert.equal(text(buttons[0]), 'Re-apply')
+      assert.match(String(buttons[0].props.class), /btn-yellow/)
+
+      http.set('/api/vpn-only', anthropicTunnelDown)
+      const reapplyPromise = buttons[0].props.onClick()
+      const postReq = http.pending('/api/vpn-only', 'POST')[0]
+      assert.ok(postReq, 'Re-apply must POST /api/vpn-only')
+      assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'tunnel', tunnel: 'ovpnc2' })
+      http.answer(postReq, { ok: true })
+      await reapplyPromise
+    }
+
+    // 7. Degraded (block mode with stale kernel tunnel) + route_error + Re-apply
+    {
+      const http = makeHTTP()
+      http.set('/api/vpn-only', anthropicDegradedBlockMismatch)
+      const page = instantiateSettings(http)
+      await page.mount()
+      const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
+      assert.equal(badge.label, 'Degraded')
+      assert.match(badge.cls, /badge-red/)
+      assert.match(text(page.render()), /config specifies block-only, but kernel still enforces tunnel "ovpnc1"/)
+      const buttons = findRowButtons(page)
+      assert.equal(buttons.length, 1)
+      assert.equal(text(buttons[0]), 'Re-apply')
+
+      http.set('/api/vpn-only', anthropicBlockActive)
+      const reapplyPromise = buttons[0].props.onClick()
+      const postReq = http.pending('/api/vpn-only', 'POST')[0]
+      assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'block' })
+      http.answer(postReq, { ok: true })
+      await reapplyPromise
+    }
+
+    // 8. Active (not in config) + red Disable button posting mode: 'off'
+    {
+      const http = makeHTTP()
+      http.set('/api/vpn-only', anthropicActiveNotInConfig)
+      const page = instantiateSettings(http)
+      await page.mount()
+      const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
+      assert.equal(badge.label, 'Active (not in config)')
+      assert.match(badge.cls, /badge-warn/)
+      const buttons = findRowButtons(page)
+      assert.equal(buttons.length, 1)
+      assert.equal(text(buttons[0]), 'Disable')
+      assert.match(String(buttons[0].props.class), /btn-red/)
+
+      http.set('/api/vpn-only', anthropicOff)
+      const disablePromise = buttons[0].props.onClick()
+      const postReq = http.pending('/api/vpn-only', 'POST')[0]
+      assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'off' })
+      http.answer(postReq, { ok: true })
+      await disablePromise
+      assert.equal(page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0]).label, 'Off')
+    }
+
+    // 9. Status unknown
+    {
+      const http = makeHTTP()
+      http.set('/api/vpn-only', anthropicUnknown)
+      const page = instantiateSettings(http)
+      await page.mount()
+      const badge = page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0])
+      assert.equal(badge.label, 'Status unknown')
+      assert.match(badge.cls, /badge-warn/)
+      const renderedText = text(page.render())
+      assert.match(renderedText, /Status unknown/)
+      assert.match(renderedText, /Live kernel status unavailable: \[ERROR\] iptables failed/)
+      assert.doesNotMatch(renderedText, /Filter:\s*ok/)
+      assert.equal(findRowButtons(page).length, 0)
+    }
+  })
+
+  await test('selecting a connected tunnel posts mode=tunnel and shows reconnect hint, IPv6 warning, and layer summary', async () => {
+    const http = makeHTTP()
+    const page = instantiateSettings(http)
+    await page.mount()
+
+    const select = findPolicySelect(page)
+    http.set('/api/vpn-only', anthropicTunnelActive)
+    const target = { value: 'tunnel:ovpnc1' }
+    const changePromise = select.props.onChange({ target })
+    assert.equal(page.confirms.length, 0, 'Connected tunnel must not trigger confirm')
+
+    const postReq = http.pending('/api/vpn-only', 'POST')[0]
+    assert.ok(postReq, 'Expected POST /api/vpn-only')
+    assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'tunnel', tunnel: 'ovpnc1' })
+    http.answer(postReq, { ok: true })
+    await changePromise
+
+    const renderedText = text(page.render())
+    assert.match(renderedText, /Active · via ovpnc1/)
+    assert.match(renderedText, /Router IPv6 is enabled and is not blocked/)
+    assert.match(renderedText, /Existing connections may persist until apps reconnect/)
+    assert.match(renderedText, /Filter:\s*ok\s*· Main routes:\s*3\s*· IPv4 only/)
+    assert.equal(findPolicySelect(page).props.value, 'tunnel:ovpnc1')
+  })
+
+  await test('selecting block and off posts exact mode payloads without tunnel field', async () => {
+    const http = makeHTTP()
+    const page = instantiateSettings(http)
+    await page.mount()
+
+    http.set('/api/vpn-only', anthropicBlockActive)
+    let target = { value: 'block' }
+    let p = findPolicySelect(page).props.onChange({ target })
+    let postReq = http.pending('/api/vpn-only', 'POST')[0]
+    assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'block' })
+    assert.equal('tunnel' in postReq.body, false)
+    http.answer(postReq, { ok: true })
+    await p
+    assert.equal(page.x.showReconnectHint.value, true)
+
+    http.set('/api/vpn-only', anthropicOff)
+    target = { value: 'off' }
+    p = findPolicySelect(page).props.onChange({ target })
+    postReq = http.pending('/api/vpn-only', 'POST')[0]
+    assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'off' })
+    assert.equal('tunnel' in postReq.body, false)
+    http.answer(postReq, { ok: true })
+    await p
+    assert.equal(page.x.showReconnectHint.value, false)
+  })
+
+  await test('selecting a (down) or (unknown) tunnel prompts confirm: Cancel reverts select with 0 POSTs, OK sends POST', async () => {
+    // 1. (down) tunnel -> Cancel
+    const http = makeHTTP()
+    const page = instantiateSettings(http, { confirmReply: false })
+    await page.mount()
+
+    const downTarget = { value: 'tunnel:ovpnc2' }
+    await findPolicySelect(page).props.onChange({ target: downTarget })
+    assert.equal(page.confirms.length, 1, 'Expected confirm() for down tunnel')
+    assert.match(page.confirms[0], /ovpnc2/)
+    assert.equal(http.requests.filter(r => r.method === 'POST').length, 0, 'Cancel must send 0 POSTs')
+    assert.equal(downTarget.value, 'off', 'Cancel must revert DOM select.value')
+    assert.equal(findPolicySelect(page).props.value, 'off', 'Cancel must keep rendered select on off')
+    assert.equal(page.x.vpnOnlyBusy.value, '')
+
+    // 2. (down) tunnel -> OK
+    page.setConfirm(true)
+    http.set('/api/vpn-only', anthropicTunnelDown)
+    const downOkTarget = { value: 'tunnel:ovpnc2' }
+    const okPromise = findPolicySelect(page).props.onChange({ target: downOkTarget })
+    assert.equal(page.confirms.length, 2)
+    const postReq = http.pending('/api/vpn-only', 'POST')[0]
+    assert.ok(postReq, 'Confirm OK must send POST')
+    assert.deepEqual(postReq.body, { service: 'anthropic', mode: 'tunnel', tunnel: 'ovpnc2' })
+    http.answer(postReq, { ok: true })
+    await okPromise
+    assert.equal(findPolicySelect(page).props.value, 'tunnel:ovpnc2')
+
+    // 3. (unknown) tunnel -> Cancel
+    page.setConfirm(false)
+    const unknownTarget = { value: 'tunnel:ovpnc9' }
+    const postsBefore = http.requests.filter(r => r.method === 'POST').length
+    await findPolicySelect(page).props.onChange({ target: unknownTarget })
+    assert.equal(page.confirms.length, 3, 'Expected confirm() for unknown tunnel')
+    assert.match(page.confirms[2], /ovpnc9/)
+    assert.equal(http.requests.filter(r => r.method === 'POST').length, postsBefore, 'Cancel must send 0 POSTs')
+    assert.equal(unknownTarget.value, 'tunnel:ovpnc2', 'Cancel must revert DOM select.value to previous tunnel')
+    assert.equal(findPolicySelect(page).props.value, 'tunnel:ovpnc2')
+
+    // 4. (unknown) tunnel -> OK
+    page.setConfirm(true)
+    const unknownOkTarget = { value: 'tunnel:ovpnc9' }
+    const pUnknown = findPolicySelect(page).props.onChange({ target: unknownOkTarget })
+    const postUnknown = http.pending('/api/vpn-only', 'POST')[0]
+    assert.ok(postUnknown)
+    assert.deepEqual(postUnknown.body, { service: 'anthropic', mode: 'tunnel', tunnel: 'ovpnc9' })
+    http.answer(postUnknown, { ok: true })
+    await pUnknown
+  })
+
+  await test('POST failure with saved: false reverts select, shows error, skips reload, and clears busy state', async () => {
+    const http = makeHTTP()
+    const page = instantiateSettings(http)
+    await page.mount()
+    await page.x.toggleConfig() // Open config viewer to confirm it is NOT reloaded on saved: false.
+
+    const vpnGetsBefore = http.requests.filter(r => r.method === 'GET' && r.url === '/api/vpn-only').length
+    const cfgGetsBefore = http.requests.filter(r => r.method === 'GET' && r.url === '/api/config').length
+
+    const target = { value: 'tunnel:ovpnc1' }
+    const changePromise = findPolicySelect(page).props.onChange({ target })
+    // While in flight, select reflects pending choice and is disabled.
+    assert.equal(findPolicySelect(page).props.value, 'tunnel:ovpnc1')
+    assert.equal(findPolicySelect(page).props.disabled, true)
+
+    const postReq = http.pending('/api/vpn-only', 'POST')[0]
+    http.reject(postReq, {
+      response: { status: 400, data: { error: 'unknown vpn-only tunnel: "ovpnc1"', saved: false } },
+    })
+    await changePromise
+
+    assert.equal(target.value, 'off', 'saved: false must revert DOM select.value')
+    assert.equal(findPolicySelect(page).props.value, 'off', 'saved: false must revert rendered select value')
+    assert.equal(findPolicySelect(page).props.disabled, false, 'busy state must clear')
+    assert.equal(page.x.vpnOnlyBusy.value, '')
+    assert.equal(page.x.vpnOnlyError.value, 'unknown vpn-only tunnel: "ovpnc1"')
+    assert.equal(http.requests.filter(r => r.method === 'GET' && r.url === '/api/vpn-only').length, vpnGetsBefore)
+    assert.equal(http.requests.filter(r => r.method === 'GET' && r.url === '/api/config').length, cfgGetsBefore)
+  })
+
+  await test('POST failure with saved: true reloads /api/vpn-only and /api/config (when open), keeps error, and clears busy state', async () => {
+    const http = makeHTTP()
+    const page = instantiateSettings(http)
+    await page.mount()
+    await page.x.toggleConfig() // Open config viewer.
+
+    const vpnGetsBefore = http.requests.filter(r => r.method === 'GET' && r.url === '/api/vpn-only').length
+    const cfgGetsBefore = http.requests.filter(r => r.method === 'GET' && r.url === '/api/config').length
+
+    http.set('/api/vpn-only', anthropicDegradedBlock)
+    http.set('/api/config', { vpn_only: { services: ['anthropic'], routes: {} } })
+    const target = { value: 'block' }
+    const changePromise = findPolicySelect(page).props.onChange({ target })
+    const postReq = http.pending('/api/vpn-only', 'POST')[0]
+    http.reject(postReq, {
+      response: {
+        status: 500,
+        data: { error: 'configuration saved, but apply failed: ipset create failed', saved: true },
+      },
+    })
+    await changePromise
+
+    assert.equal(page.x.vpnOnlyError.value, 'configuration saved, but apply failed: ipset create failed')
+    assert.equal(page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0]).label, 'Degraded')
+    assert.equal(page.x.showReconnectHint.value, false)
+    assert.equal(page.x.vpnOnlyBusy.value, '')
+    assert.equal(findPolicySelect(page).props.disabled, false)
+    assert.equal(findPolicySelect(page).props.value, 'block')
+    assert.equal(http.requests.filter(r => r.method === 'GET' && r.url === '/api/vpn-only').length, vpnGetsBefore + 1)
+    assert.equal(http.requests.filter(r => r.method === 'GET' && r.url === '/api/config').length, cfgGetsBefore + 1)
+    assert.match(page.x.config.value, /"anthropic"/)
+  })
+
+  await test('fenced in-flight Refresh GET does not leave Refresh stuck disabled after 503 policy failure', async () => {
     const http = makeHTTP()
     const page = instantiateSettings(http)
     await page.mount()
@@ -274,17 +888,18 @@ async function test(name, fn) {
     const inFlightGet = http.pending('/api/vpn-only', 'GET')[0]
     assert.ok(inFlightGet, 'Expected in-flight Refresh GET')
 
-    // Click Enable while Refresh GET is still in flight.
-    const togglePromise = page.x.setVPNOnlyService('anthropic', true)
+    // Change policy while Refresh GET is still in flight.
+    const target = { value: 'block' }
+    const changePromise = findPolicySelect(page).props.onChange({ target })
     const postReq = http.pending('/api/vpn-only', 'POST')[0]
     assert.ok(postReq, 'Expected POST /api/vpn-only')
 
     // Reject POST with 503 lock contention (no saved: true).
     http.reject(postReq, { response: { status: 503, data: { error: 'configuration is busy, try again' } } })
-    await togglePromise
+    await changePromise
 
     // Resolve the stale in-flight Refresh GET afterwards (with active payload).
-    http.answer(inFlightGet, anthropicActive)
+    http.answer(inFlightGet, anthropicBlockActive)
     await refreshPromise
 
     // Refresh button MUST be re-enabled and show normal label, not stuck on '...'.
@@ -292,61 +907,35 @@ async function test(name, fn) {
     assert.equal(findRefreshButton(page).props.disabled, false, 'Refresh button must be re-enabled')
     assert.equal(text(findRefreshButton(page)), '⟳ Refresh', 'Refresh button must restore its label')
     assert.equal(page.x.vpnOnlyError.value, 'configuration is busy, try again')
+    assert.equal(target.value, 'off', '503 failure must revert select')
     // Stale GET response must stay fenced and not overwrite vpnOnly state.
     assert.equal(page.x.vpnOnly.value.services[0].active, false)
   })
 
-  await test('saved: true 500 apply failure refreshes status to Degraded without clearing error message', async () => {
+  await test('empty platform.tunnels shows Merlin VPN Director policy-mode hint, and failed platform hides empty-tunnels hint', async () => {
     const http = makeHTTP()
+    http.set('/api/platform', { ...defaultPlatform, tunnels: [] })
     const page = instantiateSettings(http)
     await page.mount()
-
-    http.set('/api/vpn-only', anthropicDegraded)
-    const togglePromise = page.x.setVPNOnlyService('anthropic', true)
-    const postReq = http.pending('/api/vpn-only', 'POST')[0]
-    http.reject(postReq, {
-      response: {
-        status: 500,
-        data: { error: 'configuration saved, but apply failed: ipset create failed', saved: true },
-      },
-    })
-    await togglePromise
-
-    assert.equal(page.x.vpnOnlyError.value, 'configuration saved, but apply failed: ipset create failed')
-    assert.equal(page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0]).label, 'Degraded')
-    assert.equal(page.x.showReconnectHint.value, false)
-  })
-
-  await test('successful enable shows Active badge, IPv6 warning banner, and reconnect hint', async () => {
-    const http = makeHTTP()
-    const page = instantiateSettings(http)
-    await page.mount()
-
-    http.set('/api/vpn-only', anthropicActive)
-    const togglePromise = page.x.setVPNOnlyService('anthropic', true)
-    const postReq = http.pending('/api/vpn-only', 'POST')[0]
-    assert.deepEqual(clone(postReq.body), { service: 'anthropic', enabled: true })
-    http.answer(postReq, { ok: true })
-    await togglePromise
 
     const renderedText = text(page.render())
-    assert.match(renderedText, /Active/)
-    assert.match(renderedText, /Router IPv6 is enabled and is not blocked/)
-    assert.match(renderedText, /Existing direct connections may persist until apps reconnect/)
-    assert.match(renderedText, /Filter:\s*ok\s*· Main routes:\s*3\s*· IPv4 only/)
-  })
+    assert.match(renderedText, /VPN Director \(policy rules\)/, 'Empty platform.tunnels must show Merlin policy-mode hint')
+    assert.match(renderedText, /16382/, 'Should note firmware policy preemption ahead of 16382')
 
-  await test('runtime_known false shows Status unknown badge and never pretends Active', async () => {
-    const http = makeHTTP()
-    http.set('/api/vpn-only', anthropicUnknown)
-    const page = instantiateSettings(http)
-    await page.mount()
+    // Platform error should show unavailable note instead of Merlin empty-tunnels hint,
+    // and must not label a configured tunnel (unknown).
+    const httpErr = makeHTTP()
+    httpErr.failGet('/api/platform', { response: { status: 503, data: { error: 'platform unavailable' } } })
+    httpErr.set('/api/vpn-only', anthropicTunnelActive)
+    const pageErr = instantiateSettings(httpErr)
+    await pageErr.mount()
 
-    assert.equal(page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0]).label, 'Status unknown')
-    const renderedText = text(page.render())
-    assert.match(renderedText, /Status unknown/)
-    assert.match(renderedText, /Live kernel status unavailable: \[ERROR\] iptables failed/)
-    assert.doesNotMatch(renderedText, /Filter:\s*ok/)
+    const errText = text(pageErr.render())
+    assert.match(errText, /platform unavailable/)
+    assert.doesNotMatch(errText, /No VPN tunnels available/)
+    const ovpnc1Opt = selectOptions(findPolicySelect(pageErr)).find(o => o.value === 'tunnel:ovpnc1')
+    assert.ok(ovpnc1Opt)
+    assert.equal(ovpnc1Opt.label, 'Force via ovpnc1')
   })
 
   console.log(`RESULT ${passes} PASS / ${failures} FAIL`)

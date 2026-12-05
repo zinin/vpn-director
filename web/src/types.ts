@@ -234,6 +234,10 @@ export interface PlatformInfo {
   tunnels: PlatformTunnel[] | null
 }
 
+export type VPNOnlyMode = 'off' | 'block' | 'tunnel'
+
+export type VPNOnlyRouteState = '' | 'active' | 'stopped' | 'tunnel_down' | 'degraded'
+
 /** One cataloged service entry returned by GET /api/vpn-only. */
 export interface VPNOnlyServiceItem {
   id: string
@@ -243,12 +247,20 @@ export interface VPNOnlyServiceItem {
   cidrs: string[] | null
   configured: boolean
   active: boolean
+  mode: VPNOnlyMode
+  tunnel: string
+  runtime_mode: '' | VPNOnlyMode
+  runtime_tunnel: string
+  route_state: VPNOnlyRouteState
+  route_iface: string
+  route_error: string
 }
 
 /** GET /api/vpn-only — configured VPN-only services and live kernel enforcement state. */
 export interface VPNOnlyResponse {
   runtime_known: boolean
   runtime_error: string
+  stopped: boolean
   ipv6_enabled: boolean
   layer1_ok: boolean
   layer2_active: boolean
