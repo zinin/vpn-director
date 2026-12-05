@@ -570,6 +570,7 @@ func TestRouter_VPNOnlyRoutesProtectedAndWired(t *testing.T) {
 		{"GET", "/api/vpn-only", ""},
 		{"POST", "/api/vpn-only", `{"service":"anthropic","enabled":true}`},
 		{"POST", "/api/vpn-only/reapply", ""},
+		{"POST", "/api/vpn-only/restore", `{"service":"anthropic","tunnel":"ovpnc1"}`},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		rec := httptest.NewRecorder()
@@ -1640,6 +1641,158 @@ func TestHandleGetVPNOnly_ConfiguredTunnels(t *testing.T) {
 		}
 		if _, has := raw["configured_tunnels"]; has {
 			t.Errorf("expected configured_tunnels to be omitted when empty, got %v", raw["configured_tunnels"])
+		}
+	})
+}
+
+func TestHandleRestoreVPNOnly(t *testing.T) {
+	doRestore := func(t *testing.T, deps *Deps, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		router := NewRouter(deps, nil)
+		token := newTestToken(t, deps)
+		req := httptest.NewRequest("POST", "/api/vpn-only/restore", strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "token", Value: token})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("restores runtime tunnel from live status even when absent from config and platform inventory", func(t *testing.T) {
+		// Case 3: legacy daemon stripped vpn_only.routes, tunnel had no regular clients,
+		// and platform inventory does not list ovpnc1 (or is even unavailable).
+		mc := &mockConfig{
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+			},
+		}
+		vpn := &mockVPN{
+			platformErr: errors.New("platform unavailable"),
+			vpnOnlyStatus: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true, RouteOK: true, BypassOK: true},
+				},
+			},
+		}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		// Plain POST /api/vpn-only MUST still reject arbitrary unlisted target when platform is unavailable.
+		plainRec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(plainRec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"ovpnc1"}`)))
+		if plainRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("plain POST /api/vpn-only got %d, want 503", plainRec.Code)
+		}
+
+		// POST /api/vpn-only/restore verifies target via fresh VPNOnlyStatus() and succeeds without Platform().
+		rec := doRestore(t, deps, `{"service":"anthropic","tunnel":"ovpnc1"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/vpn-only/restore got %d: %s", rec.Code, rec.Body.String())
+		}
+		if vpn.applyVPNOnlyCalls != 1 {
+			t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+		}
+		if mc.savedCfg == nil || mc.savedCfg.VPNOnly == nil {
+			t.Fatal("expected config to be saved")
+		}
+		if got := mc.savedCfg.VPNOnly.Routes["anthropic"]; got != "ovpnc1" {
+			t.Errorf("saved routes[anthropic] = %q, want %q", got, "ovpnc1")
+		}
+	})
+
+	t.Run("returns 503 when live runtime status is unavailable", func(t *testing.T) {
+		mc := &mockConfig{
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+			},
+		}
+		vpn := &mockVPN{vpnOnlyStatusErr: errors.New("status failed")}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := doRestore(t, deps, `{"service":"anthropic","tunnel":"ovpnc1"}`)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("got %d, want 503: %s", rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 {
+			t.Errorf("must not save or apply when runtime status fails")
+		}
+	})
+
+	t.Run("returns 409 when live status has no matching active forced tunnel", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			routes map[string]vpnconfig.VPNOnlyRouteRuntimeStatus
+			body   string
+		}{
+			{
+				name:   "no active route",
+				routes: nil,
+				body:   `{"service":"anthropic","tunnel":"ovpnc1"}`,
+			},
+			{
+				name: "runtime tunnel changed",
+				routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "wgc1", State: "active"},
+				},
+				body: `{"service":"anthropic","tunnel":"ovpnc1"}`,
+			},
+			{
+				name: "invalid runtime tunnel in status",
+				routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "xray", State: "degraded"},
+				},
+				body: `{"service":"anthropic"}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mc := &mockConfig{
+					cfg: &vpnconfig.VPNDirectorConfig{
+						VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+					},
+				}
+				vpn := &mockVPN{
+					vpnOnlyStatus: vpnconfig.VPNOnlyRuntimeStatus{
+						Active:   true,
+						Layer1OK: true,
+						Services: []string{"anthropic"},
+						Routes:   tc.routes,
+					},
+				}
+				deps := newTestDeps(t)
+				deps.Config = mc
+				deps.VPN = vpn
+
+				rec := doRestore(t, deps, tc.body)
+				if rec.Code != http.StatusConflict {
+					t.Fatalf("got %d, want 409: %s", rec.Code, rec.Body.String())
+				}
+				if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 {
+					t.Errorf("must not save or apply on 409 conflict")
+				}
+			})
+		}
+	})
+
+	t.Run("returns 400 for invalid service or invalid tunnel syntax", func(t *testing.T) {
+		deps := newTestDeps(t)
+		deps.Config = &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		deps.VPN = &mockVPN{}
+
+		for _, body := range []string{
+			`{"service":""}`,
+			`{"service":"unknown"}`,
+			`{"service":"anthropic","tunnel":"xray"}`,
+		} {
+			rec := doRestore(t, deps, body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("body %s: got %d, want 400: %s", body, rec.Code, rec.Body.String())
+			}
 		}
 	})
 }

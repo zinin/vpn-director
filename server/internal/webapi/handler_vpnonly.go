@@ -285,3 +285,92 @@ func handleReapplyVPNOnly(deps *Deps) http.HandlerFunc {
 		jsonOK(w, map[string]bool{"ok": true})
 	}
 }
+
+type restoreVPNOnlyRequest struct {
+	Service string `json:"service"`
+	Tunnel  string `json:"tunnel,omitempty"`
+}
+
+func findRuntimeVPNOnlyRoute(routes map[string]vpnconfig.VPNOnlyRouteRuntimeStatus, serviceID string) (vpnconfig.VPNOnlyRouteRuntimeStatus, bool) {
+	if rt, ok := routes[serviceID]; ok {
+		return rt, true
+	}
+	for k, rt := range routes {
+		if strings.EqualFold(k, serviceID) {
+			return rt, true
+		}
+	}
+	return vpnconfig.VPNOnlyRouteRuntimeStatus{}, false
+}
+
+// handleRestoreVPNOnly restores a service's live kernel forced tunnel back into
+// vpn-director.json (Case 3 recovery when a legacy daemon stripped vpn_only.routes).
+// It validates the target against a fresh VPNOnlyStatus() query on the server rather
+// than requiring the tunnel to appear in Platform() inventory or TunnelDirector.Tunnels.
+func handleRestoreVPNOnly(deps *Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req restoreVPNOnlyRequest
+		if err := decodeJSON(r, &req); err != nil {
+			jsonError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+
+		serviceID := strings.TrimSpace(req.Service)
+		if serviceID == "" {
+			jsonError(w, http.StatusBadRequest, "service is required")
+			return
+		}
+		spec, known := vpnconfig.FindVPNOnlyService(serviceID)
+		if !known {
+			jsonError(w, http.StatusBadRequest, fmt.Sprintf("unknown vpn-only service: %q", serviceID))
+			return
+		}
+		reqTunnel := strings.TrimSpace(req.Tunnel)
+		if reqTunnel != "" {
+			if err := vpnconfig.ValidateVPNOnlyTunnel(reqTunnel); err != nil {
+				jsonError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+
+		unlock, ok := lockLongOp(w, r, deps, applyDeadline)
+		if !ok {
+			return
+		}
+		defer unlock()
+
+		status, statusErr := deps.VPN.VPNOnlyStatus()
+		if statusErr != nil {
+			msg := lastErrorLine(statusErr)
+			if msg == "" {
+				msg = "runtime status unavailable"
+			} else {
+				msg = "runtime status unavailable: " + msg
+			}
+			jsonError(w, http.StatusServiceUnavailable, msg)
+			return
+		}
+
+		rt, found := findRuntimeVPNOnlyRoute(status.Routes, spec.ID)
+		if !found || vpnconfig.ValidateVPNOnlyTunnel(rt.Tunnel) != nil {
+			jsonError(w, http.StatusConflict, "no valid active forced tunnel to restore")
+			return
+		}
+		if reqTunnel != "" && rt.Tunnel != reqTunnel {
+			jsonError(w, http.StatusConflict, fmt.Sprintf("active forced tunnel changed to %q; refresh and try again", rt.Tunnel))
+			return
+		}
+
+		writeSaveApplyResult(w, updateAndApplyWith(deps, deps.VPN.ApplyVPNOnly, func(cfg *vpnconfig.VPNDirectorConfig) error {
+			if err := vpnconfig.SetVPNOnlyPolicy(cfg, spec.ID, vpnconfig.VPNOnlyModeTunnel, rt.Tunnel); err != nil {
+				if errors.Is(err, vpnconfig.ErrUnknownVPNOnlyService) ||
+					errors.Is(err, vpnconfig.ErrInvalidVPNOnlyMode) ||
+					errors.Is(err, vpnconfig.ErrInvalidVPNOnlyTunnel) {
+					return &httpError{status: http.StatusBadRequest, msg: err.Error()}
+				}
+				return err
+			}
+			return nil
+		}))
+	}
+}

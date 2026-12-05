@@ -4901,3 +4901,64 @@ tun11_and_tun12_addressed() {
     assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2001'
     refute_line --partial '16382:'
 }
+
+@test "_tunnel_svcroute_present: fails when lookup appears after prohibit on active pref and tunnel_apply restores order" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    run _tunnel_svcroute_present
+    assert_success
+
+    # Invert order on active pref 16382: delete lookup and re-add it AFTER prohibit.
+    ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2000
+    ip rule add pref 16382 from all to 153.61.0.0/16 lookup 2000
+
+    # _tunnel_svcroute_present must reject the inverted order even though both rules exist.
+    run _tunnel_svcroute_present
+    assert_failure
+
+    # Next tunnel_apply rebuilds svcroute in the correct lookup-before-prohibit order.
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    run _tunnel_svcroute_present
+    assert_success
+}
+
+@test "_tunnel_svcroute_sync: propagates guard_clear_svcroute failure (sets TUNNEL_SVCROUTE_OK=0, withholds hash, keeps records)" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    [ -f "$TUN_DIR_HASH" ]
+
+    # Switch anthropic to block-only while ip rule del on 16382 fails.
+    VPN_ONLY_ROUTES=""
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == del && ${4:-} == 16382 ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 0
+    [ ! -f "$TUN_DIR_HASH" ]
+    [ -f "$GUARD_STATE_DIR/svcroute" ]
+    [ -f "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ -f "$GUARD_STATE_DIR/svcroute.tables" ]
+
+    # Retry once ip rule del succeeds -> clears svcroute and writes hash.
+    unset -f ip
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    [ -f "$TUN_DIR_HASH" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+}

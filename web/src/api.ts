@@ -156,6 +156,11 @@ export default {
     }),
   reapplyVPNOnly: () =>
     api.post<OkResponse>('/api/vpn-only/reapply'),
+  restoreVPNOnly: (service: string, tunnel?: string) =>
+    api.post<OkResponse>('/api/vpn-only/restore', {
+      service,
+      ...(tunnel ? { tunnel } : {}),
+    }),
 
   // Logs & Config
   // /api/logs answers with two different shapes, so it gets two methods: one

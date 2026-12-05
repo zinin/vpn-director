@@ -196,7 +196,7 @@ the list.
 - `/vpnonly <service> off|on|block|<tunnel>` sets policy directly (ASCII case-insensitive service ID; `on` and `block` both set block-only mode; `<tunnel>` rejects `xray`/`main`, validates syntax and platform/config availability, and appends a notice if the tunnel is down or unlisted).
 - Mutations update config under the config lock via `vpnconfig.SetVPNOnlyPolicy` (writing explicit `"routes": {}` when clearing forced routes), run `deps.VPN.ApplyVPNOnly()` (`vpn-director.sh --wait apply vpn-only`, leaving stopped markers intact), refresh live status, and append the reconnect hint on enable/force or `Config saved, but apply failed: ...` on apply error.
 - Legacy callbacks `vpnonly:set:<id>:on|off` from older chat messages remain supported via `vpnconfig.SetVPNOnlyService`, where `on` **preserves an existing forced tunnel** instead of downgrading it to `block`.
-- `/stop` (`StatusHandler.HandleStop` in `handler/status.go`) checks config and live `VPNOnlyStatus()`; when VPN-only direct blocking remains active after teardown (Option A: forced routing stopped, direct-WAN block kept), it appends `VPN-only direct block remains active; use /vpnonly to disable.`
+- `/stop` (`StatusHandler.HandleStop` in `handler/status.go`) verifies live kernel enforcement via `VPNOnlyStatus()` after teardown rather than trusting config alone: confirms forced-tunnel / direct-WAN protection only when `layer1_ok` is true (and no route is `degraded`), reports degraded protection when `layer1_ok` is false or a route is degraded, warns when policy is configured in JSON yet inactive in the kernel (e.g. after `stop vpn-only`), and reports unverified status when `VPNOnlyStatus()` errors.
 
 ## Server switch (`/xray`)
 

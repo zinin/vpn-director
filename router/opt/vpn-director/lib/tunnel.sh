@@ -1172,24 +1172,37 @@ _tunnel_svcroute_resolve_table() {
 }
 
 # _tunnel_svcroute_present - fast check on tunnel_apply's up-to-date path: are svcroute.lines and
-# svcroute.tables present, and is every recorded svcroute ip rule live at current guard_svcroute_prefs?
+# svcroute.tables present, and does the ordered sequence of live svcroute ip rules at the active
+# guard_svcroute_prefs priority match svcroute.lines exactly?
 _tunnel_svcroute_present() {
     local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
     local lines_file="$gdir/svcroute.lines"
     local tables_file="$gdir/svcroute.tables"
-    local prefs p0 p1 rules norm_rules line pref
+    local prefs p0 p1 rules norm_rules line pref active_pref="" want_seq="" live_seq=""
     [[ -f $lines_file && ! -L $lines_file && -O $lines_file && -s $lines_file ]] || return 1
     [[ -f $tables_file && ! -L $tables_file && -O $tables_file && -s $tables_file ]] || return 1
     prefs="$(guard_svcroute_prefs 2>/dev/null)" || return 1
     read -r p0 p1 <<< "$prefs"
-    rules="$(ip rule show 2>/dev/null)" || return 1
-    norm_rules="$(_guard_listing_norm "$rules")"
     while IFS= read -r line; do
         [[ -n $line ]] || continue
         pref="${line%%:*}"
         [[ $pref == "$p0" || $pref == "$p1" ]] || return 1
-        [[ $'\n'$norm_rules$'\n' == *$'\n'"$line"$'\n'* ]] || return 1
+        if [[ -z $active_pref ]]; then
+            active_pref="$pref"
+        elif [[ $pref != "$active_pref" ]]; then
+            return 1
+        fi
+        want_seq+="$line"$'\n'
     done < "$lines_file"
+    [[ -n $active_pref && -n $want_seq ]] || return 1
+    rules="$(ip rule show 2>/dev/null)" || return 1
+    norm_rules="$(_guard_listing_norm "$rules")"
+    while IFS= read -r line; do
+        [[ $line == "${active_pref}: "* ]] || continue
+        _guard_is svcroute "${line#*: }" || continue
+        live_seq+="$line"$'\n'
+    done <<< "$norm_rules"
+    [[ $live_seq == "$want_seq" ]] || return 1
     return 0
 }
 
@@ -1222,7 +1235,10 @@ _tunnel_svcroute_sync() {
 
     if [[ -z $entries ]]; then
         if [[ -e $gdir/svcroute || -e $gdir/svcroute.lines || -e $gdir/svcroute.tables ]]; then
-            guard_clear_svcroute
+            if ! guard_clear_svcroute; then
+                TUNNEL_SVCROUTE_OK=0
+                return 1
+            fi
         fi
         TUNNEL_SVCROUTE_OK=1
         return 0
@@ -1289,7 +1305,8 @@ _tunnel_svcroute_sync() {
     fi
 
     if [[ -z $rule_lines ]]; then
-        guard_clear_svcroute
+        local clear_rc=0
+        guard_clear_svcroute || clear_rc=$?
         if (( cap_exceeded == 1 )); then
             local table_lines="" rec_tbl
             for (( idx = 0; idx < ${#svc_order[@]}; idx++ )); do
@@ -1298,6 +1315,10 @@ _tunnel_svcroute_sync() {
                 table_lines+="${svc_order[idx]} ${svc_tuns[idx]} ${rec_tbl}"$'\n'
             done
             _tunnel_svcroute_tables_write "$table_lines" || true
+            TUNNEL_SVCROUTE_OK=0
+            return 1
+        fi
+        if (( clear_rc != 0 )); then
             TUNNEL_SVCROUTE_OK=0
             return 1
         fi
@@ -1767,7 +1788,7 @@ tunnel_stop() {
     # Remove forced VPN-only service routes and their records before releasing
     # slot tables (Option A: forced routing stops while VPD_VPN_ONLY filter and
     # Layer 2 prohibit proto 199 remain active).
-    guard_clear_svcroute
+    guard_clear_svcroute || true
 
     # The guards, and with them the direct rule once neither module needs it:
     # guard_direct_release leaves it while XRAY_TPROXY is in mangle or Xray's

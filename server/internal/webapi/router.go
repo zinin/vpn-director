@@ -138,6 +138,7 @@ func registerProtectedRoutes(mux *http.ServeMux, deps *Deps) {
 	mux.HandleFunc("GET /api/vpn-only", handleGetVPNOnly(deps))
 	mux.HandleFunc("POST /api/vpn-only", handleSetVPNOnly(deps))
 	mux.HandleFunc("POST /api/vpn-only/reapply", handleReapplyVPNOnly(deps))
+	mux.HandleFunc("POST /api/vpn-only/restore", handleRestoreVPNOnly(deps))
 
 	// Logs & config
 	mux.HandleFunc("GET /api/logs", handleLogs(deps))

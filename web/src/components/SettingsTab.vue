@@ -315,7 +315,11 @@ async function applyVPNOnlyPolicy(
   }
   vpnOnlyError.value = ''
   try {
-    await api.setVPNOnly(id, mode, tunnel)
+    if (action === 'restore') {
+      await api.restoreVPNOnly(id, tunnel)
+    } else {
+      await api.setVPNOnly(id, mode, tunnel)
+    }
     if (unmounted) return
     if (mode !== 'off') {
       showReconnectHint.value = true
@@ -331,7 +335,7 @@ async function applyVPNOnlyPolicy(
   } catch (e: any) {
     if (unmounted) return
     vpnOnlyError.value = e.response?.data?.error || e.message
-    if (e.response?.data?.saved) {
+    if (e.response?.data?.saved || action === 'restore') {
       await loadVPNOnly(false)
       if (unmounted) return
       if (select) {

@@ -1211,16 +1211,12 @@ guard_list() {
 # -------------------------------------------------------------------------------------------------
 guard_sync_svcroute() {
     local lines="${1:-}" prefs p0 p1 rules want="" norm line rec_lines=""
-    local l0 l1 n0 n1 t o
+    local l0 l1 n0 n1 t o prev_rec="" pre_rec="" p
     local i=0 k=0 rc=0 pre0=0 pre1=0 sub0=0 sub1=0 first=0
     local clear_t_fail=0 clear_o_fail=0 failed_former=""
     local -a add=() norms=() sel=() added_now=()
     prefs=$(guard_svcroute_prefs) || return 1
     read -r p0 p1 <<< "$prefs"
-    if ! rules=$(ip rule show 2>/dev/null); then
-        log -l ERROR "Guards (svcroute): cannot list the ip rules; service routes stay as they are"
-        return 1
-    fi
     while IFS= read -r line; do
         _guard_norm norm "$line"
         [[ -n $norm && $'\n'$want != *$'\n'"$norm"$'\n'* ]] || continue
@@ -1229,10 +1225,26 @@ guard_sync_svcroute() {
         norms+=("$norm")
     done <<< "$lines"
 
-    if [[ -n $want ]] && (( p0 <= GUARD_ANCHOR_PREF || p1 >= 32766 )); then
+    if [[ -z $want ]]; then
+        guard_clear_svcroute
+        return $?
+    fi
+
+    if (( p0 <= GUARD_ANCHOR_PREF || p1 >= 32766 )); then
         log -l WARN "Guards (svcroute) not installed: prefs $p0-$p1 are outside safe range ($((GUARD_ANCHOR_PREF + 1))-32765)"
         return 1
     fi
+
+    if ! rules=$(ip rule show 2>/dev/null); then
+        log -l ERROR "Guards (svcroute): cannot list the ip rules; service routes stay as they are"
+        return 1
+    fi
+
+    prev_rec="$(_guard_record svcroute)"
+    pre_rec="$p0 $p1"
+    for p in $prev_rec; do
+        [[ " $pre_rec " == *" $p "* ]] || pre_rec+=" $p"
+    done
 
     _guard_listed l0 "$p0" "$rules" svcroute
     _guard_listed l1 "$p1" "$rules" svcroute
@@ -1281,6 +1293,12 @@ guard_sync_svcroute() {
         fi
     fi
 
+    # Record ownership of target + previous prefs before mutating ip rules so a mid-sync
+    # crash still leaves ownership evidence for guard_clear_svcroute.
+    if (( i < ${#add[@]} )); then
+        _guard_record_set svcroute "$pre_rec"
+    fi
+
     for (( ; i < ${#add[@]}; i++ )); do
         read -ra sel <<< "${add[i]}"
         if ! ip rule add pref "$t" "${sel[@]}" 2>/dev/null; then
@@ -1292,10 +1310,20 @@ guard_sync_svcroute() {
     done
 
     if [[ $rc -ne 0 ]]; then
+        local rb_fail=0
         for (( k = ${#added_now[@]} - 1; k >= 0; k-- )); do
             read -ra sel <<< "${added_now[k]}"
-            ip rule del pref "$t" "${sel[@]}" 2>/dev/null || true
+            if ! ip rule del pref "$t" "${sel[@]}" 2>/dev/null; then
+                rb_fail=1
+            fi
         done
+        if (( rb_fail == 0 && clear_t_fail == 0 )); then
+            if [[ -n $prev_rec ]]; then
+                _guard_record_set svcroute "$prev_rec"
+            else
+                _guard_record_drop svcroute
+            fi
+        fi
         return 1
     fi
 
@@ -1319,11 +1347,6 @@ guard_sync_svcroute() {
         return 1
     fi
 
-    if [[ -z $want ]]; then
-        _guard_record_drop svcroute
-        _guard_record_drop svcroute.lines
-        return 0
-    fi
     _guard_record_set svcroute "$p0 $p1"
     for norm in ${norms[@]+"${norms[@]}"}; do
         rec_lines+="$t: $norm"$'\n'
@@ -1333,30 +1356,99 @@ guard_sync_svcroute() {
 }
 
 # -------------------------------------------------------------------------------------------------
-# guard_clear_svcroute - remove all VPN-only forced service route rules and records
+# guard_clear_svcroute - remove owned VPN-only forced service route rules and records
 # -------------------------------------------------------------------------------------------------
-# Deletes every rule of shape svcroute at current guard_svcroute_prefs and at any former prefs
-# recorded in $GUARD_STATE_DIR/svcroute, then drops svcroute, svcroute.lines, and svcroute.tables.
-# Does not require config.sh (defaults TUN_DIR_PREF_BASE to 16384 and honors recorded prefs).
-# A listing that fails removes nothing and keeps the records so a later retry can still find them.
-# Returns 0.
+# Only removes rules with ownership evidence in $GUARD_STATE_DIR/svcroute or svcroute.lines so
+# turning off block-only mode never deletes an admin's unrelated ip rules on 16382/16383.
+# Does not require config.sh (uses recorded prefs/lines). When ip rule show or any ip rule del
+# fails, preserves the uncleaned prefs (in svcroute), svcroute.lines, and svcroute.tables and
+# returns 1 so callers and ensure-routes can retry until clear. Returns 0 when clean.
 # -------------------------------------------------------------------------------------------------
 guard_clear_svcroute() {
-    local prefs="" p0="" p1="" rules
-    if prefs=$(guard_svcroute_prefs 2>/dev/null); then
-        read -r p0 p1 <<< "$prefs"
+    local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
+    local lines_file="$gdir/svcroute.lines"
+    local rec_prefs="" line_prefs="" line pref norm rules
+    local target_prefs="" failed_prefs="" seen=" " p
+    local -a rec_lines=() sel=()
+
+    rec_prefs="$(_guard_record svcroute)"
+    if [[ -f $lines_file && ! -L $lines_file && -O $lines_file && -s $lines_file ]]; then
+        while IFS= read -r line; do
+            [[ -n $line && $line == *:* ]] || continue
+            pref="${line%%:*}"
+            [[ $pref =~ ^[1-9][0-9]{0,9}$ ]] || continue
+            _guard_norm norm "${line#*:}"
+            [[ -n $norm ]] || continue
+            rec_lines+=("$pref: $norm")
+            if [[ $seen != *" $pref "* ]]; then
+                seen+="$pref "
+                line_prefs+="${line_prefs:+ }$pref"
+            fi
+        done < "$lines_file"
     fi
-    if ! rules=$(ip rule show 2>/dev/null); then
-        log -l WARN "Guards (svcroute): cannot list the ip rules; none removed"
+
+    if [[ -z $rec_prefs && ${#rec_lines[@]} -eq 0 ]]; then
+        _guard_record_drop svcroute
+        _guard_record_drop svcroute.lines
+        _guard_record_drop svcroute.tables
         return 0
     fi
-    if [[ -n $p0 ]] && (( p0 > GUARD_ANCHOR_PREF )); then
-        _guard_pref_clear "$p0" "$rules" svcroute
+
+    if ! rules=$(ip rule show 2>/dev/null); then
+        log -l ERROR "Guards (svcroute): cannot list the ip rules; keeping records and none removed"
+        return 1
     fi
-    if [[ -n $p1 ]] && (( p1 > GUARD_ANCHOR_PREF )); then
-        _guard_pref_clear "$p1" "$rules" svcroute
+
+    if [[ -n $rec_prefs ]]; then
+        seen=" "
+        for p in $rec_prefs $line_prefs; do
+            [[ $p =~ ^[1-9][0-9]{0,9}$ ]] || continue
+            (( 10#$p > GUARD_ANCHOR_PREF && 10#$p < 32766 )) || continue
+            [[ $seen != *" $p "* ]] || continue
+            seen+="$p "
+            target_prefs+="${target_prefs:+ }$p"
+        done
+        for p in $target_prefs; do
+            _guard_pref_clear "$p" "$rules" svcroute
+            if (( _GUARD_PREF_CLEAR_FAILED == 1 )); then
+                failed_prefs+="${failed_prefs:+ }$p"
+            fi
+        done
+        if [[ -n $failed_prefs ]]; then
+            _guard_record_set svcroute "$failed_prefs"
+            log -l ERROR "Guard (svcroute) failed to clear ip rules at pref(s): $failed_prefs"
+            return 1
+        fi
+    else
+        local failed_lines="" failed_seen=" " rule_line rule_norm matched_line
+        for matched_line in "${rec_lines[@]}"; do
+            pref="${matched_line%%:*}"
+            norm="${matched_line#*: }"
+            (( 10#$pref > GUARD_ANCHOR_PREF && 10#$pref < 32766 )) || continue
+            while IFS= read -r rule_line; do
+                [[ $rule_line == "${pref}:"* ]] || continue
+                _guard_norm rule_norm "${rule_line#*:}"
+                [[ $rule_norm == "$norm" ]] || continue
+                read -ra sel <<< "${rule_line#*:}"
+                if ! ip rule del pref "$pref" "${sel[@]}" 2>/dev/null; then
+                    log -l WARN "The ip rule at pref $pref did not go: ${sel[*]}"
+                    if [[ $'\n'$failed_lines != *$'\n'"$matched_line"$'\n'* ]]; then
+                        failed_lines+="$matched_line"$'\n'
+                    fi
+                    if [[ $failed_seen != *" $pref "* ]]; then
+                        failed_seen+="$pref "
+                        failed_prefs+="${failed_prefs:+ }$pref"
+                    fi
+                fi
+            done <<< "$rules"
+        done
+        if [[ -n $failed_prefs ]]; then
+            _guard_svcroute_lines_write "$failed_lines"
+            log -l ERROR "Guard (svcroute) failed to clear recorded ip rules at pref(s): $failed_prefs"
+            return 1
+        fi
     fi
-    _guard_release_former svcroute svcroute "$rules"
+
     _guard_record_drop svcroute
     _guard_record_drop svcroute.lines
     _guard_record_drop svcroute.tables

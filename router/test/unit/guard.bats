@@ -2087,21 +2087,22 @@ EOF
     assert_success
     assert_output $'19998:\tfrom all to 153.61.0.0/16 lookup 2000\n19998:\tfrom all to 153.61.0.0/16 prohibit'
 
-    # Also add a live svcroute rule at default pref 16382 and unset TUN_DIR_PREF_BASE (no config.sh)
-    ip rule add pref 16382 from all to 160.79.104.0/21 prohibit
+    # Add a foreign admin svcroute-shaped rule at default pref 16382 (not recorded in svcroute)
+    # and unset TUN_DIR_PREF_BASE (no config.sh)
+    ip rule add pref 16382 from all to 160.79.104.0/21 lookup 500
     unset TUN_DIR_PREF_BASE
 
     run guard_list_svcroute
     assert_success
-    assert_output $'16382:\tfrom all to 160.79.104.0/21 prohibit'
+    assert_output $'16382:\tfrom all to 160.79.104.0/21 lookup 500'
 
     run guard_clear_svcroute
     assert_success
 
-    # Both current (16382) and former recorded (19998) svcroute rules are gone
+    # Recorded (19998) svcroute rules are gone; unrecorded foreign rule at 16382 stays untouched
     run ip rule show
     refute_line --partial 'to 153.61.0.0/16'
-    refute_line --partial 'to 160.79.104.0/21'
+    assert_line $'16382:\tfrom all to 160.79.104.0/21 lookup 500'
     # Non-svcroute rules at 16382, 16384, 16894, 16895 are untouched
     assert_line $'16382:\tfrom all fwmark 0x30000/0xff0000 lookup 2003'
     assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
@@ -2217,4 +2218,75 @@ EOF
     [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
     run ip rule show
     refute_line --partial '16383:'
+}
+
+@test "guard_clear_svcroute: leaves foreign svcroute-shaped rules at 16382/16383 untouched when no ownership records exist" {
+    load_guard
+    ip rule add pref 16382 from all to 198.51.100.0/24 lookup 500
+    ip rule add pref 16383 from all to 203.0.113.0/24 lookup 501
+
+    run guard_clear_svcroute
+    assert_success
+
+    run ip rule show
+    assert_line $'16382:\tfrom all to 198.51.100.0/24 lookup 500'
+    assert_line $'16383:\tfrom all to 203.0.113.0/24 lookup 501'
+
+    # Also when only svcroute.lines exists (svcroute record missing), only recorded rules are removed
+    mkdir -p "$GUARD_STATE_DIR"
+    ip rule add pref 16382 from all to 153.61.0.0/16 prohibit
+    printf '16382: from all to 153.61.0.0/16 prohibit\n' > "$GUARD_STATE_DIR/svcroute.lines"
+
+    run guard_clear_svcroute
+    assert_success
+
+    run ip rule show
+    refute_line --partial 'to 153.61.0.0/16'
+    assert_line $'16382:\tfrom all to 198.51.100.0/24 lookup 500'
+    assert_line $'16383:\tfrom all to 203.0.113.0/24 lookup 501'
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+}
+
+@test "guard_clear_svcroute: preserves failed prefs and records and returns 1 on ip rule del or show failure" {
+    load_guard
+    guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    printf 'anthropic ovpnc1 2000\n' > "$GUARD_STATE_DIR/svcroute.tables"
+
+    # 1. ip rule show failure keeps all records and returns 1
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == show ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    run guard_clear_svcroute
+    assert_failure 1
+    [ -f "$GUARD_STATE_DIR/svcroute" ]
+    [ -f "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ -f "$GUARD_STATE_DIR/svcroute.tables" ]
+
+    # 2. ip rule del failure keeps failed pref in svcroute, preserves svcroute.lines and svcroute.tables, returns 1
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == del && ${4:-} == 16382 && $* == *"prohibit"* ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    run guard_clear_svcroute
+    assert_failure 1
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382"
+    [ -f "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ -f "$GUARD_STATE_DIR/svcroute.tables" ]
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 prohibit'
+
+    # 3. Retry after transient failure clears remaining rule and drops all three records
+    unset -f ip
+    run guard_clear_svcroute
+    assert_success
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+    run ip rule show
+    refute_line --partial '16382:'
 }

@@ -680,12 +680,12 @@ async function test(name, fn) {
       assert.match(String(buttons[0].props.class), /btn-yellow/)
       assert.equal(text(buttons[1]), 'Switch to block')
 
-      // 7a. Restore via ovpnc1 posts { service, mode: 'tunnel', tunnel: 'ovpnc1' }.
+      // 7a. Restore via ovpnc1 posts { service, tunnel } to /api/vpn-only/restore (server verifies runtime status without platform inventory).
       http.set('/api/vpn-only', anthropicTunnelActive)
       const restorePromise = buttons[0].props.onClick()
-      const restoreReq = http.pending('/api/vpn-only', 'POST')[0]
-      assert.ok(restoreReq, 'Restore must POST /api/vpn-only')
-      assert.deepEqual(restoreReq.body, { service: 'anthropic', mode: 'tunnel', tunnel: 'ovpnc1' })
+      const restoreReq = http.pending('/api/vpn-only/restore', 'POST')[0]
+      assert.ok(restoreReq, 'Restore must POST /api/vpn-only/restore')
+      assert.deepEqual(restoreReq.body, { service: 'anthropic', tunnel: 'ovpnc1' })
       http.answer(restoreReq, { ok: true })
       await restorePromise
       assert.equal(page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0]).label, 'Active · via ovpnc1')

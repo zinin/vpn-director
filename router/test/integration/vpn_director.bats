@@ -27,6 +27,7 @@ setup() {
     export FWSNAP_DIR="$BATS_TEST_TMPDIR/fwsnap"
     export VPN_ONLY_STATE_FILE="$BATS_TEST_TMPDIR/vpn_only.state"
     export TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/tun_stopped"
+    export TUN_DIR_STARTED_FILE="$BATS_TEST_TMPDIR/tun_started"
     # And the firmware's shared hooks (Asuswrt-Merlin): `hooks` and the full
     # status would write and read the machine's /jffs/scripts, and the line
     # would call the hooks of an install rather than the tree's.
@@ -2780,6 +2781,7 @@ forced_env_init() {
     use_stateful_ipset
     export VPD_STOPPED_FILE="$BATS_TEST_TMPDIR/stopped"
     export TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/tun_stopped"
+    export TUN_DIR_STARTED_FILE="$BATS_TEST_TMPDIR/tun_started"
     export IFTUNNEL_CRON_MARKER="$BATS_TEST_TMPDIR/routes_cron"
     export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
     export TUN_DIR_ROUTES="$BATS_TEST_TMPDIR/routes"
@@ -2803,6 +2805,7 @@ forced_cfg() {
 run_cli_apply_vpnonly_no_net() {
     export VPD_STOPPED_FILE="${VPD_STOPPED_FILE:-$BATS_TEST_TMPDIR/stopped}"
     export TUN_DIR_STOPPED_FILE="${TUN_DIR_STOPPED_FILE:-$BATS_TEST_TMPDIR/tun_stopped}"
+    export TUN_DIR_STARTED_FILE="${TUN_DIR_STARTED_FILE:-$BATS_TEST_TMPDIR/tun_started}"
     export XRAY_INIT_DIR="$BATS_TEST_TMPDIR/init.d"
     mkdir -p "$XRAY_INIT_DIR"
     run bash -c '
@@ -3908,4 +3911,94 @@ EOF
     run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
     assert_success
     echo "$output" | jq -e '.routes.anthropic.state == "stopped" and .routes.anthropic.bypass_ok == true' >/dev/null
+}
+
+@test "vpn-director: apply vpn-only installs Rule 4b in active XRAY_TPROXY_NEW when PREROUTING jumps to _NEW" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    # Simulate failed rename in swap_fw_chain: XRAY_TPROXY is absent, PREROUTING jumps to XRAY_TPROXY_NEW without Rule 4b.
+    iptables -t mangle -N XRAY_TPROXY_NEW
+    iptables -t mangle -A XRAY_TPROXY_NEW -m set ! --match-set XRAY_CLIENTS src -j RETURN
+    iptables -t mangle -A XRAY_TPROXY_NEW -j MARK --set-xmark 0x200/0x200
+    iptables -t mangle -A XRAY_TPROXY_NEW -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY_NEW -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -I PREROUTING 1 -i br0 -j XRAY_TPROXY_NEW
+
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+
+    run iptables -t mangle -S XRAY_TPROXY_NEW
+    assert_success
+    assert_line --index 3 "-A XRAY_TPROXY_NEW -m set --match-set TPROXY_BYPASS dst -j RETURN"
+    assert_line --index 4 "-A XRAY_TPROXY_NEW -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    assert_line --index 5 "-A XRAY_TPROXY_NEW -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100"
+
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "active" and .routes.anthropic.bypass_ok == true' >/dev/null
+}
+
+@test "vpn-director: apply tunnel restores Rule 4b before _ensure_ipsets fails on missing country list" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+
+    # Delete Rule 4b from live XRAY_TPROXY while Tunnel Director is running.
+    iptables -t mangle -D XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+
+    # Run cmd_apply tunnel with _ensure_ipsets failing (simulating unavailable country list download).
+    run bash -c '
+        script=$1
+        source "$script" --source-only apply tunnel
+        _load_modules
+        acquire_lock() { :; }
+        _ensure_ipsets() { return 1; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_failure 1
+
+    # Rule 4b MUST already be restored in live XRAY_TPROXY despite _ensure_ipsets failure.
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_success
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+}
+
+@test "vpn-director: stop -> apply tunnel -> apply vpn-only updates svcroute while preserving VPD_STOPPED_FILE" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+
+    # Full stop writes VPD_STOPPED_FILE and clears TUN_DIR/svcroute.
+    run_cli stop
+    assert_success
+    [ -f "$VPD_STOPPED_FILE" ]
+    [ ! -e "$TUN_DIR_STARTED_FILE" ]
+    run ip rule show
+    refute_line --partial "16382:"
+
+    # Explicit apply tunnel brings Tunnel Director and svcroute back while keeping VPD_STOPPED_FILE for watchd.
+    run_cli apply tunnel
+    assert_success
+    [ -f "$VPD_STOPPED_FILE" ]
+    [ -f "$TUN_DIR_STARTED_FILE" ]
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output --partial "anthropic ovpnc1"
+
+    # Switching forced tunnel via apply vpn-only MUST update svcroute to ovpnc2 while keeping VPD_STOPPED_FILE.
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc2"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    [ -f "$VPD_STOPPED_FILE" ]
+    [ -f "$TUN_DIR_STARTED_FILE" ]
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output --partial "anthropic ovpnc2"
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.stopped == true and .routes.anthropic.tunnel == "ovpnc2" and .routes.anthropic.state == "active"' >/dev/null
 }
