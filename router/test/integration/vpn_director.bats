@@ -3648,3 +3648,108 @@ EOF
     assert_line --index 3 "-A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN"
     assert_line --index 4 "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
 }
+
+@test "vpn-director: ensure-routes detects deleted Rule 4b in XRAY_TPROXY and restores it" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+
+    # Delete Rule 4b from live XRAY_TPROXY while svcroute and VPD_VPN_ONLY_FORCED stay intact.
+    iptables -t mangle -D XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run iptables -t mangle -S XRAY_TPROXY
+    refute_line --partial "VPD_VPN_ONLY_FORCED"
+
+    run_cli ensure-routes
+    assert_success
+    assert_output --partial "VPN-only forced routes drifted; applying Tunnel Director"
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "active" and .routes.anthropic.bypass_ok == true' >/dev/null
+}
+
+@test "vpn-director: _ensure_xray_forced_bypass_rule inserts Rule 4b before -j TPROXY when a misplaced copy sits after -j TPROXY" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    # Misplaced Rule 4b after -j TPROXY must not satisfy the check.
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set ! --match-set XRAY_CLIENTS src -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -j MARK --set-xmark 0x200/0x200
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -d 127.0.0.0/8 -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_success
+    assert_line --index 3 "-A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN"
+    assert_line --index 4 "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    assert_line --index 6 "-A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100"
+
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.state == "active" and .routes.anthropic.bypass_ok == true' >/dev/null
+}
+
+@test "vpn-director: apply vpn-only escalates offline on guard_layout_moved (pref_base) and guard_direct_mark_moved (direct_mark)" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+    assert_line $'16894:\tfrom all fwmark 0x200/0x200 lookup main'
+
+    # 1. Change pref_base while XRAY_TPROXY is live -> guard_layout_moved escalates apply vpn-only
+    # offline to _apply_all_routing (zero _ensure_ipsets calls), moving both Xray/TD and svcroute rules.
+    forced_cfg '.advanced.tunnel_director.pref_base = 20000 | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run bash -c '
+        script=$1
+        source "$script" --source-only apply vpn-only
+        _load_modules
+        acquire_lock() { :; }
+        _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS $*" >&2; return 99; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_success
+    assert_output --partial "moved the direct rule from preference 16894 to 20510"
+    assert_output --partial "this apply runs in full"
+    refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    run ip rule show
+    assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2001'
+    assert_line $'20510:\tfrom all fwmark 0x200/0x200 lookup main'
+    refute_line --partial "16382:"
+    refute_line --partial "16894:"
+
+    # 2. Change direct_mark while XRAY_TPROXY is live -> guard_direct_mark_moved escalates apply vpn-only
+    # offline to _apply_all_routing so XRAY_TPROXY and the direct rule move together.
+    forced_cfg '.advanced.tunnel_director.pref_base = 20000 | .advanced.tunnel_director.direct_mark = "0x400" | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run bash -c '
+        script=$1
+        source "$script" --source-only apply vpn-only
+        _load_modules
+        acquire_lock() { :; }
+        _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS $*" >&2; return 99; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_success
+    assert_output --partial "changed the direct mark from 0x200 to 0x400"
+    assert_output --partial "this apply runs in full"
+    refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    run ip rule show
+    assert_line $'20510:\tfrom all fwmark 0x400/0x400 lookup main'
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line --partial "--set-xmark 0x400/0x400"
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+}

@@ -196,11 +196,82 @@ func TestStatusHandler_HandleStop_VPNOnlyRoutesOnlyNotice(t *testing.T) {
 
 	h.HandleStop(&tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 336}})
 
-	want := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only direct block remains active; use /vpnonly to disable.")
+	want := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only protection remains active (forced-tunnel services stay blocked until VPN Director starts); use /vpnonly to change.")
 	if sender.lastText != want {
 		t.Errorf("got %q, want %q", sender.lastText, want)
 	}
 	assertValidMarkdownV2(t, sender.lastText)
+}
+
+func TestStatusHandler_HandleStop_VPNOnlyForcedTunnelNotices(t *testing.T) {
+	wantForced := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only protection remains active (forced-tunnel services stay blocked until VPN Director starts); use /vpnonly to change.")
+
+	t.Run("configured forced tunnel", func(t *testing.T) {
+		sender := &mockSender{}
+		vpn := &mockVPNDirector{}
+		cfg := &vpnOnlyTestConfig{
+			vpnConfig: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+					Routes:   map[string]string{"anthropic": "ovpnc1"},
+				},
+			},
+		}
+		h := NewStatusHandler(&Deps{Sender: sender, VPN: vpn, Config: cfg})
+		h.HandleStop(&tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 337}})
+		if sender.lastText != wantForced {
+			t.Errorf("got %q, want %q", sender.lastText, wantForced)
+		}
+		assertValidMarkdownV2(t, sender.lastText)
+	})
+
+	t.Run("runtime forced route active without config", func(t *testing.T) {
+		sender := &mockSender{}
+		vpn := &mockVPNDirector{
+			vpnOnlyStatus: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Stopped:  true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", State: "stopped", BypassOK: true},
+				},
+			},
+		}
+		cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+		h := NewStatusHandler(&Deps{Sender: sender, VPN: vpn, Config: cfg})
+		h.HandleStop(&tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 338}})
+		if sender.lastText != wantForced {
+			t.Errorf("got %q, want %q", sender.lastText, wantForced)
+		}
+		assertValidMarkdownV2(t, sender.lastText)
+	})
+
+	t.Run("runtime forced route active with block-only config", func(t *testing.T) {
+		sender := &mockSender{}
+		vpn := &mockVPNDirector{
+			vpnOnlyStatus: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Stopped:  true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", State: "stopped", BypassOK: true},
+				},
+			},
+		}
+		cfg := &vpnOnlyTestConfig{
+			vpnConfig: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+			},
+		}
+		h := NewStatusHandler(&Deps{Sender: sender, VPN: vpn, Config: cfg})
+		h.HandleStop(&tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 339}})
+		if sender.lastText != wantForced {
+			t.Errorf("got %q, want %q", sender.lastText, wantForced)
+		}
+		assertValidMarkdownV2(t, sender.lastText)
+	})
 }
 
 func TestStatusHandler_HandleStop_VPNOnlyDisabledNoNotice(t *testing.T) {

@@ -1103,7 +1103,14 @@ func TestHandleSetVPNOnly_TunnelModePlatformAndConfigValidation(t *testing.T) {
 			body string
 		}{
 			{"xray", `{"service":"anthropic","mode":"tunnel","tunnel":"xray"}`},
+			{"XRAY", `{"service":"anthropic","mode":"tunnel","tunnel":"XRAY"}`},
 			{"main", `{"service":"anthropic","mode":"tunnel","tunnel":"main"}`},
+			{"MAIN", `{"service":"anthropic","mode":"tunnel","tunnel":"MAIN"}`},
+			{"dot", `{"service":"anthropic","mode":"tunnel","tunnel":"."}`},
+			{"dotdot", `{"service":"anthropic","mode":"tunnel","tunnel":".."}`},
+			{"colon", `{"service":"anthropic","mode":"tunnel","tunnel":"wg:0"}`},
+			{"slash", `{"service":"anthropic","mode":"tunnel","tunnel":"ovpn/1"}`},
+			{"equals", `{"service":"anthropic","mode":"tunnel","tunnel":"a=b"}`},
 			{"empty", `{"service":"anthropic","mode":"tunnel","tunnel":""}`},
 			{"omitted", `{"service":"anthropic","mode":"tunnel"}`},
 			{"spaces", `{"service":"anthropic","mode":"tunnel","tunnel":"   "}`},
@@ -1288,6 +1295,36 @@ func TestHandleSetVPNOnly_BlockAndOffAndLegacyAndConflicts(t *testing.T) {
 		mode, tun := vpnconfig.VPNOnlyPolicy(mc.savedCfg, "anthropic")
 		if mode != vpnconfig.VPNOnlyModeTunnel || tun != "ovpnc1" {
 			t.Errorf("legacy enabled:true downgraded policy to (%q, %q); must preserve (tunnel, ovpnc1)", mode, tun)
+		}
+	})
+
+	t.Run("legacy enabled true on Case 3 nil-routes config keeps Routes nil", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{
+				Services: []string{"anthropic"},
+				Routes:   nil,
+			},
+		}}
+		vpn := &mockVPN{}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","enabled":true}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg == nil || mc.savedCfg.VPNOnly == nil {
+			t.Fatal("expected saved VPNOnly config")
+		}
+		if mc.savedCfg.VPNOnly.Routes != nil {
+			t.Fatalf("legacy enabled:true on Case 3 config must preserve Routes == nil, got %#v", mc.savedCfg.VPNOnly.Routes)
+		}
+		raw, _ := json.Marshal(mc.savedCfg)
+		if strings.Contains(string(raw), `"routes"`) {
+			t.Errorf("saved JSON must omit routes key, got %s", string(raw))
 		}
 	})
 

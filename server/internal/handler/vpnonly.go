@@ -260,39 +260,41 @@ func (h *VPNOnlyHandler) handleTunnelSelect(chatID int64, msgID int, spec vpncon
 	if !confirmed {
 		if perr != nil {
 			if !configured {
-				text, kb := h.buildServiceMenu(cfg, spec, "Platform info unavailable; try again.")
+				text, kb := buildServiceMenuWithPlatform(cfg, spec, "Platform info unavailable; try again.", info, perr)
 				h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 				return
 			}
 		} else if pt, found := findPlatformTunnel(info, tunnel); found {
 			if !pt.Connected {
-				h.sendTunnelConfirm(chatID, msgID, spec, tunnel,
+				h.sendTunnelConfirm(chatID, msgID, cfg, spec, tunnel,
 					fmt.Sprintf("⚠️ %s is currently down: until it comes up, traffic to %s will be blocked (fail-closed, never via WAN or other VPNs). Force via %s anyway?", tunnel, spec.Name, tunnel),
+					info, perr,
 				)
 				return
 			}
 		} else if configured {
-			h.sendTunnelConfirm(chatID, msgID, spec, tunnel,
+			h.sendTunnelConfirm(chatID, msgID, cfg, spec, tunnel,
 				fmt.Sprintf("⚠️ %s is not on the router's tunnel list: until it is available, traffic to %s will be blocked (fail-closed, never via WAN or other VPNs). Force via %s anyway?", tunnel, spec.Name, tunnel),
+				info, perr,
 			)
 			return
 		} else if !info.HasFirmwareTunnels() {
-			text, kb := h.buildServiceMenu(cfg, spec, "Platform info unavailable; try again.")
+			text, kb := buildServiceMenuWithPlatform(cfg, spec, "Platform info unavailable; try again.", info, perr)
 			h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 			return
 		} else {
-			text, kb := h.buildServiceMenu(cfg, spec, fmt.Sprintf("Tunnel %s is no longer available.", tunnel))
+			text, kb := buildServiceMenuWithPlatform(cfg, spec, fmt.Sprintf("Tunnel %s is no longer available.", tunnel), info, perr)
 			h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 			return
 		}
 	} else if !configured {
 		if perr != nil || (!info.HasTunnel(tunnel) && !info.HasFirmwareTunnels()) {
-			text, kb := h.buildServiceMenu(cfg, spec, "Platform info unavailable; try again.")
+			text, kb := buildServiceMenuWithPlatform(cfg, spec, "Platform info unavailable; try again.", info, perr)
 			h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 			return
 		}
 		if !info.HasTunnel(tunnel) {
-			text, kb := h.buildServiceMenu(cfg, spec, fmt.Sprintf("Tunnel %s is no longer available.", tunnel))
+			text, kb := buildServiceMenuWithPlatform(cfg, spec, fmt.Sprintf("Tunnel %s is no longer available.", tunnel), info, perr)
 			h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 			return
 		}
@@ -301,15 +303,10 @@ func (h *VPNOnlyHandler) handleTunnelSelect(chatID int64, msgID int, spec vpncon
 	h.applyPolicyAndEdit(chatID, msgID, spec.ID, vpnconfig.VPNOnlyModeTunnel, tunnel, true)
 }
 
-func (h *VPNOnlyHandler) sendTunnelConfirm(chatID int64, msgID int, spec vpnconfig.VPNOnlyServiceSpec, tunnel, question string) {
+func (h *VPNOnlyHandler) sendTunnelConfirm(chatID int64, msgID int, cfg *vpnconfig.VPNDirectorConfig, spec vpnconfig.VPNOnlyServiceSpec, tunnel, question string, info vpnconfig.PlatformInfo, perr error) {
 	yesData := fmt.Sprintf("vpnonly:tunyes:%s:%s", spec.ID, tunnel)
 	if len(yesData) > telegramCallbackLimit {
-		cfg, err := h.deps.Config.LoadVPNConfig()
-		if err != nil {
-			h.deps.Sender.EditMessage(chatID, msgID, telegram.EscapeMarkdownV2(fmt.Sprintf("Config load error: %v", err)), noButtons())
-			return
-		}
-		text, kb := h.buildServiceMenu(cfg, spec, fmt.Sprintf("Tunnel %s exceeds Telegram button limit; use /vpnonly %s %s.", tunnel, spec.ID, tunnel))
+		text, kb := buildServiceMenuWithPlatform(cfg, spec, fmt.Sprintf("Tunnel %s exceeds Telegram button limit; use /vpnonly %s %s.", tunnel, spec.ID, tunnel), info, perr)
 		h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 		return
 	}
@@ -482,14 +479,21 @@ func (h *VPNOnlyHandler) buildView(cfg *vpnconfig.VPNDirectorConfig, reconnectHi
 	return sb.String(), kb.Build()
 }
 
+func formatVPNOnlyTunnelTarget(tunnel string) string {
+	if vpnconfig.ValidateVPNOnlyTunnel(tunnel) != nil {
+		if tunnel == "" {
+			return "(invalid)"
+		}
+		return tunnel + " (invalid)"
+	}
+	return tunnel
+}
+
 func formatVPNOnlyServiceStatus(view vpnconfig.VPNOnlyServiceView, runtimeKnown bool) (badge, detail string, showReapply, showDisable bool) {
 	if !runtimeKnown {
 		switch view.Mode {
 		case vpnconfig.VPNOnlyModeTunnel:
-			if view.Tunnel == "" {
-				return "⚠️ Status unknown (configured: tunnel (invalid))", "", false, false
-			}
-			return fmt.Sprintf("⚠️ Status unknown (configured: via %s)", view.Tunnel), "", false, false
+			return fmt.Sprintf("⚠️ Status unknown (configured: via %s)", formatVPNOnlyTunnelTarget(view.Tunnel)), "", false, false
 		case vpnconfig.VPNOnlyModeBlock:
 			return "⚠️ Status unknown (configured: any VPN)", "", false, false
 		default:
@@ -511,7 +515,10 @@ func formatVPNOnlyServiceStatus(view vpnconfig.VPNOnlyServiceView, runtimeKnown 
 		return "⚠️ Degraded", view.RouteError, true, false
 
 	case vpnconfig.VPNOnlyModeTunnel:
-		if !view.Active || view.Tunnel == "" || view.RouteState == "degraded" || view.RouteState == "" {
+		if vpnconfig.ValidateVPNOnlyTunnel(view.Tunnel) != nil {
+			return "⚠️ Degraded", view.RouteError, false, false
+		}
+		if !view.Active || view.RouteState == "degraded" || view.RouteState == "" {
 			return "⚠️ Degraded", view.RouteError, true, false
 		}
 		switch view.RouteState {
@@ -531,6 +538,11 @@ func formatVPNOnlyServiceStatus(view vpnconfig.VPNOnlyServiceView, runtimeKnown 
 }
 
 func (h *VPNOnlyHandler) buildServiceMenu(cfg *vpnconfig.VPNDirectorConfig, spec vpnconfig.VPNOnlyServiceSpec, notice string) (string, tgbotapi.InlineKeyboardMarkup) {
+	info, perr := h.platformInfo()
+	return buildServiceMenuWithPlatform(cfg, spec, notice, info, perr)
+}
+
+func buildServiceMenuWithPlatform(cfg *vpnconfig.VPNDirectorConfig, spec vpnconfig.VPNOnlyServiceSpec, notice string, info vpnconfig.PlatformInfo, perr error) (string, tgbotapi.InlineKeyboardMarkup) {
 	mode, currentTunnel := vpnconfig.VPNOnlyPolicy(cfg, spec.ID)
 
 	var sb strings.Builder
@@ -543,11 +555,7 @@ func (h *VPNOnlyHandler) buildServiceMenu(cfg *vpnconfig.VPNDirectorConfig, spec
 	case vpnconfig.VPNOnlyModeBlock:
 		currentDesc = "Block direct WAN (any VPN)"
 	case vpnconfig.VPNOnlyModeTunnel:
-		if currentTunnel == "" {
-			currentDesc = "Force via (invalid)"
-		} else {
-			currentDesc = "Force via " + currentTunnel
-		}
+		currentDesc = "Force via " + formatVPNOnlyTunnelTarget(currentTunnel)
 	}
 	sb.WriteString("\n" + telegram.EscapeMarkdownV2("Current policy: "+currentDesc))
 
@@ -555,7 +563,7 @@ func (h *VPNOnlyHandler) buildServiceMenu(cfg *vpnconfig.VPNDirectorConfig, spec
 		sb.WriteString("\n\n" + telegram.EscapeMarkdownV2("⚠️ "+notice))
 	}
 
-	choices, answered := h.vpnOnlyTunnelChoices(cfg)
+	choices, answered := vpnOnlyTunnelChoicesFromPlatform(cfg, info, perr)
 	if !answered {
 		sb.WriteString("\n\n" + telegram.EscapeMarkdownV2("⚠️ Platform info unavailable; showing configured tunnels only."))
 	}
@@ -599,10 +607,9 @@ func (h *VPNOnlyHandler) buildServiceMenu(cfg *vpnconfig.VPNDirectorConfig, spec
 	return sb.String(), kb.Build()
 }
 
-func (h *VPNOnlyHandler) vpnOnlyTunnelChoices(cfg *vpnconfig.VPNDirectorConfig) (choices []vpnOnlyTunnelChoice, answered bool) {
+func vpnOnlyTunnelChoicesFromPlatform(cfg *vpnconfig.VPNDirectorConfig, info vpnconfig.PlatformInfo, perr error) (choices []vpnOnlyTunnelChoice, answered bool) {
 	listed := map[string]bool{}
-	info, err := h.platformInfo()
-	answered = err == nil
+	answered = perr == nil
 	if answered {
 		for _, t := range info.Tunnels {
 			if isForbiddenForcedTunnel(t.ID) || vpnconfig.ValidateVPNOnlyTunnel(t.ID) != nil || listed[t.ID] {

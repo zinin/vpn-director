@@ -1104,10 +1104,10 @@ _tunnel_guards_sync() {
 }
 
 # _tunnel_svcroute_target_valid <tunnel> - returns 0 iff <tunnel> is a syntactically valid
-# forced VPN-only tunnel target (non-empty, not main/xray/./.., safe characters only).
+# forced VPN-only tunnel target (non-empty, not case-insensitive main/xray, not ./.., ASCII safe chars).
 _tunnel_svcroute_target_valid() {
-    local t="${1:-}" re='^[A-Za-z0-9_.-]+$'
-    [[ -n $t && $t != main && $t != xray && $t != . && $t != .. && $t =~ $re ]]
+    local LC_ALL=C t="${1:-}" re='^[A-Za-z0-9_.-]+$'
+    [[ -n $t && $t != [Mm][Aa][Ii][Nn] && $t != [Xx][Rr][Aa][Yy] && $t != . && $t != .. && $t =~ $re ]]
 }
 
 # _tunnel_svcroute_tables_write <lines> - atomically write "<service> <tunnel> <table>" records

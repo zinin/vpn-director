@@ -920,7 +920,7 @@ async function test(name, fn) {
 
     const renderedText = text(page.render())
     assert.match(renderedText, /VPN Director \(policy rules\)/, 'Empty platform.tunnels must show Merlin policy-mode hint')
-    assert.match(renderedText, /16382/, 'Should note firmware policy preemption ahead of 16382')
+    assert.match(renderedText, /pref_base - 2 \/ -1 \(default 16382\/16383\)/, 'Should note pref_base - 2 / -1 (default 16382/16383)')
 
     // Platform error should show unavailable note instead of Merlin empty-tunnels hint,
     // and must not label a configured tunnel (unknown).
@@ -936,6 +936,41 @@ async function test(name, fn) {
     const ovpnc1Opt = selectOptions(findPolicySelect(pageErr)).find(o => o.value === 'tunnel:ovpnc1')
     assert.ok(ovpnc1Opt)
     assert.equal(ovpnc1Opt.label, 'Force via ovpnc1')
+  })
+
+  await test('isValidTunnelTarget matches router shell rules (rejects XRAY, MAIN, ., .., wg:0, ovpn/1, a=b)', async () => {
+    const http = makeHTTP()
+    const page = instantiateSettings(http)
+    await page.mount()
+
+    for (const valid of ['ovpnc1', 'wgc1', 'wg0.5', 'my-awg_1', 'OpenVPN0']) {
+      assert.equal(page.x.isValidTunnelTarget(valid), true, `expected ${valid} to be valid`)
+    }
+    for (const invalid of ['', 'xray', 'XRAY', 'Xray', 'main', 'MAIN', 'Main', '.', '..', 'wg:0', 'ovpn/1', 'a=b', 'wg 0', 'wg0\n']) {
+      assert.equal(page.x.isValidTunnelTarget(invalid), false, `expected ${JSON.stringify(invalid)} to be invalid`)
+    }
+
+    // Configured invalid tunnel target (e.g. wg:0 or XRAY) renders disabled (invalid) option and hides Re-apply.
+    for (const bad of ['XRAY', 'MAIN', '..', 'wg:0', 'ovpn/1', 'a=b']) {
+      const httpBad = makeHTTP()
+      httpBad.set('/api/vpn-only', {
+        ...anthropicTunnelActive,
+        services: [{
+          ...anthropicTunnelActive.services[0],
+          tunnel: bad,
+          runtime_tunnel: bad,
+          route_state: 'degraded',
+          route_error: 'invalid tunnel',
+        }],
+      })
+      const pageBad = instantiateSettings(httpBad)
+      await pageBad.mount()
+      const opt = selectOptions(findPolicySelect(pageBad)).find(o => o.value === `tunnel:${bad}`)
+      assert.ok(opt, `expected disabled option for ${bad}`)
+      assert.equal(opt.disabled, true)
+      assert.equal(opt.label, `Force via ${bad} (invalid)`)
+      assert.equal(pageBad.x.vpnOnlyShowReapply(pageBad.x.vpnOnly.value.services[0]), false)
+    }
   })
 
   console.log(`RESULT ${passes} PASS / ${failures} FAIL`)

@@ -243,7 +243,8 @@ _load_vpnonly_minimal() {
 }
 
 # Marker written by "stop tunnel" so ensure-routes and "apply vpn-only" keep Tunnel Director
-# stopped until an explicit apply/restart/update brings it back (cleared by full stop as well).
+# stopped until a full apply/restart/update (including firmware hooks) or apply/restart tunnel
+# brings it back (cleared by full stop as well).
 TUN_DIR_STOPPED_FILE="${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}"
 
 # _vpnonly_state_active - matches vpnonly_active without requiring vpnonly.sh to be loaded.
@@ -261,7 +262,7 @@ _ensure_xray_forced_bypass_rule() {
     local chain="${XRAY_CHAIN:-XRAY_TPROXY}"
     local bypass_set="${XRAY_BYPASS_IPSET:-TPROXY_BYPASS}"
     local forced_set="${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
-    local listing line idx=0 bypass_pos=0 fallback_pos=0 insert_pos=1
+    local listing line idx=0 bypass_pos=0 fallback_pos=0 insert_pos=1 seen_tproxy=0
 
     _XRAY_FORCED_BYPASS_MODIFIED=0
     [[ -n $chain ]] || return 0
@@ -275,19 +276,23 @@ _ensure_xray_forced_bypass_rule() {
     while IFS= read -r line; do
         [[ $line == "-A $chain "* ]] || continue
         idx=$((idx + 1))
-        if [[ $line == *" -m set --match-set ${forced_set} dst "* &&
+        if [[ $line == *" -j TPROXY "* || $line == *" -j TPROXY" ]]; then
+            seen_tproxy=1
+        fi
+        if (( seen_tproxy == 0 )) &&
+           [[ $line == *" -m set --match-set ${forced_set} dst "* &&
               $line != *" ! --match-set ${forced_set} "* &&
               $line == *" -j RETURN" ]]; then
             return 0
         fi
-        if (( bypass_pos == 0 )) &&
+        if (( seen_tproxy == 0 && bypass_pos == 0 )) &&
            [[ $line == *" -m set --match-set ${bypass_set} dst "* &&
               $line != *" ! --match-set ${bypass_set} "* &&
               $line == *" -j RETURN" ]]; then
             bypass_pos=$idx
         fi
         if (( fallback_pos == 0 )) &&
-           [[ $line == *"-d 127.0.0.0/8 -j RETURN" || $line == *" -j TPROXY "* ]]; then
+           [[ $line == *"-d 127.0.0.0/8 -j RETURN" || $line == *" -j TPROXY "* || $line == *" -j TPROXY" ]]; then
             fallback_pos=$idx
         fi
     done <<< "$listing"

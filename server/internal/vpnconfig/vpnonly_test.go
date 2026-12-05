@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -37,6 +38,26 @@ func TestKnownVPNOnlyServices_ParityWithRouterCatalog(t *testing.T) {
 	}
 	if len(got) == 0 {
 		t.Fatal("KnownVPNOnlyServices() returned empty catalog")
+	}
+	for _, svc := range got {
+		if len(svc.CIDRs) == 0 {
+			t.Fatalf("service %q has empty CIDRs", svc.ID)
+		}
+		for _, rawCIDR := range svc.CIDRs {
+			pfx, err := netip.ParsePrefix(rawCIDR)
+			if err != nil {
+				t.Fatalf("service %q invalid CIDR %q: %v", svc.ID, rawCIDR, err)
+			}
+			if !pfx.Addr().Is4() {
+				t.Errorf("service %q CIDR %q is not IPv4", svc.ID, rawCIDR)
+			}
+			if pfx.Bits() < 1 {
+				t.Errorf("service %q CIDR %q has prefix bits %d, want >= 1", svc.ID, rawCIDR, pfx.Bits())
+			}
+			if pfx != pfx.Masked() || pfx.String() != rawCIDR {
+				t.Errorf("service %q CIDR %q is not canonical (masked=%s)", svc.ID, rawCIDR, pfx.Masked())
+			}
+		}
 	}
 }
 
@@ -330,7 +351,11 @@ func TestValidateVPNOnlyTunnel(t *testing.T) {
 			t.Errorf("ValidateVPNOnlyTunnel(%q) = %v, want nil", valid, err)
 		}
 	}
-	for _, invalid := range []string{"", "xray", "main", " ", "ovpnc 1", "ovpnc1\t", "ovpnc1\n", "ovpnc1\r", "ovpnc1\x00", "ovpnc1\x1f", "ovpnc1\x7f"} {
+	for _, invalid := range []string{
+		"", "xray", "XRAY", "Xray", "main", "MAIN", "Main",
+		".", "..", "wg:0", "ovpn/1", "a=b",
+		" ", "ovpnc 1", "ovpnc1\t", "ovpnc1\n", "ovpnc1\r", "ovpnc1\x00", "ovpnc1\x1f", "ovpnc1\x7f",
+	} {
 		err := ValidateVPNOnlyTunnel(invalid)
 		if err == nil {
 			t.Errorf("ValidateVPNOnlyTunnel(%q) = nil, want error", invalid)
@@ -455,7 +480,7 @@ func TestSetVPNOnlyPolicy_TransitionsAndValidation(t *testing.T) {
 			t.Errorf("bad mode %q err = %v, want ErrInvalidVPNOnlyMode", badMode, err)
 		}
 	}
-	for _, badTun := range []string{"", "xray", "main", "wg 1", "wg1\n", "wg1\x7f"} {
+	for _, badTun := range []string{"", "xray", "XRAY", "main", "MAIN", ".", "..", "wg:0", "ovpn/1", "a=b", "wg 1", "wg1\n", "wg1\x7f"} {
 		if err := SetVPNOnlyPolicy(cfg, "anthropic", VPNOnlyModeTunnel, badTun); !errors.Is(err, ErrInvalidVPNOnlyTunnel) {
 			t.Errorf("bad tunnel %q err = %v, want ErrInvalidVPNOnlyTunnel", badTun, err)
 		}
@@ -581,6 +606,64 @@ func TestSetVPNOnlyService_MixedCaseDuplicatesAndOtherEntries(t *testing.T) {
 	}
 	if VPNOnlyEnabled(cfg, "anthropic") {
 		t.Error("expected anthropic disabled after filtering all case variants")
+	}
+}
+
+func TestSetVPNOnlyService_Case3NilRoutesPreservesOmission(t *testing.T) {
+	// Case 3 mixed-version state: Routes == nil with non-empty Services.
+	// Legacy SetVPNOnlyService(true) must keep Routes == nil so JSON omits "routes"
+	// and shell Case 3 recovery continues preserving active forced routes.
+	cfg := &VPNDirectorConfig{
+		VPNOnly: &VPNOnlyConfig{
+			Services: []string{"ANTHROPIC", "other", "anthropic"},
+		},
+	}
+	if err := SetVPNOnlyService(cfg, "anthropic", true); err != nil {
+		t.Fatalf("SetVPNOnlyService(true): %v", err)
+	}
+	if !reflect.DeepEqual(cfg.VPNOnly.Services, []string{"anthropic", "other"}) {
+		t.Fatalf("Services = %#v, want [\"anthropic\", \"other\"]", cfg.VPNOnly.Services)
+	}
+	if cfg.VPNOnly.Routes != nil {
+		t.Fatalf("Routes = %#v, want nil to preserve Case 3 recovery", cfg.VPNOnly.Routes)
+	}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(out), `"routes"`) {
+		t.Errorf("Case 3 legacy enable must omit routes key, got %s", out)
+	}
+
+	// Enabling a service not yet in Services on a Case 3 config also preserves Routes == nil.
+	cfgOther := &VPNDirectorConfig{
+		VPNOnly: &VPNOnlyConfig{
+			Services: []string{"other"},
+		},
+	}
+	if err := SetVPNOnlyService(cfgOther, "anthropic", true); err != nil {
+		t.Fatalf("SetVPNOnlyService(true) on other-only Case 3: %v", err)
+	}
+	if !reflect.DeepEqual(cfgOther.VPNOnly.Services, []string{"other", "anthropic"}) {
+		t.Fatalf("Services = %#v, want [\"other\", \"anthropic\"]", cfgOther.VPNOnly.Services)
+	}
+	if cfgOther.VPNOnly.Routes != nil {
+		t.Fatalf("Routes = %#v, want nil", cfgOther.VPNOnly.Routes)
+	}
+
+	// Explicit SetVPNOnlyPolicy(..., VPNOnlyModeBlock, "") MUST still write explicit "routes":{}.
+	if err := SetVPNOnlyPolicy(cfg, "anthropic", VPNOnlyModeBlock, ""); err != nil {
+		t.Fatalf("SetVPNOnlyPolicy(block): %v", err)
+	}
+	if cfg.VPNOnly.Routes == nil || len(cfg.VPNOnly.Routes) != 0 {
+		t.Fatalf("explicit block Routes = %#v, want non-nil empty map", cfg.VPNOnly.Routes)
+	}
+	out, err = json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal explicit block: %v", err)
+	}
+	if !strings.Contains(string(out), `"routes":{}`) {
+		t.Errorf("explicit block must write \"routes\":{}, got %s", out)
 	}
 }
 

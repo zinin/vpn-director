@@ -52,12 +52,8 @@ function isForbiddenTunnel(tunnel: string): boolean {
 }
 
 function isValidTunnelTarget(tunnel: string): boolean {
-  if (!tunnel || isForbiddenTunnel(tunnel)) return false
-  for (let i = 0; i < tunnel.length; i++) {
-    const code = tunnel.charCodeAt(i)
-    if (code <= 32 || code === 127) return false
-  }
-  return true
+  if (!tunnel || tunnel === '.' || tunnel === '..' || isForbiddenTunnel(tunnel)) return false
+  return /^[A-Za-z0-9_.-]+$/.test(tunnel)
 }
 
 const vpnOnlyServices = computed(() => vpnOnly.value?.services ?? [])
@@ -765,7 +761,7 @@ onUnmounted(() => {
       </p>
 
       <p class="vpnonly-meta">
-        Forced-tunnel rules use ip rule priority 16382/16383; firmware policies ahead of it (Merlin non-policy OpenVPN / native VPN Director UI rules, Keenetic NDM policies) take precedence and fail closed.
+        Forced-tunnel rules use ip rule priority pref_base - 2 / -1 (default 16382/16383); firmware policies ahead of it (Merlin non-policy OpenVPN / native VPN Director UI rules, Keenetic NDM policies) take precedence and fail closed.
       </p>
 
       <div v-if="vpnOnly.runtime_known" class="vpnonly-layers">

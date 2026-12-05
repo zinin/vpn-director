@@ -23,7 +23,8 @@ var ErrUnknownVPNOnlyService = errors.New("unknown vpn-only service")
 var ErrInvalidVPNOnlyMode = errors.New("invalid vpn-only mode")
 
 // ErrInvalidVPNOnlyTunnel is returned when a forced-tunnel target is empty,
-// reserved ("xray" or "main"), or contains whitespace/control characters.
+// reserved (case-insensitive "xray" or "main"), "." or "..", or contains
+// characters outside ASCII [A-Za-z0-9_.-].
 var ErrInvalidVPNOnlyTunnel = errors.New("invalid vpn-only tunnel")
 
 // VPNOnlyConfig holds the configured VPN-only service IDs and optional forced
@@ -210,14 +211,19 @@ func lookupCaseInsensitive[V any](m map[string]V, canonicalKey string) (V, bool)
 }
 
 // ValidateVPNOnlyTunnel checks that tunnel is a valid forced-tunnel target ID:
-// non-empty, neither "xray" nor "main", and free of ASCII whitespace or control
-// characters (<= 32 or == 127).
+// non-empty, not case-insensitive "xray" or "main", not "." or "..", and
+// containing only ASCII [A-Za-z0-9_.-] characters.
 func ValidateVPNOnlyTunnel(tunnel string) error {
-	if tunnel == "" || tunnel == "xray" || tunnel == "main" {
+	if tunnel == "" || tunnel == "." || tunnel == ".." {
+		return fmt.Errorf("%w: %q", ErrInvalidVPNOnlyTunnel, tunnel)
+	}
+	lower := asciiLower(tunnel)
+	if lower == "xray" || lower == "main" {
 		return fmt.Errorf("%w: %q", ErrInvalidVPNOnlyTunnel, tunnel)
 	}
 	for i := 0; i < len(tunnel); i++ {
-		if tunnel[i] <= 32 || tunnel[i] == 127 {
+		c := tunnel[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
 			return fmt.Errorf("%w: %q", ErrInvalidVPNOnlyTunnel, tunnel)
 		}
 	}
@@ -319,7 +325,9 @@ func SetVPNOnlyPolicy(cfg *VPNDirectorConfig, id, mode, tunnel string) error {
 // SetVPNOnlyService enables or disables the cataloged service id in cfg.
 // Disabling clears both Services and Routes for id. Enabling preserves an
 // existing forced tunnel route if id is already in tunnel mode (ensuring id is
-// in Services) and otherwise sets block mode.
+// in Services), preserves Routes == nil for Case 3 mixed-version configs
+// (Routes == nil with non-empty Services) so JSON continues omitting "routes",
+// and otherwise sets block mode with explicit "routes": {}.
 func SetVPNOnlyService(cfg *VPNDirectorConfig, id string, enabled bool) error {
 	if cfg == nil {
 		return errors.New("vpn config is nil")
@@ -334,6 +342,11 @@ func SetVPNOnlyService(cfg *VPNDirectorConfig, id string, enabled bool) error {
 	}
 	if mode, existing := VPNOnlyPolicy(cfg, spec.ID); mode == VPNOnlyModeTunnel {
 		setVPNOnlyState(cfg, spec, VPNOnlyModeTunnel, existing)
+		return nil
+	}
+	if cfg.VPNOnly != nil && cfg.VPNOnly.Routes == nil && len(cfg.VPNOnly.Services) > 0 {
+		setVPNOnlyState(cfg, spec, VPNOnlyModeBlock, "")
+		cfg.VPNOnly.Routes = nil
 		return nil
 	}
 	setVPNOnlyState(cfg, spec, VPNOnlyModeBlock, "")

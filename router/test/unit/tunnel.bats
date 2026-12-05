@@ -4764,3 +4764,64 @@ tun11_and_tun12_addressed() {
     run cat "$GUARD_STATE_DIR/svcroute.tables"
     assert_output 'anthropic ovpnc1 -'
 }
+
+@test "_tunnel_svcroute_target_valid: rejects case-insensitive xray/main, dot segments, and unsafe chars" {
+    load_tunnel_module
+    local bad
+    for bad in "" "xray" "XRAY" "Xray" "main" "MAIN" "Main" "." ".." "wg:0" "ovpn/1" "a=b" "wg 0"; do
+        run _tunnel_svcroute_target_valid "$bad"
+        assert_failure
+    done
+    local good
+    for good in "ovpnc1" "wgc1" "wg0.5" "OpenVPN0" "my-tun_1"; do
+        run _tunnel_svcroute_target_valid "$good"
+        assert_success
+    done
+}
+
+@test "_tunnel_svcroute_present: detects deleted svcroute rules and triggers repair while config hash is unchanged" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+
+    run tunnel_apply
+    assert_success
+    [ -f "$TUN_DIR_HASH" ]
+    local orig_hash
+    orig_hash="$(cat "$TUN_DIR_HASH")"
+
+    # Intact -> _tunnel_svcroute_present returns 0, second tunnel_apply stays up-to-date.
+    run _tunnel_svcroute_present
+    assert_success
+    run tunnel_apply
+    assert_success
+    assert_output --partial "Rules are applied and up-to-date"
+
+    # Delete a single svcroute ip rule while TUN_DIR_HASH is unchanged -> _tunnel_svcroute_present fails.
+    ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2000
+    run _tunnel_svcroute_present
+    assert_failure
+
+    # tunnel_apply repairs the deleted svcroute rule even though the config hash has not changed.
+    run tunnel_apply
+    assert_success
+    refute_output --partial "Rules are applied and up-to-date"
+    assert_equal "$(cat "$TUN_DIR_HASH")" "$orig_hash"
+    run _tunnel_svcroute_present
+    assert_success
+    run guard_list_svcroute
+    assert_equal "${#lines[@]}" 6
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'16383:\tfrom all to 153.61.0.0/16 prohibit'
+
+    # Missing svcroute.tables -> _tunnel_svcroute_present fails and tunnel_apply recreates it.
+    rm -f "$GUARD_STATE_DIR/svcroute.tables"
+    run _tunnel_svcroute_present
+    assert_failure
+    run tunnel_apply
+    assert_success
+    [ -s "$GUARD_STATE_DIR/svcroute.tables" ]
+    run _tunnel_svcroute_present
+    assert_success
+}

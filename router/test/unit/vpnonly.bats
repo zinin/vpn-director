@@ -2679,3 +2679,264 @@ EOF
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "stopped"
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" ""
 }
+
+# ============================================================================
+# Review round 2 fixes: Rule 4b drift/ordering, custom XRAY_CHAIN, LAYER1_OK=0,
+# stale svcroute cleanup & reporting, catalog CIDR canonicalization, tunnel ID validation
+# ============================================================================
+
+@test "vpnonly_routes_needs_repair: returns 0 when Rule 4b is deleted from live XRAY_TPROXY" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Live XRAY_TPROXY with Rule 4b before -j TPROXY -> healthy (rc 1)
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX XRAY_CHAIN
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # Delete Rule 4b -> needs repair (rc 0)
+    iptables -t mangle -D XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run vpnonly_routes_needs_repair
+    assert_success
+
+    # Restore Rule 4b before TPROXY -> healthy again (rc 1)
+    iptables -t mangle -I XRAY_TPROXY 2 -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run vpnonly_routes_needs_repair
+    assert_failure
+}
+
+@test "_vpnonly_xray_has_forced_bypass: rejects Rule 4b placed after -j TPROXY" {
+    setup_vpnonly_stateful
+
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+
+    run _vpnonly_xray_has_forced_bypass XRAY_TPROXY
+    assert_failure
+
+    # Inserting Rule 4b before -j TPROXY makes it valid.
+    iptables -t mangle -I XRAY_TPROXY 2 -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run _vpnonly_xray_has_forced_bypass XRAY_TPROXY
+    assert_success
+}
+
+@test "vpnonly_needs_repair: returns 0 when vpn_only.state records LAYER1_OK=0 even if old filter chain is live" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    run vpnonly_needs_repair
+    assert_failure
+
+    # Simulate a soft _vpnonly_swap_chain failure that leaves the previous VPD_VPN_ONLY chain live
+    # while recording LAYER1_OK=0 in vpn_only.state.
+    _vpnonly_swap_chain() { return 1; }
+    run vpnonly_apply
+    assert_failure
+    run grep -Fx "LAYER1_OK=0" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run _vpnonly_layer1_ok
+    assert_success
+
+    run vpnonly_needs_repair
+    assert_success
+}
+
+@test "vpnonly_apply and vpnonly_status_json: switching forced-tunnel to block clears svcroute immediately, and stale svcroute reports degraded" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+    run guard_list_svcroute
+    assert_success
+    [ -n "$output" ]
+
+    # 1. Switching to block-only in vpnonly_apply immediately clears live svcroute rules and records.
+    VPN_ONLY_ROUTES=""
+    run vpnonly_apply
+    assert_success
+    run guard_list_svcroute
+    assert_success
+    assert_output ""
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+
+    # 2. If stale svcroute.tables + live svcroute ip rules remain while ROUTES is empty,
+    # vpnonly_status_json MUST report degraded instead of green Active.
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.tunnel')" "ovpnc1"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    [ -n "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" ]
+
+    # 3. Also when another service IS forced while stale svcroute remains for a service now in block-only.
+    VPN_ONLY_CATALOG_FILE="$(make_two_service_catalog)"
+    VPN_ONLY_SERVICES="svc_a svc_b"
+    VPN_ONLY_ROUTES="svc_a=ovpnc1"
+    run vpnonly_apply
+    assert_success
+    local mixed_lines
+    mixed_lines="$(cat <<'EOF'
+from all to 198.51.100.0/24 lookup 2000
+from all to 198.51.100.0/24 prohibit
+from all to 203.0.113.0/24 lookup 2000
+from all to 203.0.113.0/24 prohibit
+from all to 192.0.2.0/24 lookup 2001
+from all to 192.0.2.0/24 prohibit
+EOF
+)"
+    guard_sync_svcroute "$mixed_lines"
+    printf 'svc_a ovpnc1 2000\nsvc_b ovpnc2 2001\n' > "$GUARD_STATE_DIR/svcroute.tables"
+    ip -4 route replace default via 10.8.0.1 dev tun11 table 2000
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_a.state')" "active"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.state')" "degraded"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.tunnel')" "ovpnc2"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.svc_b.rules_ok')" "false"
+    [ -n "$(printf '%s' "$output" | jq -r '.routes.svc_b.error')" ]
+}
+
+@test "vpnonly: custom XRAY_CHAIN is persisted in state and used when XRAY_CHAIN is unset in status and needs_repair" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    export XRAY_CHAIN="CUSTOM_XRAY"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    run grep -Fx "XRAY_CHAIN=CUSTOM_XRAY" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Custom chain exists WITHOUT Rule 4b (default XRAY_TPROXY does not exist).
+    iptables -t mangle -N CUSTOM_XRAY
+    iptables -t mangle -A CUSTOM_XRAY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A CUSTOM_XRAY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+
+    # Unset XRAY_CHAIN and config vars (config-independent path).
+    unset XRAY_CHAIN VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    run vpnonly_routes_needs_repair
+    assert_success
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ "$(printf '%s' "$output" | jq -r '.routes.anthropic.error')" == *"CUSTOM_XRAY"* ]]
+
+    # Insert Rule 4b before TPROXY in CUSTOM_XRAY -> healthy.
+    iptables -t mangle -I CUSTOM_XRAY 2 -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    run vpnonly_routes_needs_repair
+    assert_failure
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+
+    # Case 1 recovery with XRAY_CHAIN unset preserves XRAY_CHAIN=CUSTOM_XRAY in state.
+    VPN_ONLY_CONFIG_PRESENT=0
+    VPN_ONLY_ROUTES_PRESENT=0
+    VPN_ONLY_SERVICES=""
+    VPN_ONLY_ROUTES=""
+    run vpnonly_apply
+    assert_success
+    run grep -Fx "XRAY_CHAIN=CUSTOM_XRAY" "$VPN_ONLY_STATE_FILE"
+    assert_success
+}
+
+@test "_vpnonly_valid_catalog_cidr and _vpnonly_catalog_cidrs: reject /0 and non-canonical host bits" {
+    setup_vpnonly_stateful
+
+    run _vpnonly_valid_catalog_cidr "0.0.0.0/0"
+    assert_failure
+    run _vpnonly_valid_catalog_cidr "10.0.0.0/0"
+    assert_failure
+    run _vpnonly_valid_catalog_cidr "10.1.2.3/24"
+    assert_failure
+    run _vpnonly_valid_catalog_cidr "128.0.0.1/1"
+    assert_failure
+
+    run _vpnonly_valid_catalog_cidr "10.1.2.0/24"
+    assert_success
+    run _vpnonly_valid_catalog_cidr "128.0.0.0/1"
+    assert_success
+    run _vpnonly_valid_catalog_cidr "198.51.100.5/32"
+    assert_success
+    run _vpnonly_valid_catalog_cidr "198.51.100.5"
+    assert_success
+
+    local cat_file="$BATS_TEST_TMPDIR/catalog-bad-cidrs.json"
+    printf '{"version":1,"services":[{"id":"testsvc","name":"Test","cidrs":["0.0.0.0/0","10.1.2.3/24","198.51.100.0/24"]}]}\n' > "$cat_file"
+    VPN_ONLY_CATALOG_FILE="$cat_file"
+
+    : > "$LOG_FILE"
+    local cidrs_out
+    cidrs_out="$(_vpnonly_catalog_cidrs testsvc)"
+    assert_equal "$cidrs_out" "198.51.100.0/24"
+    run grep -F "ignoring invalid IPv4 CIDR '0.0.0.0/0'" "$LOG_FILE"
+    assert_success
+    run grep -F "ignoring invalid IPv4 CIDR '10.1.2.3/24'" "$LOG_FILE"
+    assert_success
+}
+
+@test "_vpnonly_tunnel_id_valid: rejects case-insensitive xray/main, dot segments, and unsafe chars" {
+    setup_vpnonly_stateful
+
+    local bad
+    for bad in "" "xray" "XRAY" "Xray" "main" "MAIN" "Main" "." ".." "wg:0" "ovpn/1" "a=b" "wg 0"; do
+        run _vpnonly_tunnel_id_valid "$bad"
+        assert_failure
+    done
+
+    local good
+    for good in "ovpnc1" "wgc1" "wg0.5" "OpenVPN0" "my-tun_1"; do
+        run _vpnonly_tunnel_id_valid "$good"
+        assert_success
+    done
+}

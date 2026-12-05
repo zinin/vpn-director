@@ -897,8 +897,8 @@ func TestBot_RegisterCommands_IncludesVPNOnly(t *testing.T) {
 	for _, cmd := range registered {
 		if cmd.Command == "vpnonly" {
 			found = true
-			if cmd.Description != "Block direct WAN to VPN-only services" {
-				t.Errorf("vpnonly description = %q, want %q", cmd.Description, "Block direct WAN to VPN-only services")
+			if cmd.Description != "Manage VPN-only policies (block direct WAN or force via tunnel)" {
+				t.Errorf("vpnonly description = %q, want %q", cmd.Description, "Manage VPN-only policies (block direct WAN or force via tunnel)")
 			}
 		}
 	}
