@@ -2158,7 +2158,7 @@ EOF
 # vpnonly_routes_needs_repair (config-independent fast drift check)
 # ============================================================================
 
-@test "vpnonly_routes_needs_repair: detects ipset/svcroute drift and respects stopped markers and missing svcroute.lines" {
+@test "vpnonly_routes_needs_repair: detects ipset/svcroute drift, missing or empty svcroute.lines, and respects stopped markers" {
     setup_vpnonly_stateful
     isolate_stopped_markers
     disable_ipv6
@@ -2197,10 +2197,30 @@ EOF
     assert_failure
     rm -f "$TUN_DIR_STOPPED_FILE"
 
-    # 5. Missing svcroute.lines (e.g. after stop tunnel cleared svcroute) -> rc 1
+    # 5. Missing or empty svcroute.lines without stop markers -> rc 0 (needs repair); stop markers still suppress
     rm -f "$GUARD_STATE_DIR/svcroute.lines"
     run vpnonly_routes_needs_repair
+    assert_success
+    : > "$TUN_DIR_STOPPED_FILE"
+    run vpnonly_routes_needs_repair
     assert_failure
+    rm -f "$TUN_DIR_STOPPED_FILE"
+    : > "$VPD_STOPPED_FILE"
+    run vpnonly_routes_needs_repair
+    assert_failure
+    rm -f "$VPD_STOPPED_FILE"
+
+    : > "$GUARD_STATE_DIR/svcroute.lines"
+    run vpnonly_routes_needs_repair
+    assert_success
+    : > "$TUN_DIR_STOPPED_FILE"
+    run vpnonly_routes_needs_repair
+    assert_failure
+    rm -f "$TUN_DIR_STOPPED_FILE"
+    : > "$VPD_STOPPED_FILE"
+    run vpnonly_routes_needs_repair
+    assert_failure
+    rm -f "$VPD_STOPPED_FILE"
 
     # 6. Restore healthy svcroute, then drop one CIDR from VPD_VPN_ONLY_FORCED -> rc 0
     install_mock_svcroute_for_anthropic ovpnc1 2000 1

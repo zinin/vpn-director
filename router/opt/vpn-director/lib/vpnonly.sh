@@ -2061,8 +2061,9 @@ vpnonly_needs_repair() {
 # vpn_only.state records non-empty FORCED_CIDRS, and any of:
 #   1. any CIDR in FORCED_CIDRS is missing from VPD_VPN_ONLY_FORCED,
 #   2. live mangle XRAY_CHAIN exists without Rule 4b before -j TPROXY, OR
-#   3. $GUARD_STATE_DIR/svcroute.lines exists and any recorded line is missing from live ip rules.
-# Returns 1 when healthy, inactive, stopped, or svcroute.lines was intentionally removed.
+#   3. $GUARD_STATE_DIR/svcroute.lines is missing, empty, or untrusted (symlink / not owned), or
+#      any recorded line is missing from live ip rules.
+# Returns 1 when healthy, inactive, or stopped (VPD_STOPPED_FILE or TUN_DIR_STOPPED_FILE present).
 # -------------------------------------------------------------------------------------------------
 vpnonly_routes_needs_repair() {
     if [[ -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ||
@@ -2100,18 +2101,20 @@ vpnonly_routes_needs_repair() {
     fi
 
     local lines_file="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}/svcroute.lines"
-    if [[ -f $lines_file && ! -L $lines_file && -O $lines_file && -s $lines_file ]]; then
-        local rules norm_rules rec_line
-        declare -F _guard_listing_norm >/dev/null 2>&1 || return 0
-        rules="$(ip rule show 2>/dev/null)" || return 0
-        norm_rules="$(_guard_listing_norm "$rules")"
-        while IFS= read -r rec_line; do
-            [[ -n $rec_line ]] || continue
-            if [[ $'\n'$norm_rules$'\n' != *$'\n'"$rec_line"$'\n'* ]]; then
-                return 0
-            fi
-        done < "$lines_file"
+    if ! [[ -f $lines_file && ! -L $lines_file && -O $lines_file && -s $lines_file ]]; then
+        return 0
     fi
+
+    local rules norm_rules rec_line
+    declare -F _guard_listing_norm >/dev/null 2>&1 || return 0
+    rules="$(ip rule show 2>/dev/null)" || return 0
+    norm_rules="$(_guard_listing_norm "$rules")"
+    while IFS= read -r rec_line; do
+        [[ -n $rec_line ]] || continue
+        if [[ $'\n'$norm_rules$'\n' != *$'\n'"$rec_line"$'\n'* ]]; then
+            return 0
+        fi
+    done < "$lines_file"
 
     return 1
 }
