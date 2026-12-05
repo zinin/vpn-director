@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -11,6 +12,43 @@ import (
 	"strings"
 	"testing"
 )
+
+func validateCatalogPrefixes(services []VPNOnlyServiceSpec) error {
+	type seenPrefix struct {
+		serviceID string
+		raw       string
+		prefix    netip.Prefix
+	}
+	var seen []seenPrefix
+	for _, svc := range services {
+		if len(svc.CIDRs) == 0 {
+			return fmt.Errorf("service %q has empty CIDRs", svc.ID)
+		}
+		for _, rawCIDR := range svc.CIDRs {
+			pfx, err := netip.ParsePrefix(rawCIDR)
+			if err != nil {
+				return fmt.Errorf("service %q invalid CIDR %q: %w", svc.ID, rawCIDR, err)
+			}
+			if !pfx.Addr().Is4() {
+				return fmt.Errorf("service %q CIDR %q is not IPv4", svc.ID, rawCIDR)
+			}
+			if pfx.Bits() < 1 {
+				return fmt.Errorf("service %q CIDR %q has prefix bits %d, want >= 1", svc.ID, rawCIDR, pfx.Bits())
+			}
+			if pfx != pfx.Masked() || pfx.String() != rawCIDR {
+				return fmt.Errorf("service %q CIDR %q is not canonical (masked=%s)", svc.ID, rawCIDR, pfx.Masked())
+			}
+			for _, prev := range seen {
+				if prev.prefix.Overlaps(pfx) {
+					return fmt.Errorf("overlapping catalog prefixes: %s (%s) overlaps %s (%s)",
+						prev.raw, prev.serviceID, rawCIDR, svc.ID)
+				}
+			}
+			seen = append(seen, seenPrefix{serviceID: svc.ID, raw: rawCIDR, prefix: pfx})
+		}
+	}
+	return nil
+}
 
 func TestKnownVPNOnlyServices_ParityWithRouterCatalog(t *testing.T) {
 	catalogPath := filepath.Join("..", "..", "..", "router", "opt", "vpn-director", "lib", "vpnonly-services.json")
@@ -39,26 +77,51 @@ func TestKnownVPNOnlyServices_ParityWithRouterCatalog(t *testing.T) {
 	if len(got) == 0 {
 		t.Fatal("KnownVPNOnlyServices() returned empty catalog")
 	}
-	for _, svc := range got {
-		if len(svc.CIDRs) == 0 {
-			t.Fatalf("service %q has empty CIDRs", svc.ID)
-		}
-		for _, rawCIDR := range svc.CIDRs {
-			pfx, err := netip.ParsePrefix(rawCIDR)
-			if err != nil {
-				t.Fatalf("service %q invalid CIDR %q: %v", svc.ID, rawCIDR, err)
-			}
-			if !pfx.Addr().Is4() {
-				t.Errorf("service %q CIDR %q is not IPv4", svc.ID, rawCIDR)
-			}
-			if pfx.Bits() < 1 {
-				t.Errorf("service %q CIDR %q has prefix bits %d, want >= 1", svc.ID, rawCIDR, pfx.Bits())
-			}
-			if pfx != pfx.Masked() || pfx.String() != rawCIDR {
-				t.Errorf("service %q CIDR %q is not canonical (masked=%s)", svc.ID, rawCIDR, pfx.Masked())
-			}
-		}
+	if err := validateCatalogPrefixes(got); err != nil {
+		t.Fatal(err)
 	}
+}
+
+func TestValidateCatalogPrefixes(t *testing.T) {
+	t.Run("accepts disjoint canonical IPv4 prefixes", func(t *testing.T) {
+		svcs := []VPNOnlyServiceSpec{
+			{ID: "svc_a", CIDRs: []string{"198.51.100.0/24", "203.0.113.0/25"}},
+			{ID: "svc_b", CIDRs: []string{"203.0.113.128/25", "192.0.2.0/24"}},
+		}
+		if err := validateCatalogPrefixes(svcs); err != nil {
+			t.Fatalf("expected nil, got %v", err)
+		}
+	})
+
+	t.Run("rejects overlapping cross-service prefixes", func(t *testing.T) {
+		svcs := []VPNOnlyServiceSpec{
+			{ID: "svc_a", CIDRs: []string{"10.0.0.0/8"}},
+			{ID: "svc_b", CIDRs: []string{"10.1.0.0/16"}},
+		}
+		err := validateCatalogPrefixes(svcs)
+		if err == nil || !strings.Contains(err.Error(), "overlapping") {
+			t.Fatalf("expected overlap error, got %v", err)
+		}
+	})
+
+	t.Run("rejects overlapping same-service prefixes", func(t *testing.T) {
+		svcs := []VPNOnlyServiceSpec{
+			{ID: "svc_a", CIDRs: []string{"198.51.100.0/24", "198.51.100.128/25"}},
+		}
+		err := validateCatalogPrefixes(svcs)
+		if err == nil || !strings.Contains(err.Error(), "overlapping") {
+			t.Fatalf("expected overlap error, got %v", err)
+		}
+	})
+
+	t.Run("rejects /0 and non-canonical prefixes", func(t *testing.T) {
+		for _, bad := range []string{"0.0.0.0/0", "10.1.2.3/24", "2001:db8::/32"} {
+			svcs := []VPNOnlyServiceSpec{{ID: "svc_bad", CIDRs: []string{bad}}}
+			if err := validateCatalogPrefixes(svcs); err == nil {
+				t.Errorf("validateCatalogPrefixes(%q) = nil, want error", bad)
+			}
+		}
+	})
 }
 
 func TestKnownVPNOnlyServices_DefensiveCopy(t *testing.T) {
