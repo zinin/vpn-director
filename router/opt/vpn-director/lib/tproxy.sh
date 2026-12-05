@@ -473,6 +473,11 @@ _tproxy_setup_bypass_ipset() {
     local xray_count=0 user_count=0 ovpn_count=0
     local shadow="${XRAY_BYPASS_IPSET}_NEW"
 
+    if [[ ${TPROXY_OFFLINE_APPLY:-0} == 1 ]] && ipset list -n "$XRAY_BYPASS_IPSET" >/dev/null 2>&1; then
+        log "Offline apply: keeping existing $XRAY_BYPASS_IPSET ipset without DNS resolution"
+        return 0
+    fi
+
     if ! _tproxy_shadow_set "$XRAY_BYPASS_IPSET"; then
         log -l ERROR "Cannot prepare $shadow; $XRAY_BYPASS_IPSET keeps the entries it has"
         return 1
@@ -506,9 +511,20 @@ _tproxy_setup_bypass_ipset() {
     fi
 
     # Source 3: endpoints of the firmware's own VPN clients, so their traffic
-    # never enters the proxy (resolved on the fly)
+    # never enters the proxy (resolved on the fly, unless TPROXY_OFFLINE_APPLY=1)
     while IFS= read -r addr; do
         [[ -n $addr ]] || continue
+
+        if [[ ${TPROXY_OFFLINE_APPLY:-0} == 1 ]]; then
+            if _tproxy_validate_ipv4_cidr "$addr"; then
+                if ipset add "$shadow" "$addr" 2>/dev/null; then
+                    ovpn_count=$((ovpn_count + 1))
+                fi
+            else
+                log -l WARN "Offline apply: skipping DNS resolution for VPN endpoint $addr"
+            fi
+            continue
+        fi
 
         resolved=$(resolve_ip -a -q "$addr" 2>/dev/null) || {
             log -l WARN "Cannot resolve VPN endpoint $addr"

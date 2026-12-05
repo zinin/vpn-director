@@ -1957,3 +1957,37 @@ load_tproxy_module_with_clients() {
     run iptables -t mangle -S XRAY_TPROXY_NEW
     assert_failure
 }
+
+@test "_tproxy_setup_bypass_ipset: TPROXY_OFFLINE_APPLY=1 preserves existing set and skips DNS when building fresh" {
+    load_tproxy_module
+    use_stateful_ipset
+
+    resolve_ip() { echo "UNEXPECTED_RESOLVE_IP $*" >&2; return 99; }
+    platform_vpn_endpoints() { printf 'vpn.example.com\n198.51.100.10\n'; }
+
+    # (a) Existing TPROXY_BYPASS is kept intact without calling resolve_ip.
+    ipset create TPROXY_BYPASS hash:net family inet
+    ipset add TPROXY_BYPASS 198.51.100.77
+    TPROXY_OFFLINE_APPLY=1 run _tproxy_setup_bypass_ipset
+    assert_success
+    assert_output --partial "Offline apply: keeping existing TPROXY_BYPASS ipset without DNS resolution"
+    refute_output --partial "UNEXPECTED_RESOLVE_IP"
+    run ipset test TPROXY_BYPASS 198.51.100.77
+    assert_success
+
+    # (b) When TPROXY_BYPASS does not exist yet, adds literal XRAY_SERVERS, XRAY_EXCLUDE_IPS,
+    # and literal IPv4 VPN endpoints while skipping hostnames without calling resolve_ip.
+    ipset destroy TPROXY_BYPASS
+    TPROXY_OFFLINE_APPLY=1 run _tproxy_setup_bypass_ipset
+    assert_success
+    assert_output --partial "Offline apply: skipping DNS resolution for VPN endpoint vpn.example.com"
+    refute_output --partial "UNEXPECTED_RESOLVE_IP"
+    run ipset test TPROXY_BYPASS 1.2.3.4
+    assert_success
+    run ipset test TPROXY_BYPASS 5.6.7.8
+    assert_success
+    run ipset test TPROXY_BYPASS 10.20.0.0/16
+    assert_success
+    run ipset test TPROXY_BYPASS 198.51.100.10
+    assert_success
+}

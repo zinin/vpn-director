@@ -626,7 +626,7 @@ cmd_apply() {
 
             if [[ $escalate -eq 1 ]]; then
                 # Bare command (no || or if !): preserve errexit on hard layout/config failures.
-                TUN_DIR_OFFLINE_APPLY=1 _apply_all_routing
+                TPROXY_OFFLINE_APPLY=1 TUN_DIR_OFFLINE_APPLY=1 _apply_all_routing
                 if [[ -n $forced_cidrs ]]; then
                     _ensure_xray_forced_bypass_rule || bypass_ok=0
                 fi

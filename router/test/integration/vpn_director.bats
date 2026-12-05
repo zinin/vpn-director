@@ -3452,25 +3452,55 @@ EOF
     refute_line $'1:\tfrom all nop'
     refute_line --partial "16382:"
 
-    # apply vpn-only with blown fuse must escalate to TUN_DIR_OFFLINE_APPLY=1 _apply_all_routing
-    # (zero _ensure_ipsets calls), restoring the anchor AND svcroute.
+    # apply vpn-only with blown fuse must escalate to TPROXY_OFFLINE_APPLY=1 TUN_DIR_OFFLINE_APPLY=1 _apply_all_routing
+    # (zero _ensure_ipsets calls and zero resolve_ip DNS calls), restoring the anchor AND svcroute.
+    ipset add TPROXY_BYPASS 198.51.100.77
     run bash -c '
         script=$1
         source "$script" --source-only apply vpn-only
         _load_modules
         acquire_lock() { :; }
         _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS $*" >&2; return 99; }
+        resolve_ip() { echo "UNEXPECTED_RESOLVE_IP $*" >&2; return 99; }
+        platform_vpn_endpoints() { printf "vpn.example.com\n198.51.100.10\n"; }
         cmd_apply
     ' -- "$SCRIPTS_DIR/vpn-director.sh"
     assert_success
     assert_output --partial "this apply runs in full"
+    assert_output --partial "Offline apply: keeping existing TPROXY_BYPASS ipset without DNS resolution"
     refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    refute_output --partial "UNEXPECTED_RESOLVE_IP"
+    run ipset test TPROXY_BYPASS 198.51.100.77
+    assert_success
     run ip rule show
     assert_line $'1:\tfrom all nop'
     assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
     run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
     assert_success
     echo "$output" | jq -e '.routes.anthropic.state == "active"' >/dev/null
+
+    # Escalating with TPROXY_BYPASS absent also makes zero DNS calls and populates literal endpoints.
+    ip rule flush
+    ipset destroy TPROXY_BYPASS
+    run bash -c '
+        script=$1
+        source "$script" --source-only apply vpn-only
+        _load_modules
+        acquire_lock() { :; }
+        _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS $*" >&2; return 99; }
+        resolve_ip() { echo "UNEXPECTED_RESOLVE_IP $*" >&2; return 99; }
+        platform_vpn_endpoints() { printf "vpn.example.com\n198.51.100.10\n"; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_success
+    assert_output --partial "Offline apply: skipping DNS resolution for VPN endpoint vpn.example.com"
+    refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    refute_output --partial "UNEXPECTED_RESOLVE_IP"
+    run ipset test TPROXY_BYPASS 198.51.100.10
+    assert_success
+    run ip rule show
+    assert_line $'1:\tfrom all nop'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
 }
 
 @test "vpn-director: apply tunnel runs vpnonly_apply before tunnel_apply when VPN_ONLY_ROUTES is set" {
