@@ -1276,8 +1276,34 @@ _vpnonly_first_rule() {
     return 1
 }
 
+# _vpnonly_filter_ipset_ok - returns 0 iff live VPD_VPN_ONLY ipset contains every CIDR recorded
+# in PREFIXES in vpn_only.state (when vpn_only.state is active and PREFIXES is non-empty).
+# Zero jq, zero config.sh.
+_vpnonly_filter_ipset_ok() {
+    vpnonly_active || return 0
+    local prefixes_str members_raw members_set=" " m cidr norm
+    local -a expected=()
+    prefixes_str="$(_vpnonly_state_get PREFIXES || true)"
+    [[ -n $prefixes_str ]] || return 0
+    members_raw="$(_vpnonly_ipset_members "$VPN_ONLY_IPSET" 2>/dev/null)" || return 1
+    while IFS= read -r m; do
+        [[ -n $m ]] || continue
+        members_set+="$m "
+    done <<< "$members_raw"
+    read -ra expected <<< "$prefixes_str" || true
+    for cidr in ${expected[@]+"${expected[@]}"}; do
+        [[ -n $cidr ]] || continue
+        norm="${cidr%/32}"
+        if [[ $members_set != *" $norm "* ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
 # _vpnonly_layer1_ok - live kernel check (no jq, no config.sh): filter FORWARD pos 1 is
-# -j VPD_VPN_ONLY, filter OUTPUT pos 1 is -j VPD_VPN_ONLY, and VPD_VPN_ONLY chain is non-empty.
+# -j VPD_VPN_ONLY, filter OUTPUT pos 1 is -j VPD_VPN_ONLY, VPD_VPN_ONLY chain is non-empty,
+# and live VPD_VPN_ONLY ipset contains all PREFIXES recorded in vpn_only.state.
 # Populates _VPNONLY_LAST_CHAIN_OUT with the filter VPD_VPN_ONLY listing on success.
 _vpnonly_layer1_ok() {
     local fwd_out out_out chain_out first
@@ -1293,6 +1319,8 @@ _vpnonly_layer1_ok() {
 
     chain_out="$(iptables -t filter -S "$VPN_ONLY_CHAIN" 2>/dev/null)" || return 1
     _vpnonly_first_rule "$chain_out" "$VPN_ONLY_CHAIN" >/dev/null || return 1
+
+    _vpnonly_filter_ipset_ok || return 1
 
     _VPNONLY_LAST_CHAIN_OUT="$chain_out"
     return 0
@@ -1371,7 +1399,14 @@ _vpnonly_live_xray_chains() {
     return 0
 }
 
-# _vpnonly_xray_has_forced_bypass <chain> - returns 0 iff mangle <chain> contains Rule 4b
+# _vpnonly_is_forced_bypass_rule <chain> <line> [forced_set] - returns 0 iff <line> is the exact
+# unconditional Rule 4b specification (-A <chain> -m set --match-set <forced_set> dst -j RETURN).
+_vpnonly_is_forced_bypass_rule() {
+    local chain="$1" line="$2" forced_set="${3:-$VPN_ONLY_FORCED_IPSET}"
+    [[ $line == "-A ${chain} -m set --match-set ${forced_set} dst -j RETURN" ]]
+}
+
+# _vpnonly_xray_has_forced_bypass <chain> - returns 0 iff mangle <chain> contains exact Rule 4b
 # (-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN) before any -j TPROXY rule.
 _vpnonly_xray_has_forced_bypass() {
     local chain="${1:-}" out line
@@ -1382,9 +1417,7 @@ _vpnonly_xray_has_forced_bypass() {
         if [[ $line == *" -j TPROXY "* || $line == *" -j TPROXY" ]]; then
             return 1
         fi
-        if [[ $line == *" -m set --match-set ${VPN_ONLY_FORCED_IPSET} dst "* &&
-              $line != *" ! --match-set ${VPN_ONLY_FORCED_IPSET} "* &&
-              $line == *" -j RETURN" ]]; then
+        if _vpnonly_is_forced_bypass_rule "$chain" "$line"; then
             return 0
         fi
     done <<< "$out"
@@ -1770,11 +1803,38 @@ _vpnonly_collect_route_statuses() {
             r_error=""
             err_parts=()
             if (( td_stopped == 1 )); then
-                if (( l1_ok == 1 && bypass_ok == 1 && filter_route_ok == 1 )); then
+                local lingering_svcroute=0
+                if (( svcroute_lines_exists == 1 )) || [[ -e $gdir/svcroute || -e $gdir/svcroute.tables ]]; then
+                    if [[ -z $live_rules ]] && ! ip rule show >/dev/null 2>&1; then
+                        lingering_svcroute=1
+                    elif (( svcroute_lines_exists == 1 )); then
+                        if (( ${#svc_cidrs[@]} > 0 )); then
+                            for cidr in "${svc_cidrs[@]}"; do
+                                cnorm="${cidr%/32}"
+                                while IFS= read -r rline; do
+                                    [[ $rline == *": from all to ${cnorm} "* ]] || continue
+                                    if [[ $'\n'$norm_rules$'\n' == *$'\n'"$rline"$'\n'* ]]; then
+                                        lingering_svcroute=1
+                                        break 2
+                                    fi
+                                done <<< "$svcroute_lines_content"
+                            done
+                        else
+                            while IFS= read -r rline; do
+                                [[ -n $rline ]] || continue
+                                if [[ $'\n'$norm_rules$'\n' == *$'\n'"$rline"$'\n'* ]]; then
+                                    lingering_svcroute=1
+                                    break
+                                fi
+                            done <<< "$svcroute_lines_content"
+                        fi
+                    fi
+                fi
+                if (( l1_ok == 1 && bypass_ok == 1 && filter_route_ok == 1 && lingering_svcroute == 0 )); then
                     r_state="stopped"
                 else
                     if (( l1_ok == 0 )); then
-                        err_parts+=("Layer 1 filter chain $VPN_ONLY_CHAIN is missing or displaced")
+                        err_parts+=("Layer 1 filter chain $VPN_ONLY_CHAIN or ipset $VPN_ONLY_IPSET is missing or drifted")
                     elif (( filter_route_ok == 0 )); then
                         err_parts+=("Filter chain $VPN_ONLY_CHAIN is missing strict egress rules for $svc (${iface:-fail-closed})")
                     fi
@@ -1784,6 +1844,9 @@ _vpnonly_collect_route_statuses() {
                         else
                             err_parts+=("ipset $VPN_ONLY_FORCED_IPSET is missing forced CIDRs for $svc")
                         fi
+                    fi
+                    if (( lingering_svcroute == 1 )); then
+                        err_parts+=("Service route ip rules (svcroute) remain active while Tunnel Director is stopped")
                     fi
                     r_state="degraded"
                     sep=""
@@ -2736,7 +2799,7 @@ vpnonly_status() {
     else
         chain_out=""
     fi
-    if (( fwd_ok == 1 && out_ok == 1 && chain_rules > 0 )); then
+    if (( fwd_ok == 1 && out_ok == 1 && chain_rules > 0 )) && _vpnonly_filter_ipset_ok; then
         l1_ok=1
     fi
 

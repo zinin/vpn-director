@@ -314,9 +314,7 @@ _ensure_xray_forced_bypass_in_chain() {
             seen_tproxy=1
         fi
         if (( seen_tproxy == 0 )) &&
-           [[ $line == *" -m set --match-set ${forced_set} dst "* &&
-              $line != *" ! --match-set ${forced_set} "* &&
-              $line == *" -j RETURN" ]]; then
+           _vpnonly_is_forced_bypass_rule "$chain" "$line" "$forced_set"; then
             return 0
         fi
         if (( seen_tproxy == 0 && bypass_pos == 0 )) &&
@@ -1010,7 +1008,9 @@ cmd_stop() {
         tunnel)
             fwsnap_remove
             tunnel_stop || stop_rc=$?
-            FWSNAP_SKIP_FILTER=1 fwsnap_save
+            if (( stop_rc == 0 )); then
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
+            fi
             return "$stop_rc"
             ;;
         xray|tproxy)

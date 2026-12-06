@@ -2325,7 +2325,8 @@ EOF
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
 
-    # 8. Stopped via TUN_DIR_STOPPED_FILE (VPN Director not stopped, Tunnel Director stopped)
+    # 8. Stopped via TUN_DIR_STOPPED_FILE (VPN Director not stopped, Tunnel Director stopped; svcroute cleared)
+    guard_clear_svcroute
     : > "$TUN_DIR_STOPPED_FILE"
     run vpnonly_status_json
     assert_success
@@ -3690,5 +3691,125 @@ EOF
     unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
 
     run vpnonly_routes_needs_repair
+    assert_success
+}
+
+@test "vpnonly_needs_repair and vpnonly_status_json: detect missing prefix in live VPD_VPN_ONLY ipset" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=0
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Simulate stop tunnel (TUN_DIR_STOPPED_FILE set, svcroute cleared, VPD_VPN_ONLY_FORCED intact)
+    guard_clear_svcroute
+    printf '1\n' > "$TUN_DIR_STOPPED_FILE"
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    # Healthy stopped state first
+    run vpnonly_needs_repair
+    assert_failure
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.layer1_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "stopped"
+
+    # Drop one prefix from live VPD_VPN_ONLY while keeping VPD_VPN_ONLY_FORCED and filter chain intact
+    ipset del VPD_VPN_ONLY 153.61.0.0/16
+
+    run vpnonly_needs_repair
+    assert_success
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.layer1_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+
+    run vpnonly_status
+    assert_success
+    assert_output --partial "State:    Degraded"
+}
+
+@test "_vpnonly_xray_has_forced_bypass and vpnonly_needs_repair: reject restricted Rule 4b (e.g. -p tcp or -s src)" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    # Create XRAY_TPROXY with a TCP-restricted RETURN rule before TPROXY (NOT an unconditional Rule 4b)
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -p tcp -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x1/0x1
+
+    run _vpnonly_xray_has_forced_bypass XRAY_TPROXY
+    assert_failure
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    run vpnonly_needs_repair
+    assert_success
+
+    # Source-restricted RETURN rule before TPROXY must also be rejected
+    iptables -t mangle -F XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -s 192.168.1.50/32 -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x1/0x1
+
+    run _vpnonly_xray_has_forced_bypass XRAY_TPROXY
+    assert_failure
+}
+
+@test "vpnonly_status_json: reports degraded instead of stopped when svcroute rules linger while Tunnel Director is stopped" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Marker written by stop tunnel, but svcroute rules were NOT cleared from the kernel
+    printf '1\n' > "$TUN_DIR_STOPPED_FILE"
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ $(printf '%s' "$output" | jq -r '.routes.anthropic.error') == *"svcroute"* ]]
+}
+
+@test "guard_layout_check: ignores unknown service IDs in VPN_ONLY_ROUTES when vpnonly.sh is loaded" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    TUN_DIR_PREF_BASE=16384
+    XRAY_RULE_PREF=16383
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES=""
+    VPN_ONLY_ROUTES="unknown_service=ovpnc1"
+
+    run guard_layout_check
     assert_success
 }

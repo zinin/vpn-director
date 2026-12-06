@@ -87,7 +87,7 @@ func (h *StatusHandler) vpnOnlyStopNotice() string {
 			}
 		}
 		if allConfirmed {
-			return "VPN-only protection remains active (forced-tunnel services stay blocked until VPN Director starts); use /vpnonly to change."
+			return "VPN-only protection remains active (forced-tunnel routing is stopped; direct WAN access remains blocked); use /vpnonly to change."
 		}
 		return "VPN-only protection is degraded (not fully confirmed); check /vpnonly."
 	}

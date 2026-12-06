@@ -389,9 +389,31 @@ _guard_record_drop() {
     [[ ! -e $file && ! -L $file ]] || rm -f "$file" 2>/dev/null || true
 }
 
+# _guard_record_set_strict <kind> <prefs> - like _guard_record_set, but returns 1 with ERROR on
+# any directory refusal or write failure so callers (svcroute) can abort before mutating ip rules.
+_guard_record_set_strict() {
+    local dir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}" file
+    file="$dir/$1"
+    if ! { ensure_owned_dir "${dir%/*}" && ensure_owned_dir "$dir"; }; then
+        log -l ERROR "Guards ($1): cannot record preferences $2 in $file"
+        return 1
+    fi
+    if [[ -L $file ]]; then
+        log -l ERROR "Guards ($1): refusing to write preferences through symlink '$file'"
+        return 1
+    fi
+    [[ $(_guard_record "$1") != "$2" ]] || return 0
+    if ! { ( umask 077; printf '%s\n' "$2" > "$file.new" ) && mv -f "$file.new" "$file"; } 2>/dev/null; then
+        rm -f "$file.new" 2>/dev/null || true
+        log -l ERROR "Guards ($1): cannot record preferences $2 in $file"
+        return 1
+    fi
+    return 0
+}
+
 # _guard_svcroute_lines_write <lines> - atomically write the active normalized svcroute rules
 # ("<pref>: <norm>" per line) to $GUARD_STATE_DIR/svcroute.lines under watchd's OwnedDir policy
-# (umask 077 -> chmod 644 -> mv). Empty <lines> removes the file.
+# (umask 077 -> chmod 644 -> mv). Empty <lines> removes the file. Returns 1 on write failure.
 _guard_svcroute_lines_write() {
     local dir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}" file tmp
     file="$dir/svcroute.lines"
@@ -400,21 +422,51 @@ _guard_svcroute_lines_write() {
         return 0
     fi
     if ! { ensure_owned_dir "${dir%/*}" && ensure_owned_dir "$dir"; }; then
-        log -l WARN "Guards: cannot record svcroute lines in $file"
-        return 0
+        log -l ERROR "Guards: cannot record svcroute lines in $file"
+        return 1
     fi
     if [[ -L $file ]]; then
-        log -l WARN "Guards: refusing to write svcroute lines through symlink '$file'"
-        return 0
+        log -l ERROR "Guards: refusing to write svcroute lines through symlink '$file'"
+        return 1
     fi
     tmp="$( ( umask 077; mktemp "$dir/.svcroute.lines.XXXXXX" ) 2>/dev/null )" || {
-        log -l WARN "Guards: cannot record svcroute lines in $file"
-        return 0
+        log -l ERROR "Guards: cannot record svcroute lines in $file"
+        return 1
     }
     if ! { printf '%s\n' "${1%$'\n'}" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$file"; } 2>/dev/null; then
         rm -f "$tmp" 2>/dev/null || true
-        log -l WARN "Guards: cannot record svcroute lines in $file"
+        log -l ERROR "Guards: cannot record svcroute lines in $file"
+        return 1
     fi
+    return 0
+}
+
+# _guard_svcroute_clear_owned <pref> <rules> <owned_lines> - delete only svcroute rules at <pref>
+# whose exact "<pref>: <norm>" entry appears in <owned_lines>. Never deletes foreign rules sharing
+# <pref>. Sets _GUARD_PREF_CLEAR_FAILED=1 if any delete fails and appends failed "<pref>: <norm>"
+# lines to _GUARD_SVCROUTE_FAILED_LINES.
+_GUARD_SVCROUTE_FAILED_LINES=""
+_guard_svcroute_clear_owned() {
+    local pref="$1" rules="$2" owned_lines="$3"
+    local line norm entry
+    local -a sel=()
+    _GUARD_PREF_CLEAR_FAILED=0
+    (( pref < 32766 )) || return 0
+    while IFS= read -r line; do
+        [[ $line == "$pref:"* ]] || continue
+        _guard_is svcroute "${line#*:}" || continue
+        _guard_norm norm "${line#*:}"
+        entry="$pref: $norm"
+        [[ $'\n'$owned_lines == *$'\n'"$entry"$'\n'* ]] || continue
+        read -ra sel <<< "${line#*:}"
+        if ! ip rule del pref "$pref" "${sel[@]}" 2>/dev/null; then
+            log -l WARN "The ip rule at pref $pref did not go: ${sel[*]}"
+            _GUARD_PREF_CLEAR_FAILED=1
+            if [[ $'\n'$_GUARD_SVCROUTE_FAILED_LINES != *$'\n'"$entry"$'\n'* ]]; then
+                _GUARD_SVCROUTE_FAILED_LINES+="$entry"$'\n'
+            fi
+        fi
+    done <<< "$rules"
     return 0
 }
 
@@ -777,8 +829,15 @@ guard_held_touched() {
 guard_layout_check() {
     local raw="${TUN_DIR_DIRECT_MARK:-}" td_mask="${TUN_DIR_MARK_MASK:-0x00ff0000}" mark hex direct
     local masks held="" warning svc_p0 svc_p1 has_svcroute=0
-    if [[ -n ${VPN_ONLY_ROUTES:-} ]] ||
-       { declare -F vpnonly_forced_cidrs >/dev/null 2>&1 && [[ -n $(vpnonly_forced_cidrs 2>/dev/null || true) ]]; }; then
+    if declare -F vpnonly_forced_cidrs >/dev/null 2>&1; then
+        local forced_cidrs_out=""
+        if forced_cidrs_out="$(vpnonly_forced_cidrs 2>/dev/null)"; then
+            [[ -n $forced_cidrs_out ]] && has_svcroute=1
+        elif declare -F vpnonly_active >/dev/null 2>&1 && vpnonly_active &&
+             [[ -n $(_vpnonly_state_get FORCED_CIDRS 2>/dev/null || true) ]]; then
+            has_svcroute=1
+        fi
+    elif [[ -n ${VPN_ONLY_ROUTES:-} ]]; then
         has_svcroute=1
     fi
     if [[ -z $raw ]]; then
@@ -1257,12 +1316,11 @@ guard_sync_svcroute() {
     _guard_listed l0 "$p0" "$rules" svcroute
     _guard_listed l1 "$p1" "$rules" svcroute
 
-    # Refuse to overwrite or clear unowned svcroute-shaped rules occupying p0/p1 (e.g. an admin's
-    # pre-existing destination ip rule on 16382 before forced routing was ever enabled, or after
-    # pref_base moved onto a pref holding a foreign rule). Report conflict before mutating kernel.
+    # Refuse to overwrite or clear ANY unowned svcroute-shaped rule occupying p0/p1 (even if the
+    # pref number itself was previously recorded in svcroute, e.g. an admin later added a rule on
+    # the standby pref). Per-rule ownership is proven exclusively by svcroute.lines.
     local chk_p chk_list chk_norm
     for chk_p in "$p0" "$p1"; do
-        [[ " $prev_rec " != *" $chk_p "* ]] || continue
         if [[ $chk_p == "$p0" ]]; then
             chk_list="$l0"
         else
@@ -1283,6 +1341,7 @@ guard_sync_svcroute() {
         [[ " $pre_rec " == *" $p "* ]] || pre_rec+=" $p"
     done
 
+    local need_clear_t=0
     if [[ $l0 == "$want" ]]; then
         # 1. In place already: the first preference...
         t=$p0 o=$p1 i=${#add[@]}
@@ -1322,15 +1381,37 @@ guard_sync_svcroute() {
             else
                 t=$p1 o=$p0
             fi
-            _guard_pref_clear "$t" "$rules" svcroute
-            clear_t_fail=$_GUARD_PREF_CLEAR_FAILED
+            need_clear_t=1
         fi
     fi
 
-    # Record ownership of target + previous prefs before mutating ip rules so a mid-sync
-    # crash still leaves ownership evidence for guard_clear_svcroute.
-    if (( i < ${#add[@]} )); then
-        _guard_record_set svcroute "$pre_rec"
+    for norm in ${norms[@]+"${norms[@]}"}; do
+        rec_lines+="$t: $norm"$'\n'
+    done
+
+    # Persist ownership records (superset of existing owned rules + planned new rules at t) BEFORE
+    # mutating any ip rules. If recording fails, abort without touching kernel rules so a later
+    # apply/stop never sees unowned rules.
+    local pre_owned_lines="$owned_lines" entry
+    for norm in ${norms[@]+"${norms[@]}"}; do
+        entry="$t: $norm"
+        if [[ $'\n'$pre_owned_lines != *$'\n'"$entry"$'\n'* ]]; then
+            pre_owned_lines+="$entry"$'\n'
+        fi
+    done
+
+    if (( need_clear_t == 1 || i < ${#add[@]} )); then
+        if ! _guard_record_set_strict svcroute "$pre_rec" ||
+           ! _guard_svcroute_lines_write "$pre_owned_lines"; then
+            log -l ERROR "Guard (svcroute): cannot persist ownership records; ip rules left untouched"
+            return 1
+        fi
+    fi
+
+    _GUARD_SVCROUTE_FAILED_LINES=""
+    if (( need_clear_t == 1 )); then
+        _guard_svcroute_clear_owned "$t" "$rules" "$owned_lines"
+        clear_t_fail=$_GUARD_PREF_CLEAR_FAILED
     fi
 
     for (( ; i < ${#add[@]}; i++ )); do
@@ -1357,21 +1438,40 @@ guard_sync_svcroute() {
             else
                 _guard_record_drop svcroute
             fi
+            if [[ -n $owned_lines ]]; then
+                _guard_svcroute_lines_write "$owned_lines" || true
+            else
+                _guard_record_drop svcroute.lines
+            fi
         fi
         return 1
     fi
 
-    _guard_pref_clear "$o" "$rules" svcroute
+    _guard_svcroute_clear_owned "$o" "$rules" "$owned_lines"
     clear_o_fail=$_GUARD_PREF_CLEAR_FAILED
-    _guard_release_former svcroute svcroute "$rules"
-    failed_former="$_GUARD_FORMER_FAILED_PREFS"
+
+    local former_p
+    for former_p in $prev_rec; do
+        [[ $former_p != "$p0" && $former_p != "$p1" ]] || continue
+        _guard_svcroute_clear_owned "$former_p" "$rules" "$owned_lines"
+        if (( _GUARD_PREF_CLEAR_FAILED == 1 )); then
+            [[ " $failed_former " == *" $former_p "* ]] || failed_former+="${failed_former:+ }$former_p"
+        fi
+    done
 
     if (( clear_t_fail == 1 || clear_o_fail == 1 )) || [[ -n $failed_former ]]; then
-        local keep_prefs="$p0 $p1" fp lingering=""
+        local keep_prefs="$p0 $p1" fp lingering="" keep_lines="$rec_lines" fline
         for fp in $failed_former; do
             [[ " $keep_prefs " == *" $fp "* ]] || keep_prefs+=" $fp"
         done
+        while IFS= read -r fline; do
+            [[ -n $fline ]] || continue
+            if [[ $'\n'$keep_lines != *$'\n'"$fline"$'\n'* ]]; then
+                keep_lines+="$fline"$'\n'
+            fi
+        done <<< "$_GUARD_SVCROUTE_FAILED_LINES"
         _guard_record_set svcroute "$keep_prefs"
+        _guard_svcroute_lines_write "$keep_lines" || true
         (( clear_t_fail == 1 )) && lingering+="${lingering:+ }$t"
         (( clear_o_fail == 1 )) && [[ " $lingering " != *" $o "* ]] && lingering+="${lingering:+ }$o"
         for fp in $failed_former; do
@@ -1381,31 +1481,29 @@ guard_sync_svcroute() {
         return 1
     fi
 
-    _guard_record_set svcroute "$p0 $p1"
-    for norm in ${norms[@]+"${norms[@]}"}; do
-        rec_lines+="$t: $norm"$'\n'
-    done
-    _guard_svcroute_lines_write "$rec_lines"
+    if ! _guard_record_set_strict svcroute "$p0 $p1" ||
+       ! _guard_svcroute_lines_write "$rec_lines"; then
+        log -l ERROR "Guard (svcroute): cannot update ownership records after sync"
+        return 1
+    fi
     return 0
 }
 
 # -------------------------------------------------------------------------------------------------
 # guard_clear_svcroute - remove owned VPN-only forced service route rules and records
 # -------------------------------------------------------------------------------------------------
-# Only removes rules with ownership evidence in $GUARD_STATE_DIR/svcroute or svcroute.lines so
-# turning off block-only mode never deletes an admin's unrelated ip rules on 16382/16383.
-# Does not require config.sh (uses recorded prefs/lines). When ip rule show or any ip rule del
-# fails, preserves the uncleaned prefs (in svcroute), svcroute.lines, and svcroute.tables and
+# Only removes rules explicitly recorded in $GUARD_STATE_DIR/svcroute.lines so turning off
+# block-only mode or stopping never deletes an admin's unrelated ip rules even on a previously
+# recorded standby pref. Does not require config.sh. When ip rule show or any ip rule del fails,
+# preserves the uncleaned prefs (in svcroute), remaining svcroute.lines, and svcroute.tables and
 # returns 1 so callers and ensure-routes can retry until clear. Returns 0 when clean.
 # -------------------------------------------------------------------------------------------------
 guard_clear_svcroute() {
     local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
     local lines_file="$gdir/svcroute.lines"
-    local rec_prefs="" line_prefs="" line pref norm rules
-    local target_prefs="" failed_prefs="" seen=" " p
+    local line pref norm rules failed_prefs=""
     local -a rec_lines=() sel=()
 
-    rec_prefs="$(_guard_record svcroute)"
     if [[ -f $lines_file && ! -L $lines_file && -O $lines_file && -s $lines_file ]]; then
         while IFS= read -r line; do
             [[ -n $line && $line == *:* ]] || continue
@@ -1414,14 +1512,10 @@ guard_clear_svcroute() {
             _guard_norm norm "${line#*:}"
             [[ -n $norm ]] || continue
             rec_lines+=("$pref: $norm")
-            if [[ $seen != *" $pref "* ]]; then
-                seen+="$pref "
-                line_prefs+="${line_prefs:+ }$pref"
-            fi
         done < "$lines_file"
     fi
 
-    if [[ -z $rec_prefs && ${#rec_lines[@]} -eq 0 ]]; then
+    if (( ${#rec_lines[@]} == 0 )); then
         _guard_record_drop svcroute
         _guard_record_drop svcroute.lines
         _guard_record_drop svcroute.tables
@@ -1433,54 +1527,33 @@ guard_clear_svcroute() {
         return 1
     fi
 
-    if [[ -n $rec_prefs ]]; then
-        seen=" "
-        for p in $rec_prefs $line_prefs; do
-            [[ $p =~ ^[1-9][0-9]{0,9}$ ]] || continue
-            (( 10#$p > GUARD_ANCHOR_PREF && 10#$p < 32766 )) || continue
-            [[ $seen != *" $p "* ]] || continue
-            seen+="$p "
-            target_prefs+="${target_prefs:+ }$p"
-        done
-        for p in $target_prefs; do
-            _guard_pref_clear "$p" "$rules" svcroute
-            if (( _GUARD_PREF_CLEAR_FAILED == 1 )); then
-                failed_prefs+="${failed_prefs:+ }$p"
-            fi
-        done
-        if [[ -n $failed_prefs ]]; then
-            _guard_record_set svcroute "$failed_prefs"
-            log -l ERROR "Guard (svcroute) failed to clear ip rules at pref(s): $failed_prefs"
-            return 1
-        fi
-    else
-        local failed_lines="" failed_seen=" " rule_line rule_norm matched_line
-        for matched_line in "${rec_lines[@]}"; do
-            pref="${matched_line%%:*}"
-            norm="${matched_line#*: }"
-            (( 10#$pref > GUARD_ANCHOR_PREF && 10#$pref < 32766 )) || continue
-            while IFS= read -r rule_line; do
-                [[ $rule_line == "${pref}:"* ]] || continue
-                _guard_norm rule_norm "${rule_line#*:}"
-                [[ $rule_norm == "$norm" ]] || continue
-                read -ra sel <<< "${rule_line#*:}"
-                if ! ip rule del pref "$pref" "${sel[@]}" 2>/dev/null; then
-                    log -l WARN "The ip rule at pref $pref did not go: ${sel[*]}"
-                    if [[ $'\n'$failed_lines != *$'\n'"$matched_line"$'\n'* ]]; then
-                        failed_lines+="$matched_line"$'\n'
-                    fi
-                    if [[ $failed_seen != *" $pref "* ]]; then
-                        failed_seen+="$pref "
-                        failed_prefs+="${failed_prefs:+ }$pref"
-                    fi
+    local failed_lines="" failed_seen=" " rule_line rule_norm matched_line
+    for matched_line in "${rec_lines[@]}"; do
+        pref="${matched_line%%:*}"
+        norm="${matched_line#*: }"
+        (( 10#$pref > GUARD_ANCHOR_PREF && 10#$pref < 32766 )) || continue
+        while IFS= read -r rule_line; do
+            [[ $rule_line == "${pref}:"* ]] || continue
+            _guard_norm rule_norm "${rule_line#*:}"
+            [[ $rule_norm == "$norm" ]] || continue
+            read -ra sel <<< "${rule_line#*:}"
+            if ! ip rule del pref "$pref" "${sel[@]}" 2>/dev/null; then
+                log -l WARN "The ip rule at pref $pref did not go: ${sel[*]}"
+                if [[ $'\n'$failed_lines != *$'\n'"$matched_line"$'\n'* ]]; then
+                    failed_lines+="$matched_line"$'\n'
                 fi
-            done <<< "$rules"
-        done
-        if [[ -n $failed_prefs ]]; then
-            _guard_svcroute_lines_write "$failed_lines"
-            log -l ERROR "Guard (svcroute) failed to clear recorded ip rules at pref(s): $failed_prefs"
-            return 1
-        fi
+                if [[ $failed_seen != *" $pref "* ]]; then
+                    failed_seen+="$pref "
+                    failed_prefs+="${failed_prefs:+ }$pref"
+                fi
+            fi
+        done <<< "$rules"
+    done
+    if [[ -n $failed_prefs ]]; then
+        _guard_record_set svcroute "$failed_prefs"
+        _guard_svcroute_lines_write "$failed_lines" || true
+        log -l ERROR "Guard (svcroute) failed to clear recorded ip rules at pref(s): $failed_prefs"
+        return 1
     fi
 
     _guard_record_drop svcroute

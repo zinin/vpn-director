@@ -4094,3 +4094,21 @@ EOF
     assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
     rmdir "$BATS_TEST_TMPDIR/td/stopped_is_dir"
 }
+
+@test "vpn-director: apply vpn-only inserts unconditional Rule 4b even when a restricted RETURN rule already exists before TPROXY" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    # Pre-populate XRAY_TPROXY with a TCP-only RETURN rule for VPD_VPN_ONLY_FORCED before TPROXY.
+    ipset create -exist VPD_VPN_ONLY_FORCED hash:net family inet
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -p tcp -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x1/0x1
+
+    run_cli apply vpn-only
+    assert_success
+
+    # Unconditional Rule 4b must have been inserted before TPROXY.
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+}

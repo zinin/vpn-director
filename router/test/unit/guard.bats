@@ -2129,8 +2129,8 @@ EOF
     mkdir "$BATS_TEST_TMPDIR/elsewhere"
     ln -s "$BATS_TEST_TMPDIR/elsewhere" "$GUARD_STATE_DIR"
     run _guard_svcroute_lines_write '16382: from all to 153.61.0.0/16 prohibit'
-    assert_success
-    assert_output --partial "WARN"
+    assert_failure 1
+    assert_output --partial "ERROR"
     run ls -A "$BATS_TEST_TMPDIR/elsewhere"
     refute_output
 
@@ -2141,8 +2141,8 @@ EOF
     printf 'untouched\n' > "$target"
     ln -s "$target" "$GUARD_STATE_DIR/svcroute.lines"
     run _guard_svcroute_lines_write '16382: from all to 153.61.0.0/16 prohibit'
-    assert_success
-    assert_output --partial "WARN"
+    assert_failure 1
+    assert_output --partial "ERROR"
     assert_output --partial "symlink"
     [ -L "$GUARD_STATE_DIR/svcroute.lines" ]
     assert_equal "$(cat "$target")" "untouched"
@@ -2326,4 +2326,51 @@ EOF
     assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2000'
     refute_line --partial '16383:'
     assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "19998 19999"
+}
+
+@test "guard_sync_svcroute: refuses to install ip rules when ownership record cannot be written" {
+    load_guard
+
+    # Point GUARD_STATE_DIR at a symlink so writing svcroute/svcroute.lines fails.
+    local target="$BATS_TEST_TMPDIR/real_guards"
+    mkdir -p "$target"
+    GUARD_STATE_DIR="$BATS_TEST_TMPDIR/symlink_guards"
+    ln -s "$target" "$GUARD_STATE_DIR"
+
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+
+    run ip rule show
+    refute_line --partial '153.61.0.0/16'
+    refute_line --partial '16382:'
+    refute_line --partial '16383:'
+}
+
+@test "guard_sync_svcroute and guard_clear_svcroute: verify per-rule ownership on recorded prefs (preserve foreign rules added later)" {
+    load_guard
+
+    # 1. First install succeeds: svcroute records "16382 16383", svcroute.lines records rules at 16382.
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    assert_success
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382 16383"
+
+    # 2. Admin adds an unrelated destination rule on the standby pref 16383 (already listed in svcroute!).
+    ip rule add pref 16383 from all to 10.99.0.0/16 lookup 500
+
+    # 3. Next sync must detect the foreign rule on 16383, refuse to clobber it, and keep our 16382 rules intact.
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2001\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    assert_output --partial "foreign ip rule at pref 16383"
+    run ip rule show
+    assert_line $'16383:\tfrom all to 10.99.0.0/16 lookup 500'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+
+    # 4. guard_clear_svcroute must remove ONLY our recorded rules on 16382 and leave admin's rule on 16383 untouched.
+    run guard_clear_svcroute
+    assert_success
+    run ip rule show
+    assert_line $'16383:\tfrom all to 10.99.0.0/16 lookup 500'
+    refute_line --partial '153.61.0.0/16'
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
 }

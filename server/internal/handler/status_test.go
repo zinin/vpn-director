@@ -213,7 +213,7 @@ func TestStatusHandler_HandleStop_VPNOnlyRoutesOnlyNotice(t *testing.T) {
 
 	h.HandleStop(&tgbotapi.Message{Chat: &tgbotapi.Chat{ID: 336}})
 
-	want := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only protection remains active (forced-tunnel services stay blocked until VPN Director starts); use /vpnonly to change.")
+	want := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only protection remains active (forced-tunnel routing is stopped; direct WAN access remains blocked); use /vpnonly to change.")
 	if sender.lastText != want {
 		t.Errorf("got %q, want %q", sender.lastText, want)
 	}
@@ -221,7 +221,7 @@ func TestStatusHandler_HandleStop_VPNOnlyRoutesOnlyNotice(t *testing.T) {
 }
 
 func TestStatusHandler_HandleStop_VPNOnlyForcedTunnelNotices(t *testing.T) {
-	wantForced := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only protection remains active (forced-tunnel services stay blocked until VPN Director starts); use /vpnonly to change.")
+	wantForced := "⏹ VPN Director stopped\n" + telegram.EscapeMarkdownV2("VPN-only protection remains active (forced-tunnel routing is stopped; direct WAN access remains blocked); use /vpnonly to change.")
 
 	t.Run("configured forced tunnel with live protection", func(t *testing.T) {
 		sender := &mockSender{}

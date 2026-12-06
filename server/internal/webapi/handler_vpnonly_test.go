@@ -1224,6 +1224,27 @@ func TestHandleSetVPNOnly_TunnelModePlatformAndConfigValidation(t *testing.T) {
 			t.Errorf("must not save or apply on 503")
 		}
 	})
+
+	t.Run("merlin with zero firmware tunnels returns 400 for unknown tunnel", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{}}
+		vpn := &mockVPN{platform: vpnconfig.PlatformInfo{
+			Platform: "merlin",
+			Tunnels:  nil,
+		}}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(rec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"ovpnc9"}`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on merlin with zero firmware tunnels, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if mc.savedCfg != nil || vpn.applyVPNOnlyCalls != 0 {
+			t.Errorf("must not save or apply on 400")
+		}
+	})
 }
 
 func TestHandleSetVPNOnly_BlockAndOffAndLegacyAndConflicts(t *testing.T) {

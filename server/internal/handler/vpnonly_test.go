@@ -1368,6 +1368,26 @@ func TestVPNOnlyHandler_HandleVPNOnly_TunnelCommands(t *testing.T) {
 			},
 		},
 		{
+			name:         "unknown tunnel ovpnc9 rejected as Unknown tunnel on merlin with zero firmware tunnels",
+			cmd:          "/vpnonly anthropic ovpnc9",
+			cfg:          &vpnconfig.VPNDirectorConfig{},
+			wantContains: "Unknown tunnel",
+			platform: vpnconfig.PlatformInfo{
+				Platform: "merlin",
+				Tunnels:  nil,
+			},
+		},
+		{
+			name:         "unlisted tunnel rejected as Platform info unavailable on keenetic with zero firmware tunnels",
+			cmd:          "/vpnonly anthropic OpenVPN0",
+			cfg:          &vpnconfig.VPNDirectorConfig{},
+			wantContains: "Platform info unavailable",
+			platform: vpnconfig.PlatformInfo{
+				Platform: "keenetic",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "awg1", Type: "interface", Connected: true}},
+			},
+		},
+		{
 			name:         "unlisted tunnel rejected when platform unavailable",
 			cmd:          "/vpnonly anthropic ovpnc9",
 			cfg:          &vpnconfig.VPNDirectorConfig{},

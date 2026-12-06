@@ -5047,3 +5047,54 @@ tun11_and_tun12_addressed() {
     [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
     [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
 }
+
+@test "_tunnel_routes_write: records Keenetic firmware tunnel slot when RCI was silent so ensure-routes retries once UP" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=OpenVPN0'
+    use_stateful_iptables
+
+    # Simulate Keenetic with silent RCI: platform_tunnels lists only main,
+    # vpd_tunnel_unlisted_reason fails (not Merlin out-of-policy),
+    # vpd_tunnel_iface returns convention name ovpn_br0, vpd_tunnel_table returns 2000+idx.
+    platform_tunnels() { printf 'main\n'; }
+    platform_tunnel_unlisted_reason() { return 1; }
+    platform_tunnel_iface() {
+        [[ $1 == OpenVPN0 ]] && { printf 'ovpn_br0\n'; return 0; }
+        return 1
+    }
+    platform_tunnel_table() {
+        case "$1" in
+            main) printf 'main\n' ;;
+            OpenVPN0) printf '%d\n' $((2000 + $2)) ;;
+            *) return 1 ;;
+        esac
+    }
+    platform_tunnel_route() { return 1; }
+
+    tunnel_apply > /dev/null
+    [ -s "$TUN_DIR_ROUTES" ]
+    run cat "$TUN_DIR_ROUTES"
+    assert_line 'ovpn_br0 2000'
+
+    # Once ovpn_br0 comes UP with no default route in table 2000, vpd_routes_missing detects it.
+    ip_links "ovpn_br0 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500"
+    run vpd_routes_missing
+    assert_success
+    assert_line 'ovpn_br0'
+}
+
+@test "tunnel_stop: reports failure when delete_fw_chain fails even under || stop_rc=\$? (errexit disabled)" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' '' ''
+    use_stateful_iptables
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    [ -f "$TUN_DIR_HASH" ]
+
+    delete_fw_chain() { return 1; }
+    local stop_rc=0
+    local out
+    out="$(tunnel_stop 2>&1)" || stop_rc=$?
+    assert_equal "$stop_rc" 1
+    [[ $out != *"Removed chain: $TUN_DIR_CHAIN"* ]]
+    [[ $out != *"Tunnel Director stopped"* ]]
+}

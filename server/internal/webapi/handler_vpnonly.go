@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/zinin/vpn-director/server/internal/platform"
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
 )
 
@@ -178,7 +179,7 @@ func checkVPNOnlyTunnel(w http.ResponseWriter, deps *Deps, tunnel string) bool {
 	if info.HasTunnel(tunnel) {
 		return true
 	}
-	if !info.HasFirmwareTunnels() {
+	if info.Platform != platform.Merlin && !info.HasFirmwareTunnels() {
 		jsonError(w, http.StatusServiceUnavailable, "platform info unavailable")
 		return false
 	}

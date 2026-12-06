@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"github.com/zinin/vpn-director/server/internal/platform"
 	"github.com/zinin/vpn-director/server/internal/telegram"
 	"github.com/zinin/vpn-director/server/internal/vpnconfig"
 )
@@ -127,7 +128,7 @@ func (h *VPNOnlyHandler) handleTunnelCommand(chatID int64, spec vpnconfig.VPNOnl
 		}
 	} else if configured {
 		notice = fmt.Sprintf("%s is not on the router's tunnel list; traffic will be blocked until it is available.", tunnel)
-	} else if !info.HasFirmwareTunnels() {
+	} else if info.Platform != platform.Merlin && !info.HasFirmwareTunnels() {
 		h.deps.Sender.Send(chatID, telegram.EscapeMarkdownV2(
 			fmt.Sprintf("Platform info unavailable; cannot verify tunnel %q.", tunnel),
 		))

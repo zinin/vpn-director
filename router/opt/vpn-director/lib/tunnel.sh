@@ -1566,11 +1566,23 @@ _tunnel_slot_release() {
 # fails is a WARN.
 _tunnel_routes_write() {
     local idx tunnel iface table lines="" new="$TUN_DIR_ROUTES.new"
+    local has_fw_tunnels=0 tid
+    for tid in $_tunnel_valid_tables; do
+        if [[ $tid != main ]] && ! iftunnel_is "$tid"; then
+            has_fw_tunnels=1
+            break
+        fi
+    done
     if [[ -f $TUN_DIR_TABLES ]]; then
         while read -r idx tunnel; do
             [[ -n $tunnel && $tunnel != main ]] || continue
             ! iftunnel_is "$tunnel" || continue
-            _tunnel_table_allowed "$tunnel" || continue
+            if ! _tunnel_table_allowed "$tunnel"; then
+                if vpd_tunnel_unlisted_reason "$tunnel" >/dev/null 2>&1; then
+                    continue
+                fi
+                (( has_fw_tunnels == 0 )) || continue
+            fi
             iface=$(vpd_tunnel_iface "$tunnel" 2>/dev/null) || continue
             table=$(vpd_tunnel_table "$tunnel" "$idx" 2>/dev/null) || continue
             lines+="$iface $table"$'\n'
@@ -1747,13 +1759,22 @@ tunnel_stop() {
 
     log "Stopping Tunnel Director..."
 
+    local stop_fail=0
+
     # Remove the PREROUTING jumps, those to a shadow an interrupted swap left included
-    purge_fw_rules -q "mangle PREROUTING" "-j ${TUN_DIR_CHAIN}(_NEW)?\$"
+    if ! purge_fw_rules -q "mangle PREROUTING" "-j ${TUN_DIR_CHAIN}(_NEW)?\$"; then
+        log -l ERROR "Failed to remove PREROUTING jumps for $TUN_DIR_CHAIN"
+        stop_fail=1
+    fi
 
     # Delete chain if exists
     if fw_chain_exists mangle "$TUN_DIR_CHAIN"; then
-        delete_fw_chain -q mangle "$TUN_DIR_CHAIN"
-        log "Removed chain: $TUN_DIR_CHAIN"
+        if delete_fw_chain -q mangle "$TUN_DIR_CHAIN"; then
+            log "Removed chain: $TUN_DIR_CHAIN"
+        else
+            log -l ERROR "Failed to remove chain: $TUN_DIR_CHAIN"
+            stop_fail=1
+        fi
     fi
     if fw_chain_exists mangle "${TUN_DIR_CHAIN}_NEW"; then
         delete_fw_chain -q mangle "${TUN_DIR_CHAIN}_NEW" || true
@@ -1885,16 +1906,24 @@ tunnel_stop() {
             _tunnel_stale_rules_release "$idx"
         done < "$TUN_DIR_TABLES"
         if [[ -n $keep_slots_lines ]]; then
-            mkdir -p "$(dirname "$TUN_DIR_TABLES")"
-            printf '%s' "$keep_slots_lines" > "$TUN_DIR_TABLES.new" &&
-                mv -f "$TUN_DIR_TABLES.new" "$TUN_DIR_TABLES"
+            if ! { mkdir -p "$(dirname "$TUN_DIR_TABLES")" &&
+                printf '%s' "$keep_slots_lines" > "$TUN_DIR_TABLES.new" &&
+                mv -f "$TUN_DIR_TABLES.new" "$TUN_DIR_TABLES"; } 2>/dev/null; then
+                rm -f "$TUN_DIR_TABLES.new" 2>/dev/null || true
+                log -l ERROR "Tunnel Director stop incomplete: failed to update $TUN_DIR_TABLES"
+                stop_fail=1
+            fi
         else
             rm -f "$TUN_DIR_TABLES"
         fi
     fi
 
-    # Clear hash/ready/routes files; preserve IFTUNNEL_STATE_FILE only for retained slots.
-    rm -f "$TUN_DIR_HASH" "$TUN_DIR_RESTORED" "$TUN_DIR_FAILOVER_READY" "$TUN_DIR_ROUTES"
+    # Clear hash/ready/routes files; keep TUN_DIR_HASH when chain teardown failed so retry sees
+    # incomplete state, and preserve IFTUNNEL_STATE_FILE only for retained slots.
+    if (( stop_fail == 0 )); then
+        rm -f "$TUN_DIR_HASH"
+    fi
+    rm -f "$TUN_DIR_RESTORED" "$TUN_DIR_FAILOVER_READY" "$TUN_DIR_ROUTES"
     if [[ -n $keep_slots_lines && -f $TUN_DIR_TABLES ]]; then
         iftunnel_state_write "$TUN_DIR_TABLES" || true
     else
@@ -1904,6 +1933,11 @@ tunnel_stop() {
     if (( svcroute_clear_ok == 0 )); then
         TUNNEL_SVCROUTE_OK=0
         log -l ERROR "Tunnel Director stop incomplete: failed to clear VPN-only svcroute ip rules; keeping referenced slot table bindings"
+        return 1
+    fi
+
+    if (( stop_fail != 0 )); then
+        log -l ERROR "Tunnel Director stop incomplete: firewall teardown failed"
         return 1
     fi
 
