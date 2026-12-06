@@ -1245,6 +1245,47 @@ func TestHandleSetVPNOnly_TunnelModePlatformAndConfigValidation(t *testing.T) {
 			t.Errorf("must not save or apply on 400")
 		}
 	})
+
+	t.Run("tunnel listed only in tunnel_director.interfaces is accepted when platform fails and exposed in GET configured_tunnels", func(t *testing.T) {
+		mc := &mockConfig{cfg: &vpnconfig.VPNDirectorConfig{
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Interfaces: []string{"awg1"},
+			},
+		}}
+		vpn := &mockVPN{platformErr: errors.New("platform unavailable")}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		getRec := httptest.NewRecorder()
+		handleGetVPNOnly(deps).ServeHTTP(getRec, httptest.NewRequest("GET", "/api/vpn-only", nil))
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/vpn-only got %d: %s", getRec.Code, getRec.Body.String())
+		}
+		var resp vpnOnlyResponse
+		if err := json.Unmarshal(getRec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode GET response: %v", err)
+		}
+		foundAwg1 := false
+		for _, ct := range resp.ConfiguredTunnels {
+			if ct == "awg1" {
+				foundAwg1 = true
+			}
+		}
+		if !foundAwg1 {
+			t.Fatalf("GET configured_tunnels = %v, expected awg1 from tunnel_director.interfaces", resp.ConfiguredTunnels)
+		}
+
+		postRec := httptest.NewRecorder()
+		handleSetVPNOnly(deps).ServeHTTP(postRec, httptest.NewRequest("POST", "/api/vpn-only",
+			strings.NewReader(`{"service":"anthropic","mode":"tunnel","tunnel":"awg1"}`)))
+		if postRec.Code != http.StatusOK {
+			t.Fatalf("POST /api/vpn-only for interfaces-only awg1 got %d, want 200: %s", postRec.Code, postRec.Body.String())
+		}
+		if mc.savedCfg == nil || mc.savedCfg.VPNOnly == nil || mc.savedCfg.VPNOnly.Routes["anthropic"] != "awg1" {
+			t.Errorf("expected saved route anthropic=awg1, got %#v", mc.savedCfg)
+		}
+	})
 }
 
 func TestHandleSetVPNOnly_BlockAndOffAndLegacyAndConflicts(t *testing.T) {
@@ -1737,7 +1778,7 @@ func TestHandleRestoreVPNOnly(t *testing.T) {
 				Layer1OK: true,
 				Services: []string{"anthropic"},
 				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "ovpnc1", State: "degraded", RulesOK: false},
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr("ovpnc1"), State: "degraded", RulesOK: false},
 				},
 			},
 		}
@@ -1788,7 +1829,7 @@ func TestHandleRestoreVPNOnly(t *testing.T) {
 			{
 				name: "runtime tunnel changed",
 				routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "wgc1", ConfirmedTunnel: "wgc1", State: "active", RulesOK: true},
+					"anthropic": {Tunnel: "wgc1", ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr("wgc1"), State: "active", RulesOK: true},
 				},
 				body: `{"service":"anthropic","tunnel":"ovpnc1"}`,
 			},
@@ -1802,16 +1843,23 @@ func TestHandleRestoreVPNOnly(t *testing.T) {
 			{
 				name: "unconfirmed requested tunnel after failed switch A to B rejects B",
 				routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "ovpnc1", State: "degraded", RulesOK: false},
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr("ovpnc1"), State: "degraded", RulesOK: false},
 				},
 				body: `{"service":"anthropic","tunnel":"ovpnc2"}`,
 			},
 			{
 				name: "unconfirmed runtime tunnel with empty confirmed_tunnel and rules_ok=false rejected",
 				routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "", State: "degraded", RulesOK: false},
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr(""), State: "degraded", RulesOK: false},
 				},
 				body: `{"service":"anthropic","tunnel":"ovpnc2"}`,
+			},
+			{
+				name: "explicitly empty confirmed_tunnel rejected even when rules_ok=true (stopped with lingering rules)",
+				routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc1", ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr(""), State: "degraded", RulesOK: true},
+				},
+				body: `{"service":"anthropic","tunnel":"ovpnc1"}`,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

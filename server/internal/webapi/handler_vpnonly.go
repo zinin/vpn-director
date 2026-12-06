@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/zinin/vpn-director/server/internal/platform"
@@ -47,31 +46,7 @@ type vpnOnlyResponse struct {
 }
 
 func configuredVPNOnlyTunnels(cfg *vpnconfig.VPNDirectorConfig) []string {
-	if cfg == nil {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	for name := range cfg.TunnelDirector.Tunnels {
-		if vpnconfig.ValidateVPNOnlyTunnel(name) == nil {
-			seen[name] = struct{}{}
-		}
-	}
-	if cfg.VPNOnly != nil {
-		for _, name := range cfg.VPNOnly.Routes {
-			if vpnconfig.ValidateVPNOnlyTunnel(name) == nil {
-				seen[name] = struct{}{}
-			}
-		}
-	}
-	if len(seen) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(seen))
-	for name := range seen {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
+	return vpnconfig.ConfiguredVPNOnlyTunnels(cfg)
 }
 
 // setVPNOnlyRequest is the expected JSON body for POST /api/vpn-only.
@@ -161,15 +136,8 @@ func checkVPNOnlyTunnel(w http.ResponseWriter, deps *Deps, tunnel string) bool {
 		jsonError(w, http.StatusInternalServerError, "failed to load configuration")
 		return false
 	}
-	if _, configured := cfg.TunnelDirector.Tunnels[tunnel]; configured {
+	if vpnconfig.IsVPNOnlyTunnelConfigured(cfg, tunnel) {
 		return true
-	}
-	if cfg.VPNOnly != nil {
-		for _, configuredTunnel := range cfg.VPNOnly.Routes {
-			if configuredTunnel == tunnel {
-				return true
-			}
-		}
 	}
 
 	extendWriteDeadline(w, statusDeadline)

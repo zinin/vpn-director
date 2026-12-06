@@ -1078,7 +1078,7 @@ func TestVPNOnlyHandler_HandleVPNOnly_TunnelStatesAndMismatches(t *testing.T) {
 				Layer1OK: true,
 				Services: []string{"anthropic"},
 				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "ovpnc1", State: "degraded", RulesOK: false},
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr("ovpnc1"), State: "degraded", RulesOK: false},
 				},
 			},
 			wantContains:   []string{"⚠️ Degraded", "ovpnc1"},
@@ -1098,7 +1098,7 @@ func TestVPNOnlyHandler_HandleVPNOnly_TunnelStatesAndMismatches(t *testing.T) {
 				Layer1OK: true,
 				Services: []string{"anthropic"},
 				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "", State: "degraded", RulesOK: false},
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr(""), State: "degraded", RulesOK: false},
 				},
 			},
 			wantContains:   []string{"⚠️ Degraded", "ovpnc2"},
@@ -2279,7 +2279,10 @@ func TestVPNOnlyHandler_HandleCallback_RestoreTunnel(t *testing.T) {
 				"anthropic": {Tunnel: "xray", State: "degraded"},
 			}},
 			{"unconfirmed runtime tunnel with rules_ok=false", map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
-				"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "", State: "degraded", RulesOK: false},
+				"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr(""), State: "degraded", RulesOK: false},
+			}},
+			{"explicitly empty confirmed_tunnel even with rules_ok=true", map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+				"anthropic": {Tunnel: "ovpnc1", ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr(""), State: "degraded", RulesOK: true},
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2402,4 +2405,40 @@ func TestVPNOnlyHandler_HandleCallback_RestoreTunnel(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestVPNOnlyHandler_TunnelDirectorInterfacesAvailableWithoutPlatform(t *testing.T) {
+	sender := &vpnOnlyTestSender{}
+	cfg := &vpnOnlyTestConfig{
+		vpnConfig: &vpnconfig.VPNDirectorConfig{
+			TunnelDirector: vpnconfig.TunnelDirectorConfig{
+				Interfaces: []string{"awg1"},
+			},
+		},
+	}
+	vpn := &vpnOnlyTestDirector{
+		platformErr: errors.New("platform unavailable"),
+		status: vpnconfig.VPNOnlyRuntimeStatus{
+			Active:   true,
+			Layer1OK: true,
+			Services: []string{"anthropic"},
+		},
+	}
+	h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+	// 1. Service menu includes awg1 from tunnel_director.interfaces even when Platform() fails.
+	spec, _ := vpnconfig.FindVPNOnlyService("anthropic")
+	_, kb := h.buildServiceMenu(cfg.vpnConfig, spec, "")
+	if !hasCallback(kb, "vpnonly:tun:anthropic:awg1") {
+		t.Fatalf("expected awg1 button in service menu when Platform() fails, got %v", collectCallbackData(kb))
+	}
+
+	// 2. CLI command /vpnonly anthropic awg1 succeeds without Platform().
+	h.HandleVPNOnly(vpnOnlyCommandMsg(750, "/vpnonly anthropic awg1"))
+	if cfg.savedConfig == nil || cfg.savedConfig.VPNOnly == nil || cfg.savedConfig.VPNOnly.Routes["anthropic"] != "awg1" {
+		t.Fatalf("expected /vpnonly anthropic awg1 to save route, got saved=%#v sent=%v", cfg.savedConfig, sender.sentTexts)
+	}
+	if vpn.applyVPNOnlyCalls != 1 {
+		t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+	}
 }

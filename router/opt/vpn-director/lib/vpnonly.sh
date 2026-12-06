@@ -1372,18 +1372,27 @@ _vpnonly_tunnel_director_stopped() {
     return 1
 }
 
-# _vpnonly_live_xray_chains [chain] - print active mangle chains carrying Xray traffic (one per
-# line):
+# _vpnonly_live_xray_chains [chain] - print active mangle chains owned by VPN Director Xray (one
+# per line):
 #   1. <chain> when it exists or mangle PREROUTING jumps to it,
 #   2. <chain>_NEW when mangle PREROUTING jumps to it,
-#   3. any other user chain jumped to from mangle PREROUTING that contains a -j TPROXY rule
-#      (e.g. a prior chain still active in PREROUTING after advanced.xray.chain changed in config).
+#   3. any prior Xray chain recorded in vpn_only.state (XRAY_CHAIN / XRAY_CHAIN_NEW) still jumped
+#      to from mangle PREROUTING,
+#   4. any other user chain jumped to from mangle PREROUTING that carries both -j TPROXY AND a
+#      VPN Director Xray ipset signature (XRAY_CLIENTS_IPSET / XRAY_CLIENTS, XRAY_BYPASS_IPSET /
+#      TPROXY_BYPASS, or VPD_VPN_ONLY_FORCED), so a renamed VPN Director Xray chain is caught even
+#      on first apply without touching unrelated third-party TPROXY chains.
 # Returns 1 (fail-closed) when mangle PREROUTING cannot be inspected.
 _vpnonly_live_xray_chains() {
-    local chain="${1:-}" shadow="" prerouting="" line tgt tgt_out seen=" "
+    local chain="${1:-}" shadow="" state_chain="" state_shadow="" prerouting="" line tgt tgt_out seen=" "
+    local clients_set="${XRAY_CLIENTS_IPSET:-XRAY_CLIENTS}"
+    local bypass_set="${XRAY_BYPASS_IPSET:-TPROXY_BYPASS}"
+    local forced_set="${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
     local -a targets=() words=()
     local j t
     [[ -n $chain ]] && shadow="${chain}_NEW"
+    state_chain="$(_vpnonly_state_get XRAY_CHAIN 2>/dev/null || true)"
+    [[ -n $state_chain ]] && state_shadow="${state_chain}_NEW"
 
     if [[ -n $chain ]] && fw_chain_exists mangle "$chain"; then
         seen+="$chain "
@@ -1410,6 +1419,11 @@ _vpnonly_live_xray_chains() {
             targets+=("$tgt")
             continue
         fi
+        if [[ -n $state_chain && ( $tgt == "$state_chain" || $tgt == "$state_shadow" ) ]]; then
+            seen+="$tgt "
+            targets+=("$tgt")
+            continue
+        fi
         case "$tgt" in
             ACCEPT|DROP|RETURN|REJECT|MARK|CONNMARK|TPROXY|TEE|TOS|DSCP|TTL|CLASSIFY|SECMARK|CONNSECMARK|TCPMSS|LOG|NFLOG|AUDIT|NOTRACK|PPE|IDLETIMER|HMARK|CHECKSUM|MASQUERADE|SNAT|DNAT)
                 continue ;;
@@ -1418,8 +1432,14 @@ _vpnonly_live_xray_chains() {
         esac
         if tgt_out="$(iptables -t mangle -S "$tgt" 2>/dev/null)"; then
             if [[ $tgt_out$'\n' == *" -j TPROXY "* || $tgt_out$'\n' == *" -j TPROXY"$'\n'* ]]; then
-                seen+="$tgt "
-                targets+=("$tgt")
+                if [[ $tgt_out$'\n' == *" -m set ! --match-set ${clients_set} src -j RETURN"$'\n'* ||
+                      $tgt_out$'\n' == *" -m set ! --match-set XRAY_CLIENTS src -j RETURN"$'\n'* ||
+                      $tgt_out$'\n' == *" -m set --match-set ${bypass_set} dst -j RETURN"$'\n'* ||
+                      $tgt_out$'\n' == *" -m set --match-set TPROXY_BYPASS dst -j RETURN"$'\n'* ||
+                      $tgt_out$'\n' == *" -m set --match-set ${forced_set} dst -j RETURN"$'\n'* ]]; then
+                    seen+="$tgt "
+                    targets+=("$tgt")
+                fi
             fi
         fi
     done <<< "$prerouting"
@@ -1523,23 +1543,56 @@ _vpnonly_filter_route_deny_ok() {
     return 0
 }
 
-# _vpnonly_preempting_rule <norm_rules> <active_pref> <svc_table>
-# Scans normalized ip rules for any catch-all "from all lookup <T>" rule (no fwmark, no to,
-# pref > 1 and pref < active_pref) whose table <T> differs from <svc_table> and actually holds
-# a default route (skipping empty tables like Merlin "No"-mode ovpncN). Prints "pref <P>: from
-# all lookup <T>" and returns 0 when found; returns 1 when none pre-empts.
+# _vpnonly_preempting_rule <norm_rules> <active_pref> <svc_table> [cidr...]
+# Scans normalized ip rules for any catch-all "from all lookup <T>" rule (no fwmark, no to)
+# whose table <T> differs from <svc_table> and actually holds a default route (skipping empty
+# tables like Merlin "No"-mode ovpncN) that evaluates BEFORE our service route rule:
+#   - any pref strictly between 1 and active_pref, OR
+#   - the same active_pref when listed BEFORE any of our service route rules at active_pref.
+# Prints "pref <P>: from all lookup <T>" and returns 0 when found; returns 1 when none pre-empts.
 _vpnonly_preempting_rule() {
     local norm_rules="${1:-}" active_pref="${2:-}" svc_table="${3:-}"
+    shift 3 2>/dev/null || true
+    local -a cidrs=("$@")
     local svc_table_label="" line pref sel tbl catchall_re='^from all lookup ([^ ]+)$'
+    local ln=0 last_svc_ln=0 c cnorm
     [[ -n $norm_rules && $active_pref =~ ^[0-9]+$ ]] || return 1
     if [[ -n $svc_table && $svc_table != "-" ]]; then
         svc_table_label="$(rt_table_label "$svc_table" 2>/dev/null || printf '%s' "$svc_table")"
     fi
+
+    # Find the latest listing line of our service rules at active_pref so catch-all rules listed
+    # earlier on the same priority are detected while catch-all rules listed after them are ignored.
     while IFS= read -r line; do
+        ln=$((ln + 1))
+        [[ $line == "${active_pref}: "* ]] || continue
+        sel="${line#*: }"
+        if (( ${#cidrs[@]} > 0 )); then
+            for c in "${cidrs[@]}"; do
+                cnorm="${c%/32}"
+                if [[ -n $svc_table_label && $sel == "from all to ${cnorm} lookup ${svc_table_label}" ]]; then
+                    last_svc_ln=$ln
+                elif [[ $sel == "from all to ${cnorm} lookup "* || $sel == "from all to ${cnorm} prohibit" ]]; then
+                    last_svc_ln=$ln
+                fi
+            done
+        elif [[ $sel == "from all to "*" lookup "* || $sel == "from all to "*" prohibit" ]]; then
+            last_svc_ln=$ln
+        fi
+    done <<< "$norm_rules"
+
+    ln=0
+    while IFS= read -r line; do
+        ln=$((ln + 1))
         [[ -n $line ]] || continue
         pref="${line%%:*}"
         [[ $pref =~ ^[0-9]+$ ]] || continue
-        (( 10#$pref > 1 && 10#$pref < 10#$active_pref )) || continue
+        if (( 10#$pref <= 1 || 10#$pref > 10#$active_pref )); then
+            continue
+        fi
+        if (( 10#$pref == 10#$active_pref )) && (( last_svc_ln == 0 || ln >= last_svc_ln )); then
+            continue
+        fi
         sel="${line#*: }"
         [[ $sel =~ $catchall_re ]] || continue
         tbl="${BASH_REMATCH[1]}"
@@ -1884,7 +1937,7 @@ _vpnonly_collect_route_statuses() {
             # 5. pre-empting catch-all firmware ip rule check
             preempt_ok=1
             preempt_info=""
-            if [[ -n $active_pref ]] && preempt_info="$(_vpnonly_preempting_rule "$norm_rules" "$active_pref" "$svc_table")"; then
+            if [[ -n $active_pref ]] && preempt_info="$(_vpnonly_preempting_rule "$norm_rules" "$active_pref" "$svc_table" "${svc_cidrs[@]}")"; then
                 preempt_ok=0
             fi
 

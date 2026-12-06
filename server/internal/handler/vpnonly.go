@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -723,28 +722,10 @@ func vpnOnlyTunnelChoicesFromPlatform(cfg *vpnconfig.VPNDirectorConfig, info vpn
 		}
 	}
 
-	configuredSet := map[string]bool{}
-	if cfg != nil {
-		for name := range cfg.TunnelDirector.Tunnels {
-			if !listed[name] && !isForbiddenForcedTunnel(name) && vpnconfig.ValidateVPNOnlyTunnel(name) == nil {
-				configuredSet[name] = true
-			}
+	for _, name := range vpnconfig.ConfiguredVPNOnlyTunnels(cfg) {
+		if listed[name] {
+			continue
 		}
-		if cfg.VPNOnly != nil {
-			for _, name := range cfg.VPNOnly.Routes {
-				if !listed[name] && !isForbiddenForcedTunnel(name) && vpnconfig.ValidateVPNOnlyTunnel(name) == nil {
-					configuredSet[name] = true
-				}
-			}
-		}
-	}
-
-	names := make([]string, 0, len(configuredSet))
-	for name := range configuredSet {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
 		label := name
 		if answered {
 			label += " (unknown)"
@@ -766,20 +747,7 @@ func isForbiddenForcedTunnel(tunnel string) bool {
 }
 
 func isVPNOnlyTunnelConfigured(cfg *vpnconfig.VPNDirectorConfig, tunnel string) bool {
-	if cfg == nil {
-		return false
-	}
-	if _, ok := cfg.TunnelDirector.Tunnels[tunnel]; ok {
-		return true
-	}
-	if cfg.VPNOnly != nil {
-		for _, configured := range cfg.VPNOnly.Routes {
-			if configured == tunnel {
-				return true
-			}
-		}
-	}
-	return false
+	return vpnconfig.IsVPNOnlyTunnelConfigured(cfg, tunnel)
 }
 
 func findPlatformTunnel(info vpnconfig.PlatformInfo, id string) (vpnconfig.PlatformTunnel, bool) {

@@ -5098,3 +5098,29 @@ tun11_and_tun12_addressed() {
     [[ $out != *"Removed chain: $TUN_DIR_CHAIN"* ]]
     [[ $out != *"Tunnel Director stopped"* ]]
 }
+
+@test "tunnel_apply: excludes clientless route-only VPN-only slots from fuse tunnel.slots on rebuild and up-to-date paths" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    # 1. Rebuild path: wgc1 (slot 0, has client) is in tunnel.slots; ovpnc1 (slot 1, route-only) is NOT.
+    tunnel_apply > /dev/null
+    local ovpn_idx ovpn_mark wgc_idx wgc_mark
+    wgc_idx="$(awk '$2 == "wgc1" { print $1; exit }' "$TUN_DIR_TABLES")"
+    ovpn_idx="$(awk '$2 == "ovpnc1" { print $1; exit }' "$TUN_DIR_TABLES")"
+    wgc_mark="$(_tunnel_mark_hex "$wgc_idx")"
+    ovpn_mark="$(_tunnel_mark_hex "$ovpn_idx")"
+
+    run guard_held tunnel.slots
+    assert_line --partial "fwmark ${wgc_mark}/"
+    refute_line --partial "fwmark ${ovpn_mark}/"
+
+    # 2. Up-to-date path: still excludes route-only ovpnc1 from tunnel.slots.
+    tunnel_apply > /dev/null
+    run guard_held tunnel.slots
+    assert_line --partial "fwmark ${wgc_mark}/"
+    refute_line --partial "fwmark ${ovpn_mark}/"
+}

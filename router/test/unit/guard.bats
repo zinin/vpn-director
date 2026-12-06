@@ -2433,3 +2433,34 @@ EOF
     [ ! -e "$GUARD_STATE_DIR/svcroute" ]
     [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
 }
+
+@test "guard_sync_svcroute: rollback refuses ambiguous ip rule del and keeps ownership record for unrolled rule" {
+    load_guard
+
+    # Pre-place a narrower foreign rule at 16382 sharing dst+action with our first rule.
+    ip rule add pref 16382 from 192.168.1.50 to 153.61.0.0/16 lookup 2000
+
+    # Fail the 2nd ip rule add so guard_sync_svcroute enters rollback for the 1st rule.
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == add && $* == *"160.79.104.0/21"* ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    : > /tmp/bats_ip_calls.log
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 160.79.104.0/21 lookup 2000'
+    assert_failure 1
+    unset -f ip
+
+    # Rollback MUST NOT issue ambiguous ip rule del on 16382 for 153.61.0.0/16, must keep foreign
+    # rule intact, and must keep ownership records for our installed rule.
+    assert_output --partial "ambiguous"
+    refute grep -qE '^ip rule del pref 16382 from all to 153\.61\.0\.0/16 lookup 2000$' /tmp/bats_ip_calls.log
+    run ip rule show
+    assert_line $'16382:\tfrom 192.168.1.50 to 153.61.0.0/16 lookup 2000'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    [ -f "$GUARD_STATE_DIR/svcroute" ]
+    [ -f "$GUARD_STATE_DIR/svcroute.lines" ]
+    run cat "$GUARD_STATE_DIR/svcroute.lines"
+    assert_line '16382: from all to 153.61.0.0/16 lookup 2000'
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -114,26 +115,32 @@ type VPNOnlyServiceSpec struct {
 // VPNOnlyRouteRuntimeStatus describes live kernel forced-routing enforcement for
 // a single service reported by `vpn-director.sh status vpn-only --json`.
 type VPNOnlyRouteRuntimeStatus struct {
-	Tunnel          string `json:"tunnel"`
-	ConfirmedTunnel string `json:"confirmed_tunnel,omitempty"`
-	Iface           string `json:"iface"`
-	State           string `json:"state"` // active, stopped, tunnel_down, degraded
-	RulesOK         bool   `json:"rules_ok"`
-	RouteOK         bool   `json:"route_ok"`
-	BypassOK        bool   `json:"bypass_ok"`
-	Error           string `json:"error"`
+	Tunnel          string  `json:"tunnel"`
+	ConfirmedTunnel *string `json:"confirmed_tunnel,omitempty"`
+	Iface           string  `json:"iface"`
+	State           string  `json:"state"` // active, stopped, tunnel_down, degraded
+	RulesOK         bool    `json:"rules_ok"`
+	RouteOK         bool    `json:"route_ok"`
+	BypassOK        bool    `json:"bypass_ok"`
+	Error           string  `json:"error"`
 }
+
+// ConfirmedTunnelPtr returns a pointer to s for populating
+// VPNOnlyRouteRuntimeStatus.ConfirmedTunnel (distinguishing an explicitly empty
+// confirmed_tunnel:"" from an omitted field in legacy status output).
+func ConfirmedTunnelPtr(s string) *string { return &s }
 
 // RestorableTunnel returns the forced tunnel confirmed by live kernel svcroute
 // rules (and syntactically valid), or "" when no tunnel is confirmed in kernel
 // rules. Separates requested state (Tunnel) from kernel-enforced state
 // (ConfirmedTunnel) so failed tunnel switches never restore an unconfirmed
-// target. Falls back to Tunnel only when ConfirmedTunnel is absent and RulesOK
-// is true (for compatibility with older status output lacking confirmed_tunnel).
+// target. An explicitly empty ConfirmedTunnel ("") is never overridden by
+// RulesOK; fallback to Tunnel occurs only when ConfirmedTunnel is nil (omitted
+// in legacy status JSON) and RulesOK is true.
 func (r VPNOnlyRouteRuntimeStatus) RestorableTunnel() string {
-	if r.ConfirmedTunnel != "" {
-		if ValidateVPNOnlyTunnel(r.ConfirmedTunnel) == nil {
-			return r.ConfirmedTunnel
+	if r.ConfirmedTunnel != nil {
+		if ValidateVPNOnlyTunnel(*r.ConfirmedTunnel) == nil {
+			return *r.ConfirmedTunnel
 		}
 		return ""
 	}
@@ -293,6 +300,67 @@ func ValidateVPNOnlyTunnel(tunnel string) error {
 		}
 	}
 	return nil
+}
+
+// ConfiguredVPNOnlyTunnels returns a sorted, deduplicated list of syntactically
+// valid forced-tunnel targets configured in tunnel_director.tunnels,
+// tunnel_director.interfaces, or vpn_only.routes.
+func ConfiguredVPNOnlyTunnels(cfg *VPNDirectorConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	for name := range cfg.TunnelDirector.Tunnels {
+		if ValidateVPNOnlyTunnel(name) == nil {
+			seen[name] = struct{}{}
+		}
+	}
+	for _, name := range cfg.TunnelDirector.Interfaces {
+		if ValidateVPNOnlyTunnel(name) == nil {
+			seen[name] = struct{}{}
+		}
+	}
+	if cfg.VPNOnly != nil {
+		for _, name := range cfg.VPNOnly.Routes {
+			if ValidateVPNOnlyTunnel(name) == nil {
+				seen[name] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// IsVPNOnlyTunnelConfigured reports whether tunnel is configured as a valid
+// target in tunnel_director.tunnels, tunnel_director.interfaces, or
+// vpn_only.routes.
+func IsVPNOnlyTunnelConfigured(cfg *VPNDirectorConfig, tunnel string) bool {
+	if cfg == nil || ValidateVPNOnlyTunnel(tunnel) != nil {
+		return false
+	}
+	if _, ok := cfg.TunnelDirector.Tunnels[tunnel]; ok {
+		return true
+	}
+	for _, iface := range cfg.TunnelDirector.Interfaces {
+		if iface == tunnel {
+			return true
+		}
+	}
+	if cfg.VPNOnly != nil {
+		for _, configured := range cfg.VPNOnly.Routes {
+			if configured == tunnel {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // VPNOnlyPolicy returns the configured policy mode and tunnel ID for the

@@ -1482,13 +1482,46 @@ guard_sync_svcroute() {
     done
 
     if [[ $rc -ne 0 ]]; then
-        local rb_fail=0
-        for (( k = ${#added_now[@]} - 1; k >= 0; k-- )); do
-            read -ra sel <<< "${added_now[k]}"
-            if ! ip rule del pref "$t" "${sel[@]}" 2>/dev/null; then
-                rb_fail=1
-            fi
-        done
+        local rb_fail=0 rb_rules="" rb_norm="" rb_kept_lines="" rb_line rb_rnorm rb_ln rb_found_ln rb_blocker
+        if ! rb_rules="$(ip rule show 2>/dev/null)"; then
+            rb_fail=1
+            for (( k = 0; k < ${#added_now[@]}; k++ )); do
+                _guard_norm rb_norm "${added_now[k]}"
+                if [[ $'\n'$rb_kept_lines != *$'\n'"$t: $rb_norm"$'\n'* ]]; then
+                    rb_kept_lines+="$t: $rb_norm"$'\n'
+                fi
+            done
+        else
+            for (( k = ${#added_now[@]} - 1; k >= 0; k-- )); do
+                _guard_norm rb_norm "${added_now[k]}"
+                rb_ln=0
+                rb_found_ln=0
+                while IFS= read -r rb_line; do
+                    rb_ln=$((rb_ln + 1))
+                    [[ $rb_line == "${t}:"* ]] || continue
+                    _guard_norm rb_rnorm "${rb_line#*:}"
+                    if [[ $rb_rnorm == "$rb_norm" ]]; then
+                        rb_found_ln=$rb_ln
+                    fi
+                done <<< "$rb_rules"
+                if (( rb_found_ln > 0 )) &&
+                   rb_blocker="$(_guard_svcroute_del_ambiguous "$t" "$rb_rules" "$rb_norm" "$rb_found_ln")"; then
+                    log -l ERROR "Guard (svcroute): refusing ambiguous rollback ip rule del at pref $t for '$rb_norm' (earlier rule '$rb_blocker' would be matched first)"
+                    rb_fail=1
+                    if [[ $'\n'$rb_kept_lines != *$'\n'"$t: $rb_norm"$'\n'* ]]; then
+                        rb_kept_lines+="$t: $rb_norm"$'\n'
+                    fi
+                    continue
+                fi
+                read -ra sel <<< "${added_now[k]}"
+                if ! ip rule del pref "$t" "${sel[@]}" 2>/dev/null; then
+                    rb_fail=1
+                    if [[ $'\n'$rb_kept_lines != *$'\n'"$t: $rb_norm"$'\n'* ]]; then
+                        rb_kept_lines+="$t: $rb_norm"$'\n'
+                    fi
+                fi
+            done
+        fi
         if (( rb_fail == 0 && clear_t_fail == 0 )); then
             if [[ -n $prev_rec ]]; then
                 _guard_record_set svcroute "$prev_rec"
@@ -1500,6 +1533,15 @@ guard_sync_svcroute() {
             else
                 _guard_record_drop svcroute.lines
             fi
+        elif [[ -n $rb_kept_lines ]]; then
+            local rb_keep_all="$owned_lines" rb_entry
+            while IFS= read -r rb_entry; do
+                [[ -n $rb_entry ]] || continue
+                if [[ $'\n'$rb_keep_all != *$'\n'"$rb_entry"$'\n'* ]]; then
+                    rb_keep_all+="$rb_entry"$'\n'
+                fi
+            done <<< "$rb_kept_lines"
+            _guard_svcroute_lines_write "$rb_keep_all" || true
         fi
         return 1
     fi

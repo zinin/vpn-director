@@ -1060,7 +1060,7 @@ func TestReconcileVPNOnlyService(t *testing.T) {
 				Layer1OK: true,
 				Services: []string{"anthropic"},
 				Routes: map[string]VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "ovpnc1", ConfirmedTunnel: "ovpnc1", Iface: "tun11", State: "active", RulesOK: true},
+					"anthropic": {Tunnel: "ovpnc1", ConfirmedTunnel: ConfirmedTunnelPtr("ovpnc1"), Iface: "tun11", State: "active", RulesOK: true},
 				},
 			},
 			runtimeKnown: true,
@@ -1084,7 +1084,7 @@ func TestReconcileVPNOnlyService(t *testing.T) {
 				Layer1OK: true,
 				Services: []string{"anthropic"},
 				Routes: map[string]VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "ovpnc1", Iface: "tun12", State: "degraded", RulesOK: false},
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: ConfirmedTunnelPtr("ovpnc1"), Iface: "tun12", State: "degraded", RulesOK: false},
 				},
 			},
 			runtimeKnown: true,
@@ -1108,7 +1108,7 @@ func TestReconcileVPNOnlyService(t *testing.T) {
 				Layer1OK: true,
 				Services: []string{"anthropic"},
 				Routes: map[string]VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "", Iface: "tun12", State: "degraded", RulesOK: false},
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: ConfirmedTunnelPtr(""), Iface: "tun12", State: "degraded", RulesOK: false},
 				},
 			},
 			runtimeKnown: true,
@@ -1271,6 +1271,41 @@ func TestVPNOnlyConfig_UnmarshalJSON_NonStringAndShapeParity(t *testing.T) {
 		}
 		if string(out) != `{"services":["anthropic"],"routes":{}}` {
 			t.Errorf("marshalled JSON = %s, want {\"services\":[\"anthropic\"],\"routes\":{}}", out)
+		}
+	})
+}
+
+func TestVPNOnlyRouteRuntimeStatus_RestorableTunnel_ExplicitEmptyVsOmitted(t *testing.T) {
+	t.Run("explicit empty confirmed_tunnel is NOT overridden by rules_ok=true", func(t *testing.T) {
+		var rt VPNOnlyRouteRuntimeStatus
+		raw := `{"tunnel":"ovpnc1","confirmed_tunnel":"","state":"degraded","rules_ok":true}`
+		if err := json.Unmarshal([]byte(raw), &rt); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if got := rt.RestorableTunnel(); got != "" {
+			t.Fatalf("RestorableTunnel() = %q, want empty string for explicit confirmed_tunnel:\"\"", got)
+		}
+	})
+
+	t.Run("omitted confirmed_tunnel (legacy format) falls back to tunnel when rules_ok=true", func(t *testing.T) {
+		var rt VPNOnlyRouteRuntimeStatus
+		raw := `{"tunnel":"ovpnc1","state":"active","rules_ok":true}`
+		if err := json.Unmarshal([]byte(raw), &rt); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if got := rt.RestorableTunnel(); got != "ovpnc1" {
+			t.Fatalf("RestorableTunnel() = %q, want ovpnc1", got)
+		}
+	})
+
+	t.Run("explicit confirmed_tunnel wins over requested tunnel", func(t *testing.T) {
+		var rt VPNOnlyRouteRuntimeStatus
+		raw := `{"tunnel":"ovpnc2","confirmed_tunnel":"ovpnc1","state":"degraded","rules_ok":false}`
+		if err := json.Unmarshal([]byte(raw), &rt); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if got := rt.RestorableTunnel(); got != "ovpnc1" {
+			t.Fatalf("RestorableTunnel() = %q, want ovpnc1", got)
 		}
 	})
 }

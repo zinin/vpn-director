@@ -3939,3 +3939,70 @@ EOF
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.tunnel')" "ovpnc2"
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.confirmed_tunnel')" ""
 }
+
+@test "_vpnonly_live_xray_chains: ignores third-party TPROXY proxy chains in PREROUTING" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Third-party transparent proxy (e.g. Clash/Mihomo) hooked in mangle PREROUTING using -j TPROXY
+    # with its own ipset — NOT owned by VPN Director.
+    iptables -t mangle -N CLASH_TPROXY
+    iptables -t mangle -A CLASH_TPROXY -m set ! --match-set CLASH_LAN src -j RETURN
+    iptables -t mangle -A CLASH_TPROXY -p tcp -j TPROXY --on-port 7893 --tproxy-mark 0x1/0x1
+    iptables -t mangle -I PREROUTING 1 -i br0 -j CLASH_TPROXY
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    run _vpnonly_live_xray_chains XRAY_TPROXY
+    assert_success
+    assert_output ""
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "true"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+}
+
+@test "_vpnonly_preempting_rule and vpnonly_status_json: detect catch-all rule listed earlier at the SAME active_pref" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    # Table 500 has a default route; place catch-all at the SAME pref 16382 BEFORE our svcroute rules.
+    ip route replace default dev eth0 table 500
+    ip rule add pref 16382 from all lookup 500
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ $(printf '%s' "$output" | jq -r '.routes.anthropic.error') == *"Pre-empted by ip rule pref 16382: from all lookup 500"* ]]
+
+    # Catch-all placed AFTER our svcroute rules at 16382 must NOT be flagged as pre-empting.
+    ip rule del pref 16382 from all lookup 500
+    ip rule add pref 16382 from all lookup 500
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
+}

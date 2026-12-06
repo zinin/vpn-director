@@ -395,7 +395,7 @@ _tunnel_rule_ensure() {
     mark_hex=$(_tunnel_mark_hex "$idx")
     table="$(vpd_tunnel_table "$tunnel" "$idx")"
     if _tunnel_rule_listed "$pref" "$mark_hex" "$table"; then
-        _tunnel_held_add "$pref" "$mark_hex" lookup "$table"
+        _tunnel_held_add "$tunnel" "$pref" "$mark_hex" lookup "$table"
         return 0
     fi
     _tunnel_pref_make_way "$pref" "$mark_hex"
@@ -404,15 +404,19 @@ _tunnel_rule_ensure() {
         return 1
     fi
     log "Tunnel '$tunnel': re-installed the ip rule at pref $pref"
-    _tunnel_held_add "$pref" "$mark_hex" lookup "$table"
+    _tunnel_held_add "$tunnel" "$pref" "$mark_hex" lookup "$table"
     return 0
 }
 
-# _tunnel_held_add <pref> <mark_hex> <action...> - hold a slot's rule as ip prints it (guard_held_add,
-# part tunnel.slots): "from all fwmark <mark>/<mask> <action>", the mask left out when it is all ones.
+# _tunnel_held_add <tunnel> <pref> <mark_hex> <action...> - hold a client-carrying slot's rule as
+# ip prints it (guard_held_add, part tunnel.slots): "from all fwmark <mark>/<mask> <action>", the
+# mask left out when it is all ones. Skips clientless route-only slots (allocated exclusively for
+# VPN-only forced routing, which uses separate svcroute rules) so their unused fwmark rules never
+# trigger the Merlin fuse against unrelated protected clients.
 _tunnel_held_add() {
-    local pref="$1" mark_hex="$2" fwmark
-    shift 2
+    local tunnel="$1" pref="$2" mark_hex="$3" fwmark
+    shift 3
+    [[ -n $(_tunnel_clients_of "$tunnel") ]] || return 0
     fwmark="$mark_hex/$_tunnel_mark_mask_hex"
     [[ $_tunnel_mark_mask_hex != 0xffffffff ]] || fwmark="$mark_hex"
     guard_held_add tunnel.slots "$pref" from all fwmark "$fwmark" "$@"
@@ -1388,7 +1392,7 @@ _tunnel_block_ensure() {
             return 1
         fi
     fi
-    _tunnel_held_add "$pref" "$mark_hex" prohibit
+    _tunnel_held_add "$tunnel" "$pref" "$mark_hex" prohibit
     return 0
 }
 
@@ -2348,7 +2352,7 @@ tunnel_apply() {
                 warnings=1
                 rule_ok=0
             else
-                _tunnel_held_add "$pref" "$mark_hex" lookup "$table"
+                _tunnel_held_add "$tunnel" "$pref" "$mark_hex" lookup "$table"
             fi
         fi
         # What a former pref_base left of the slot goes once the slot's own

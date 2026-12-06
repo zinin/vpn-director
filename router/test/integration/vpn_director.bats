@@ -4134,3 +4134,19 @@ EOF
     assert_success
     echo "$output" | jq -e '.routes.anthropic.bypass_ok == true' >/dev/null
 }
+
+@test "vpn-director: apply vpn-only does not inject Rule 4b into unrelated third-party TPROXY chain in PREROUTING" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    iptables -t mangle -N CLASH_TPROXY
+    iptables -t mangle -A CLASH_TPROXY -m set ! --match-set CLASH_LAN src -j RETURN
+    iptables -t mangle -A CLASH_TPROXY -p tcp -j TPROXY --on-port 7893 --tproxy-mark 0x1/0x1
+    iptables -t mangle -I PREROUTING 1 -i br0 -j CLASH_TPROXY
+
+    run_cli apply vpn-only
+    assert_success
+
+    run iptables -t mangle -S CLASH_TPROXY
+    refute_line --partial "VPD_VPN_ONLY_FORCED"
+}
