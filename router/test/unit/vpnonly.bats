@@ -4140,3 +4140,35 @@ EOF
     run vpnonly_needs_repair
     assert_success
 }
+
+@test "vpnonly_routes_needs_repair: flags UP forced tunnel interface whose table lost its default route, but ignores DOWN interface" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    # 1. tun11 is UP and table 2000 carries its default route -> healthy (rc 1).
+    ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500"
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 2. tun11 is UP, svcroute rules remain intact, but table 2000 lost its default route -> needs repair (rc 0).
+    ip route flush table 2000
+    run vpnonly_routes_needs_repair
+    assert_success
+
+    # 3. tun11 is DOWN while table 2000 has no default route -> disconnected VPN, do not churn (rc 1).
+    ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP> 1500"
+    run vpnonly_routes_needs_repair
+    assert_failure
+}

@@ -4276,3 +4276,97 @@ EOF
     [[ $last_line == *"ERROR"* && $last_line == *"Rule 4b"* ]]
     [[ $last_line != *"All rules applied successfully"* ]]
 }
+
+@test "vpn-director: apply vpn-only updates nat.rules for route-only interface tunnel even when Xray is off or Rule 4b already exists" {
+    forced_env_init
+    export VPD_RESTORE_PATH="$TEST_ROOT/mocks/stateful:$TEST_ROOT/mocks:/usr/bin:/bin"
+    ip_links "awg1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+    forced_cfg '.tunnel_director.interfaces = ["awg1"] | .tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "awg1"}}'
+
+    # 1. Xray is off (_XRAY_FORCED_BYPASS_MAIN_MODIFIED=0): apply vpn-only installs MASQUERADE
+    #    for route-only awg1 and MUST save nat.rules so nat-start can restore it.
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    [ -f "$FWSNAP_DIR/nat.rules" ]
+    run cat "$FWSNAP_DIR/nat.rules"
+    assert_output -- '-o awg1 -j MASQUERADE'
+
+    # Simulate firmware NAT rebuild flushing POSTROUTING -> fwsnap-restore.sh nat restores MASQUERADE.
+    iptables -t nat -F POSTROUTING
+    run "$SCRIPTS_DIR/lib/fwsnap-restore.sh" nat
+    assert_success
+    run iptables -t nat -S POSTROUTING
+    assert_line -- '-A POSTROUTING -o awg1 -j MASQUERADE'
+
+    # 2. Switch awg1 -> block via apply vpn-only: nat.rules MUST be removed so stale MASQUERADE is not restored.
+    forced_cfg '.tunnel_director.interfaces = ["awg1"] | .tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    [ ! -e "$FWSNAP_DIR/nat.rules" ]
+
+    # 3. Xray is active and ALREADY has Rule 4b (_XRAY_FORCED_BYPASS_MAIN_MODIFIED=0):
+    #    switch block -> awg1 via apply vpn-only -> nat.rules AND mangle.rules TCPMSS MUST update.
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -I PREROUTING 1 -i br0 -j XRAY_TPROXY
+
+    forced_cfg '.tunnel_director.interfaces = ["awg1"] | .tunnel_director.tunnels = {} | .xray.clients = [] | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "awg1"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    [ -f "$FWSNAP_DIR/nat.rules" ]
+    run cat "$FWSNAP_DIR/nat.rules"
+    assert_output -- '-o awg1 -j MASQUERADE'
+    [ -f "$FWSNAP_DIR/mangle.rules" ]
+    run grep -F -- "-o awg1 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu" "$FWSNAP_DIR/mangle.rules"
+    assert_success
+
+    # 4. Interrupted TUN_DIR rename (TUN_DIR_NEW exists without TUN_DIR): apply vpn-only refreshes
+    #    nat.rules without clobbering the prior mangle.rules snapshot.
+    local saved_mangle
+    saved_mangle="$(cat "$FWSNAP_DIR/mangle.rules")"
+    iptables -t mangle -N TUN_DIR_NEW
+    iptables -t mangle -A TUN_DIR_NEW -s 192.168.1.50 -m mark --mark 0x0/0xff0000 -j MARK --set-xmark 0x20000/0xff0000
+    iptables -t mangle -A PREROUTING -i br0 -m mark --mark 0x0/0xff0000 -j TUN_DIR_NEW
+    rm -f "$FWSNAP_DIR/nat.rules"
+
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    [ -f "$FWSNAP_DIR/nat.rules" ]
+    run cat "$FWSNAP_DIR/nat.rules"
+    assert_output -- '-o awg1 -j MASQUERADE'
+    assert_equal "$(cat "$FWSNAP_DIR/mangle.rules")" "$saved_mangle"
+}
+
+@test "vpn-director: ensure-routes recovers lost default route of UP forced tunnel via offline apply vpn-only when another tunnel's country ipset fails" {
+    forced_env_init
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420" "tun11 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500"
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}} | .tunnel_director.tunnels.wgc1 = {"clients": ["192.168.1.50"], "exclude": ["ru"]}'
+
+    ipset create -exist ru hash:net family inet
+    ipset add ru 198.51.100.0/24
+    run_cli apply
+    assert_success
+    run ip route show table 2001
+    assert_line --partial 'default'
+
+    # Simulate tun11 coming back UP with its routing table emptied (svcroute ip rules still intact),
+    # while wgc1's country ipset "ru" cannot be downloaded.
+    ipset destroy ru
+    ip route flush table 2001
+
+    run bash -c '
+        script=$1
+        source "$script" --source-only ensure-routes
+        _load_common
+        acquire_lock() { :; }
+        _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS" >&2; return 1; }
+        cmd_ensure_routes
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_success
+    refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    run ip route show table 2001
+    assert_line --partial 'default'
+    assert_line --partial 'dev tun11'
+}

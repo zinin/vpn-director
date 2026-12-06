@@ -1370,6 +1370,15 @@ _vpnonly_table_has_default() {
     return 1
 }
 
+# _vpnonly_iface_is_up <iface> - returns 0 when Linux interface <iface> exists and carries the UP
+# flag ("<...,UP,...>", not LOWER_UP alone).
+_vpnonly_iface_is_up() {
+    local iface="${1:-}" link re='<([^>]*,)?UP[,>]'
+    [[ -n $iface ]] || return 1
+    link="$(ip -o link show dev "$iface" 2>/dev/null)" || return 1
+    [[ $link =~ $re ]]
+}
+
 # _vpnonly_tunnel_director_stopped - returns 0 when Tunnel Director is stopped (either
 # TUN_DIR_STOPPED_FILE is present, or VPD_STOPPED_FILE is present without TUN_DIR_STARTED_FILE).
 _vpnonly_tunnel_director_stopped() {
@@ -2911,13 +2920,33 @@ vpnonly_routes_needs_repair() {
         elif [[ $rec_tun != "$tun" ]]; then
             return 0
         fi
-        # If the tunnel's routing table already carries a default route, verify that ROUTE_IFACES
-        # matches its egress dev (catches early boot applies that recorded an empty iface before
-        # the tunnel interface finished coming up).
-        if [[ -n $rec_tbl && $rec_tbl != "-" ]] && _vpnonly_table_has_default "$rec_tbl"; then
-            rec_iface="$(_vpnonly_kv_get "$route_ifaces_str" "$svc" || true)"
-            if [[ -z $rec_iface ]] || ! _vpnonly_table_has_default "$rec_tbl" "$rec_iface"; then
-                return 0
+        rec_iface="$(_vpnonly_kv_get "$route_ifaces_str" "$svc" || true)"
+        if [[ -n $rec_tbl && $rec_tbl != "-" ]]; then
+            if _vpnonly_table_has_default "$rec_tbl"; then
+                # If the tunnel's routing table already carries a default route, verify that
+                # ROUTE_IFACES matches its egress dev (catches early boot applies that recorded
+                # an empty iface before the tunnel interface finished coming up).
+                if [[ -z $rec_iface ]] || ! _vpnonly_table_has_default "$rec_tbl" "$rec_iface"; then
+                    return 0
+                fi
+            elif [[ -n $rec_iface ]]; then
+                # Interface is UP while its forced routing table has no default route (e.g.
+                # tunnel interface came back up or MASQUERADE retry): route repair through
+                # offline `apply vpn-only` so another tunnel's missing country ipset cannot
+                # block VPN-only route recovery.
+                if _vpnonly_iface_is_up "$rec_iface"; then
+                    return 0
+                fi
+            else
+                local rfile r_if r_tb
+                for rfile in "${IFTUNNEL_STATE_FILE:-/tmp/tunnel_director/iftunnels}" "${TUN_DIR_ROUTES:-/tmp/tunnel_director/routes}"; do
+                    [[ -s $rfile ]] || continue
+                    while read -r r_if r_tb _; do
+                        if [[ $r_tb == "$rec_tbl" && -n $r_if ]] && _vpnonly_iface_is_up "$r_if"; then
+                            return 0
+                        fi
+                    done < "$rfile"
+                done
             fi
         fi
     done

@@ -47,6 +47,7 @@
 #
 # Public API:
 #   fwsnap_save          - snapshot mangle, nat, and filter rules in place; rc 0 always
+#   fwsnap_save_nat      - snapshot nat POSTROUTING MASQUERADE rules alone; rc 0 always
 #   fwsnap_save_filter   - snapshot filter VPD_VPN_ONLY alone; rc 0 always
 #   fwsnap_remove        - remove mangle.rules and nat.rules (keeps filter.rules)
 #   fwsnap_remove_filter - remove filter.rules alone
@@ -242,18 +243,9 @@ _fwsnap_put() {
 # configuration has dropped since - an address taken out of a tunnel's exclude, marked direct
 # and sent to main ahead of the new guards - until the hook's apply rebuilds.
 # -------------------------------------------------------------------------------------------------
-fwsnap_save() {
-    local listing ifaces nat=""
-    ifaces="$(_fwsnap_ifaces 2>/dev/null)" || ifaces=""
-
-    if ! listing="$(iptables -t mangle -S 2>/dev/null)"; then
-        fwsnap_remove
-        log -l WARN "Firewall snapshot: cannot list mangle; the snapshot of an earlier apply removed, so a firewall rebuild restores nothing until an apply writes one"
-        [[ ${FWSNAP_SKIP_FILTER:-0} -eq 1 ]] || fwsnap_save_filter
-        return 0
-    fi
-    _fwsnap_put mangle.rules "$(_fwsnap_mangle "$listing" "$ifaces")"
-
+# _fwsnap_save_nat <ifaces> - write or remove nat.rules from live nat POSTROUTING for <ifaces>.
+_fwsnap_save_nat() {
+    local ifaces="$1" listing nat=""
     if [[ -n $ifaces ]]; then
         if ! listing="$(iptables -t nat -S POSTROUTING 2>/dev/null)"; then
             rm -f "$FWSNAP_DIR/nat.rules" 2>/dev/null || true
@@ -265,8 +257,33 @@ fwsnap_save() {
     else
         _fwsnap_put nat.rules ""
     fi
+}
+
+fwsnap_save() {
+    local listing ifaces
+    ifaces="$(_fwsnap_ifaces 2>/dev/null)" || ifaces=""
+
+    if ! listing="$(iptables -t mangle -S 2>/dev/null)"; then
+        fwsnap_remove
+        log -l WARN "Firewall snapshot: cannot list mangle; the snapshot of an earlier apply removed, so a firewall rebuild restores nothing until an apply writes one"
+        [[ ${FWSNAP_SKIP_FILTER:-0} -eq 1 ]] || fwsnap_save_filter
+        return 0
+    fi
+    _fwsnap_put mangle.rules "$(_fwsnap_mangle "$listing" "$ifaces")"
+
+    _fwsnap_save_nat "$ifaces"
 
     [[ ${FWSNAP_SKIP_FILTER:-0} -eq 1 ]] || fwsnap_save_filter
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# fwsnap_save_nat - snapshot nat POSTROUTING MASQUERADE rules alone without touching mangle/filter
+# -------------------------------------------------------------------------------------------------
+fwsnap_save_nat() {
+    local ifaces
+    ifaces="$(_fwsnap_ifaces 2>/dev/null)" || ifaces=""
+    _fwsnap_save_nat "$ifaces"
     return 0
 }
 

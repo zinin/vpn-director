@@ -738,8 +738,17 @@ cmd_apply() {
                 # not yet downloaded). Bare command preserves errexit on hard layout failures.
                 tunnel_apply_svcroute_only
                 _routes_cron_sync
-                if [[ ${_XRAY_FORCED_BYPASS_MAIN_MODIFIED:-0} -eq 1 &&
-                      ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+                # Refresh NAT (and mangle TCPMSS/Rule 4b) snapshots after route-only slot changes
+                # regardless of whether Rule 4b modified XRAY_TPROXY. If an interrupted _NEW swap
+                # has no primary chain yet, update nat.rules alone so mangle.rules stays intact.
+                local tun_chain="${TUN_DIR_CHAIN:-TUN_DIR}" mangle_swap_pending=0
+                if { fw_chain_exists mangle "${tun_chain}_NEW" && ! fw_chain_exists mangle "$tun_chain"; } ||
+                   { [[ -n $other ]] && fw_chain_exists mangle "${other}_NEW" && ! fw_chain_exists mangle "$other"; }; then
+                    mangle_swap_pending=1
+                fi
+                if [[ $mangle_swap_pending -eq 1 ]]; then
+                    fwsnap_save_nat
+                else
                     FWSNAP_SKIP_FILTER=1 fwsnap_save
                 fi
             fi

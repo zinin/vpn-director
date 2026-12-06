@@ -5205,3 +5205,121 @@ tun11_and_tun12_addressed() {
     refute_line --partial 'lookup 2000'
     assert_line --partial 'from all to 153.61.0.0/16 prohibit'
 }
+
+@test "tunnel_apply_svcroute_only: preserves slot marked by live TUN_DIR_NEW after interrupted rename when saved config has no clients for it" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    run cat "$TUN_DIR_TABLES"
+    assert_output $'0 wgc1\n1 ovpnc1'
+
+    # Simulate interrupted swap rename: PREROUTING jumps to TUN_DIR_NEW while TUN_DIR is gone.
+    iptables -t mangle -E TUN_DIR TUN_DIR_NEW
+
+    # Saved config no longer lists clients for wgc1, but TUN_DIR_NEW is still marking 0x10000.
+    TUN_DIR_TUNNELS_JSON='{}'
+    run tunnel_apply_svcroute_only
+    assert_success
+
+    run cat "$TUN_DIR_TABLES"
+    assert_line '0 wgc1'
+    assert_line '1 ovpnc1'
+    run ip rule show
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+    run ip route show table 2000
+    assert_line --partial 'default dev wgc1'
+}
+
+@test "tunnel_apply_svcroute_only: preserves all previous slots when mangle PREROUTING or live chain rules cannot be read" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    TUN_DIR_TUNNELS_JSON='{}'
+
+    # Case 1: iptables -t mangle -S PREROUTING fails -> must preserve 0 wgc1.
+    iptables() {
+        if [[ $* == "-t mangle -S PREROUTING" ]]; then
+            return 1
+        fi
+        command iptables "$@"
+    }
+    run tunnel_apply_svcroute_only
+    assert_success
+    unset -f iptables
+
+    run cat "$TUN_DIR_TABLES"
+    assert_line '0 wgc1'
+    run ip rule show
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+    run ip route show table 2000
+    assert_line --partial 'default dev wgc1'
+
+    # Case 2: iptables -t mangle -S PREROUTING succeeds, but -S TUN_DIR fails -> must preserve 0 wgc1.
+    iptables() {
+        if [[ $* == "-t mangle -S TUN_DIR" ]]; then
+            return 1
+        fi
+        command iptables "$@"
+    }
+    run tunnel_apply_svcroute_only
+    assert_success
+    unset -f iptables
+
+    run cat "$TUN_DIR_TABLES"
+    assert_line '0 wgc1'
+    run ip rule show
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+    run ip route show table 2000
+    assert_line --partial 'default dev wgc1'
+}
+
+@test "tunnel_apply: evicts previously allocated route-only VPN-only slot to give a newly added client tunnel priority on a 1-slot mask" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+    TUN_DIR_MARK_MASK="0x00010000"
+    TUN_DIR_MARK_SHIFT=16
+
+    # 1. Initial apply: route-only ovpnc1 takes the single slot 0 (table 2000).
+    tunnel_apply > /dev/null
+    run cat "$TUN_DIR_TABLES"
+    assert_output '0 ovpnc1'
+    run guard_list_svcroute
+    assert_line --partial 'from all to 153.61.0.0/16 lookup 2000'
+
+    # 2. Add client-carrying tunnel wgc1 while keeping anthropic -> ovpnc1.
+    #    Client tunnel MUST take slot 0 on this apply (matching cold-start priority),
+    #    after switching svcroute to prohibit-only and releasing the old route-only slot.
+    TUN_DIR_TUNNELS_JSON='{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}'
+    : > /tmp/bats_ip_calls.log
+    tunnel_apply > /dev/null
+
+    run cat "$TUN_DIR_TABLES"
+    assert_output '0 wgc1'
+    run iptables -t mangle -S TUN_DIR
+    assert_line --partial '-s 192.168.1.50'
+    assert_line --partial '--set-xmark 0x10000/0x10000'
+    run ip rule show
+    assert_line $'16384:\tfrom all fwmark 0x10000/0x10000 lookup 2000'
+    run ip route show table 2000
+    assert_line --partial 'default dev wgc1'
+    run guard_list_svcroute
+    refute_line --partial 'lookup 2000'
+    assert_line --partial 'from all to 153.61.0.0/16 prohibit'
+
+    # Verify ordering: old svcroute lookup 2000 was removed before flushing table 2000.
+    local del_line flush_line
+    del_line="$(grep -n 'ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2000' /tmp/bats_ip_calls.log | head -n 1 | cut -d: -f1)"
+    flush_line="$(grep -n 'ip route flush table 2000' /tmp/bats_ip_calls.log | head -n 1 | cut -d: -f1)"
+    [[ -n $del_line && -n $flush_line && $del_line -lt $flush_line ]]
+}

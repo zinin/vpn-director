@@ -585,6 +585,7 @@ _tunnel_collect_applied() {
     local prev="${1:-/dev/null}"
     local tunnel tunnel_type clients_type clients idx used tunnels reason
     local forced_set=" " seen_tunnels=" " is_forced
+    local client_kept_count=0 client_starved_count=0 pass2_max_slots=0 pass2_kept=0
     if [[ -n ${forced_tunnels_raw:-} ]]; then
         forced_set=" ${forced_tunnels_raw//$'\n'/ } "
     fi
@@ -684,15 +685,25 @@ _tunnel_collect_applied() {
             log -l WARN "Too many tunnels (max $_tunnel_mark_field_max); skipping '$tunnel'"
             warnings=1
             incomplete=1
+            client_starved_count=$((client_starved_count + 1))
             [[ $is_forced -eq 1 ]] && forced_slot_starved=1
             [[ -z $clients ]] || _tunnel_not_carried_on "$tunnel" "$(_tunnel_clients_of "$tunnel")"
             continue
         fi
         used+="$idx "
+        client_kept_count=$((client_kept_count + 1))
         printf '%s %s\n' "$idx" "$tunnel"
     done <<< "$tunnels"
 
     # Pass 2: route-only slots for valid forced VPN-only tunnels not already in TUN_DIR_TUNNELS_JSON.
+    # Cap Pass 2 to the slots left over after ALL configured client-carrying tunnels (kept + starved)
+    # so previously allocated route-only slots yield to newly added client tunnels on tight mark
+    # fields (Step 1.5 switches svcroute to prohibit-only, Step 3 releases the slot, and the retry
+    # pass hands the freed slot to the client tunnel — matching cold-start priority).
+    pass2_max_slots=$((_tunnel_mark_field_max - client_kept_count - client_starved_count))
+    if (( pass2_max_slots < 0 )); then
+        pass2_max_slots=0
+    fi
     if [[ -n ${forced_tunnels_raw:-} ]]; then
         while IFS= read -r tunnel; do
             [[ -n $tunnel ]] || continue
@@ -710,6 +721,13 @@ _tunnel_collect_applied() {
             fi
             idx=$(awk -v id="$tunnel" '$2 == id { print $1; exit }' "$prev" 2>/dev/null)
             [[ $idx =~ ^[0-9]+$ ]] || idx=""
+            if (( pass2_kept >= pass2_max_slots )); then
+                log -l WARN "Too many tunnels (max $_tunnel_mark_field_max); skipping '$tunnel'"
+                warnings=1
+                incomplete=1
+                forced_slot_starved=1
+                continue
+            fi
             if [[ -z $idx ]]; then
                 idx=0
                 while [[ $used == *" $idx "* ]]; do
@@ -724,6 +742,7 @@ _tunnel_collect_applied() {
                 continue
             fi
             used+="$idx "
+            pass2_kept=$((pass2_kept + 1))
             printf '%s %s\n' "$idx" "$tunnel"
         done <<< "$forced_tunnels_raw"
     fi
@@ -2007,9 +2026,31 @@ tunnel_apply_svcroute_only() {
         : > "$prev_tmp"
     fi
 
-    local tun_dir_out=""
-    if fw_chain_exists mangle "$TUN_DIR_CHAIN"; then
-        tun_dir_out="$(iptables -t mangle -S "$TUN_DIR_CHAIN" 2>/dev/null || true)"
+    local prerouting_out="" tun_dir_out="" live_chains_unreadable=0
+    if ! prerouting_out="$(iptables -t mangle -S PREROUTING 2>/dev/null)"; then
+        live_chains_unreadable=1
+        log -l WARN "Tunnel Director: cannot list mangle PREROUTING; preserving all existing slots"
+    else
+        local live_chain chain_rules
+        local -a live_chains=()
+        for live_chain in "$TUN_DIR_CHAIN" "${TUN_DIR_CHAIN}_NEW"; do
+            if [[ $'\n'$prerouting_out$'\n' == *" -j ${live_chain}"$'\n'* ||
+                  $'\n'$prerouting_out$'\n' == *" -j ${live_chain} "* ]]; then
+                live_chains+=("$live_chain")
+            fi
+        done
+        if [[ " ${live_chains[*]:-} " != *" ${TUN_DIR_CHAIN} "* ]] && fw_chain_exists mangle "$TUN_DIR_CHAIN"; then
+            live_chains+=("$TUN_DIR_CHAIN")
+        fi
+        for live_chain in ${live_chains[@]+"${live_chains[@]}"}; do
+            if chain_rules="$(iptables -t mangle -S "$live_chain" 2>/dev/null)"; then
+                tun_dir_out+="$chain_rules"$'\n'
+            else
+                live_chains_unreadable=1
+                log -l WARN "Tunnel Director: cannot list mangle $live_chain; preserving all existing slots"
+                break
+            fi
+        done
     fi
 
     local used=" $(awk '{ printf "%s ", $1 }' "$prev_tmp" 2>/dev/null) "
@@ -2019,13 +2060,15 @@ tunnel_apply_svcroute_only() {
     fi
 
     # Pass 1: preserve every live client-carrying slot from TUN_DIR_TABLES on its current index
-    # (never dropping a slot marked by the live TUN_DIR chain or carrying configured clients).
+    # (never dropping a slot marked by live TUN_DIR / TUN_DIR_NEW chains or carrying configured
+    # clients, and preserving every previous slot when mangle rules cannot be read).
     local idx tunnel mark_hex
     : > "$slots_tmp"
     while read -r idx tunnel; do
         [[ -n $tunnel && $idx =~ ^[0-9]+$ ]] || continue
         mark_hex="$(_tunnel_mark_hex "$idx")"
-        if { [[ -n $tun_dir_out ]] && [[ $tun_dir_out == *"--set-xmark ${mark_hex}/"* || $tun_dir_out == *"--set-xmark ${mark_hex} "* ]]; } ||
+        if [[ $live_chains_unreadable -eq 1 ]] ||
+           { [[ -n $tun_dir_out ]] && [[ $tun_dir_out == *"--set-xmark ${mark_hex}/"* || $tun_dir_out == *"--set-xmark ${mark_hex} "* || $tun_dir_out == *"--set-xmark ${mark_hex}"$'\n'* ]]; } ||
            [[ -n $(_tunnel_clients_of "$tunnel") ]]; then
             seen_tunnels+="$tunnel "
             printf '%s %s\n' "$idx" "$tunnel" >> "$slots_tmp"
@@ -2121,16 +2164,19 @@ tunnel_apply_svcroute_only() {
         TUNNEL_SVCROUTE_OK=0
     fi
 
-    # Step 3: release only dropped clientless route-only slots once svcroute switched cleanly.
+    # Step 3: release only dropped clientless route-only slots once svcroute switched cleanly
+    # and live mangle chains were successfully inspected.
     local released_any=0
     if [[ $svcroute_rules_synced -eq 1 ]]; then
-        local old_idx old_tunnel
-        while read -r old_idx old_tunnel; do
-            [[ -n $old_tunnel ]] || continue
-            grep -qxF "$old_idx $old_tunnel" "$slots_tmp" && continue
-            _tunnel_slot_release "$old_idx" "$old_tunnel"
-            released_any=1
-        done < "$prev_tmp"
+        if [[ $live_chains_unreadable -eq 0 ]]; then
+            local old_idx old_tunnel
+            while read -r old_idx old_tunnel; do
+                [[ -n $old_tunnel ]] || continue
+                grep -qxF "$old_idx $old_tunnel" "$slots_tmp" && continue
+                _tunnel_slot_release "$old_idx" "$old_tunnel"
+                released_any=1
+            done < "$prev_tmp"
+        fi
         if [[ -s $slots_tmp ]]; then
             _tunnel_tables_write "$slots_tmp" || {
                 log -l ERROR "Tunnel Director: cannot write $TUN_DIR_TABLES"
@@ -2681,10 +2727,10 @@ tunnel_apply() {
         _tunnel_routes_write
     fi
 
-    # If a forced VPN-only tunnel could not get a slot solely because an outgoing slot still
-    # occupied the mark field during Pass 1/2, retry once now that Step 3 freed old slot(s).
+    # If a forced VPN-only tunnel could not get a slot, or a route-only slot was evicted to
+    # make room for a higher-priority client tunnel, retry once now that Step 3 freed old slot(s).
     if (( forced_slot_starved == 1 && released_any == 1 && ${_TUNNEL_SLOT_RETRY:-0} == 0 )); then
-        log "Tunnel Director: retrying forced VPN-only slot allocation after releasing old slot(s)"
+        log "Tunnel Director: retrying slot allocation after releasing old slot(s)"
         _TUNNEL_SLOT_RETRY=1 tunnel_apply
         return $?
     fi
