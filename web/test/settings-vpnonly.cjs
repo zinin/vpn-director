@@ -22,6 +22,7 @@ const baseService = {
   tunnel: '',
   runtime_mode: 'off',
   runtime_tunnel: '',
+  confirmed_tunnel: '',
   route_state: '',
   route_iface: '',
   route_error: '',
@@ -186,6 +187,7 @@ const anthropicDegradedMismatch = {
       tunnel: 'ovpnc2',
       runtime_mode: 'tunnel',
       runtime_tunnel: 'ovpnc1',
+      confirmed_tunnel: 'ovpnc1',
       route_state: 'degraded',
       route_iface: 'tun11',
       route_error: 'config specifies tunnel "ovpnc2", but kernel enforces "ovpnc1"',
@@ -211,6 +213,7 @@ const anthropicDegradedBlockMismatch = {
       tunnel: '',
       runtime_mode: 'tunnel',
       runtime_tunnel: 'ovpnc1',
+      confirmed_tunnel: 'ovpnc1',
       route_state: 'degraded',
       route_iface: 'tun11',
       route_error: 'config specifies block-only, but kernel still enforces tunnel "ovpnc1"',
@@ -704,15 +707,40 @@ async function test(name, fn) {
       await switchPromise
       assert.equal(page.x.vpnOnlyBadge(page.x.vpnOnly.value.services[0]).label, 'Active · Any VPN')
 
-      // 7c. Invalid runtime_tunnel in block-vs-tunnel mismatch hides Restore and shows only Switch to block.
+      // 7c. Invalid confirmed_tunnel in block-vs-tunnel mismatch hides Restore and shows only Switch to block.
       http.set('/api/vpn-only', {
         ...anthropicDegradedBlockMismatch,
-        services: [{ ...anthropicDegradedBlockMismatch.services[0], runtime_tunnel: 'xray' }],
+        services: [{ ...anthropicDegradedBlockMismatch.services[0], runtime_tunnel: 'xray', confirmed_tunnel: 'xray' }],
       })
       await page.x.loadVPNOnly()
       const invalidRecoveryButtons = findRowButtons(page)
       assert.equal(invalidRecoveryButtons.length, 1)
       assert.equal(text(invalidRecoveryButtons[0]), 'Switch to block')
+
+      // 7d. Unconfirmed tunnel (confirmed_tunnel empty) hides Restore even when runtime_tunnel looks valid.
+      http.set('/api/vpn-only', {
+        ...anthropicDegradedBlockMismatch,
+        services: [{ ...anthropicDegradedBlockMismatch.services[0], runtime_tunnel: 'ovpnc2', confirmed_tunnel: '' }],
+      })
+      await page.x.loadVPNOnly()
+      const unconfirmedButtons = findRowButtons(page)
+      assert.equal(unconfirmedButtons.length, 1)
+      assert.equal(text(unconfirmedButtons[0]), 'Switch to block')
+
+      // 7e. Pending failed switch A (ovpnc1) -> B (ovpnc2) offers Restore via confirmed ovpnc1, NOT ovpnc2.
+      http.set('/api/vpn-only', {
+        ...anthropicDegradedBlockMismatch,
+        services: [{ ...anthropicDegradedBlockMismatch.services[0], runtime_tunnel: 'ovpnc2', confirmed_tunnel: 'ovpnc1' }],
+      })
+      await page.x.loadVPNOnly()
+      const switchMismatchButtons = findRowButtons(page)
+      assert.equal(switchMismatchButtons.length, 2)
+      assert.equal(text(switchMismatchButtons[0]), 'Restore via ovpnc1')
+      const confirmedRestorePromise = switchMismatchButtons[0].props.onClick()
+      const confirmedRestoreReq = http.pending('/api/vpn-only/restore', 'POST')[0]
+      assert.deepEqual(confirmedRestoreReq.body, { service: 'anthropic', tunnel: 'ovpnc1' })
+      http.answer(confirmedRestoreReq, { ok: true })
+      await confirmedRestorePromise
     }
 
     // 8. Active (not in config) + red Disable button posting mode: 'off'

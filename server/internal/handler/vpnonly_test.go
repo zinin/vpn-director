@@ -1067,6 +1067,46 @@ func TestVPNOnlyHandler_HandleVPNOnly_TunnelStatesAndMismatches(t *testing.T) {
 			wantNoButtons:  []string{"vpnonly:restore:anthropic", "vpnonly:reapply:anthropic"},
 		},
 		{
+			name: "mismatch config block vs failed switch A to B offers Restore only for kernel-confirmed A",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "ovpnc1", State: "degraded", RulesOK: false},
+				},
+			},
+			wantContains:   []string{"⚠️ Degraded", "ovpnc1"},
+			wantNotContain: []string{"✅ Active"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic", "vpnonly:restore:anthropic:" + vpnOnlyRestoreToken("ovpnc1"), "vpnonly:block:anthropic"},
+			wantNoButtons:  []string{"vpnonly:restore:anthropic:" + vpnOnlyRestoreToken("ovpnc2"), "vpnonly:reapply:anthropic"},
+		},
+		{
+			name: "mismatch config block vs unconfirmed tunnel hides restore button",
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{
+					Services: []string{"anthropic"},
+				},
+			},
+			status: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "", State: "degraded", RulesOK: false},
+				},
+			},
+			wantContains:   []string{"⚠️ Degraded", "ovpnc2"},
+			wantNotContain: []string{"✅ Active"},
+			wantButtons:    []string{"vpnonly:cfg:anthropic", "vpnonly:block:anthropic"},
+			wantNoButtons:  []string{"vpnonly:restore:anthropic", "vpnonly:reapply:anthropic"},
+		},
+		{
 			name: "off config vs kernel tunnel ovpnc1 shows active not in config",
 			cfg: &vpnconfig.VPNDirectorConfig{
 				VPNOnly: &vpnconfig.VPNOnlyConfig{
@@ -2237,6 +2277,9 @@ func TestVPNOnlyHandler_HandleCallback_RestoreTunnel(t *testing.T) {
 			{"no routes", nil},
 			{"invalid runtime tunnel", map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
 				"anthropic": {Tunnel: "xray", State: "degraded"},
+			}},
+			{"unconfirmed runtime tunnel with rules_ok=false", map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+				"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "", State: "degraded", RulesOK: false},
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

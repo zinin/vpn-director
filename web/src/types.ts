@@ -251,6 +251,7 @@ export interface VPNOnlyServiceItem {
   tunnel: string
   runtime_mode: '' | VPNOnlyMode
   runtime_tunnel: string
+  confirmed_tunnel?: string
   route_state: VPNOnlyRouteState
   route_iface: string
   route_error: string

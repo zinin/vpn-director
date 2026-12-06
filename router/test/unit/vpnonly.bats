@@ -3813,3 +3813,129 @@ EOF
     run guard_layout_check
     assert_success
 }
+
+@test "_vpnonly_live_xray_chains and vpnonly_status_json: detect PREROUTING-referenced legacy Xray chain when XRAY_CHAIN was renamed" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_CHAIN="XRAY_CUSTOM"
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Old Xray chain XRAY_TPROXY is still hooked into mangle PREROUTING and intercepts via TPROXY
+    # without Rule 4b, while XRAY_CUSTOM does not exist yet.
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -I PREROUTING 1 -i br0 -j XRAY_TPROXY
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX XRAY_CHAIN
+
+    run _vpnonly_live_xray_chains XRAY_CUSTOM
+    assert_success
+    assert_line "XRAY_TPROXY"
+
+    run vpnonly_needs_repair
+    assert_success
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+}
+
+@test "vpnonly_stop: restores VPD_VPN_ONLY_FORCED members when guard_clear_svcroute fails" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Fail guard_clear_svcroute during vpnonly_stop.
+    ip() {
+        if [[ ${1:-} == rule && ${2:-} == del ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    run vpnonly_stop
+    assert_failure 1
+
+    # VPD_VPN_ONLY_FORCED MUST still contain all forced CIDRs so Xray does not intercept traffic.
+    unset -f ip
+    run ipset test VPD_VPN_ONLY_FORCED 153.61.0.0/16
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 160.79.104.0/21
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 216.73.216.0/22
+    assert_success
+    [ -f "$VPN_ONLY_STATE_FILE" ]
+    run fw_chain_exists filter VPD_VPN_ONLY
+    assert_success
+}
+
+@test "vpnonly_status_json: separates requested tunnel from kernel-confirmed confirmed_tunnel" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # 1. Start with active ovpnc1 (A): both tunnel and confirmed_tunnel are ovpnc1.
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.tunnel')" "ovpnc1"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.confirmed_tunnel')" "ovpnc1"
+
+    # 2. Failed switch A (ovpnc1) -> B (ovpnc2): vpn_only.state updated to ovpnc2, but kernel
+    #    svcroute ip rules + svcroute.tables stayed on ovpnc1.
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc2"
+    VPN_ONLY_ROUTE_MAX=""
+    run vpnonly_apply
+    assert_success
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.tunnel')" "ovpnc2"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.confirmed_tunnel')" "ovpnc1"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+
+    # 3. Missing svcroute rules in kernel -> confirmed_tunnel must be empty string "".
+    guard_clear_svcroute
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.tunnel')" "ovpnc2"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.confirmed_tunnel')" ""
+}

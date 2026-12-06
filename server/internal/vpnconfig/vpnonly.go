@@ -114,13 +114,33 @@ type VPNOnlyServiceSpec struct {
 // VPNOnlyRouteRuntimeStatus describes live kernel forced-routing enforcement for
 // a single service reported by `vpn-director.sh status vpn-only --json`.
 type VPNOnlyRouteRuntimeStatus struct {
-	Tunnel   string `json:"tunnel"`
-	Iface    string `json:"iface"`
-	State    string `json:"state"` // active, stopped, tunnel_down, degraded
-	RulesOK  bool   `json:"rules_ok"`
-	RouteOK  bool   `json:"route_ok"`
-	BypassOK bool   `json:"bypass_ok"`
-	Error    string `json:"error"`
+	Tunnel          string `json:"tunnel"`
+	ConfirmedTunnel string `json:"confirmed_tunnel,omitempty"`
+	Iface           string `json:"iface"`
+	State           string `json:"state"` // active, stopped, tunnel_down, degraded
+	RulesOK         bool   `json:"rules_ok"`
+	RouteOK         bool   `json:"route_ok"`
+	BypassOK        bool   `json:"bypass_ok"`
+	Error           string `json:"error"`
+}
+
+// RestorableTunnel returns the forced tunnel confirmed by live kernel svcroute
+// rules (and syntactically valid), or "" when no tunnel is confirmed in kernel
+// rules. Separates requested state (Tunnel) from kernel-enforced state
+// (ConfirmedTunnel) so failed tunnel switches never restore an unconfirmed
+// target. Falls back to Tunnel only when ConfirmedTunnel is absent and RulesOK
+// is true (for compatibility with older status output lacking confirmed_tunnel).
+func (r VPNOnlyRouteRuntimeStatus) RestorableTunnel() string {
+	if r.ConfirmedTunnel != "" {
+		if ValidateVPNOnlyTunnel(r.ConfirmedTunnel) == nil {
+			return r.ConfirmedTunnel
+		}
+		return ""
+	}
+	if r.RulesOK && ValidateVPNOnlyTunnel(r.Tunnel) == nil {
+		return r.Tunnel
+	}
+	return ""
 }
 
 // VPNOnlyRuntimeStatus is the live kernel enforcement document printed by
@@ -403,15 +423,16 @@ func SetVPNOnlyService(cfg *VPNDirectorConfig, id string, enabled bool) error {
 // VPNOnlyServiceView is the reconciled config-vs-runtime view for one
 // cataloged VPN-only service, shared by the Web UI API and Telegram bot.
 type VPNOnlyServiceView struct {
-	Mode          string
-	Tunnel        string
-	Configured    bool
-	Active        bool
-	RuntimeMode   string
-	RuntimeTunnel string
-	RouteState    string
-	RouteIface    string
-	RouteError    string
+	Mode            string
+	Tunnel          string
+	Configured      bool
+	Active          bool
+	RuntimeMode     string
+	RuntimeTunnel   string
+	ConfirmedTunnel string
+	RouteState      string
+	RouteIface      string
+	RouteError      string
 }
 
 // ReconcileVPNOnlyService reconciles configured VPN-only policy against live
@@ -442,6 +463,7 @@ func ReconcileVPNOnlyService(cfg *VPNDirectorConfig, spec VPNOnlyServiceSpec, st
 	case hasRtRoute:
 		view.RuntimeMode = VPNOnlyModeTunnel
 		view.RuntimeTunnel = rtRoute.Tunnel
+		view.ConfirmedTunnel = rtRoute.RestorableTunnel()
 		view.RouteState = rtRoute.State
 		view.RouteIface = rtRoute.Iface
 		view.RouteError = rtRoute.Error
@@ -467,7 +489,14 @@ func ReconcileVPNOnlyService(cfg *VPNDirectorConfig, spec VPNOnlyServiceSpec, st
 	case VPNOnlyModeBlock:
 		if view.RuntimeMode == VPNOnlyModeTunnel {
 			view.RouteState = "degraded"
-			view.RouteError = fmt.Sprintf("config specifies block-only, but kernel still enforces tunnel %q", view.RuntimeTunnel)
+			switch {
+			case view.ConfirmedTunnel != "" && view.ConfirmedTunnel != view.RuntimeTunnel:
+				view.RouteError = fmt.Sprintf("config specifies block-only, but kernel still enforces tunnel %q (pending switch to %q)", view.ConfirmedTunnel, view.RuntimeTunnel)
+			case view.ConfirmedTunnel != "":
+				view.RouteError = fmt.Sprintf("config specifies block-only, but kernel still enforces tunnel %q", view.ConfirmedTunnel)
+			default:
+				view.RouteError = fmt.Sprintf("config specifies block-only, but kernel still enforces tunnel %q (unconfirmed)", view.RuntimeTunnel)
+			}
 		}
 	}
 

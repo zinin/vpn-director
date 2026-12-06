@@ -4112,3 +4112,25 @@ EOF
     run iptables -t mangle -S XRAY_TPROXY
     assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
 }
+
+@test "vpn-director: apply vpn-only installs Rule 4b in PREROUTING-hooked Xray chain even after advanced.xray.chain changed in config" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}} | .advanced.xray.chain = "XRAY_CUSTOM"'
+
+    # Legacy chain XRAY_TPROXY is still wired in mangle PREROUTING without Rule 4b;
+    # new chain XRAY_CUSTOM has not been applied yet.
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -I PREROUTING 1 -i br0 -j XRAY_TPROXY
+
+    run_cli apply vpn-only
+    assert_success
+
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+
+    run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
+    assert_success
+    echo "$output" | jq -e '.routes.anthropic.bypass_ok == true' >/dev/null
+}

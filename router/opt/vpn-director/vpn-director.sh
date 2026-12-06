@@ -362,43 +362,30 @@ _ensure_xray_forced_bypass_in_chain() {
     return 0
 }
 
-# _ensure_xray_forced_bypass_rule - ensure every active live mangle Xray chain (XRAY_TPROXY and/or
-# PREROUTING-referenced XRAY_TPROXY_NEW after an interrupted swap_fw_chain rename) has Rule 4b
-# (-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN) right after TPROXY_BYPASS, without
-# calling tproxy_apply or resolve_ip (zero DNS). Sets _XRAY_FORCED_BYPASS_MODIFIED=1 if any chain
-# changed and _XRAY_FORCED_BYPASS_MAIN_MODIFIED=1 if the primary chain changed.
+# _ensure_xray_forced_bypass_rule - ensure every active live mangle Xray chain (XRAY_CHAIN,
+# PREROUTING-referenced XRAY_CHAIN_NEW after an interrupted swap_fw_chain rename, and any other
+# PREROUTING-referenced chain carrying -j TPROXY such as a prior chain after advanced.xray.chain
+# changed in config) has Rule 4b (-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN) right after
+# TPROXY_BYPASS, without calling tproxy_apply or resolve_ip (zero DNS). Sets
+# _XRAY_FORCED_BYPASS_MODIFIED=1 if any chain changed and _XRAY_FORCED_BYPASS_MAIN_MODIFIED=1 if the
+# primary chain changed.
 _ensure_xray_forced_bypass_rule() {
     local chain="${XRAY_CHAIN:-XRAY_TPROXY}"
-    local shadow="${chain}_NEW"
     local bypass_set="${XRAY_BYPASS_IPSET:-TPROXY_BYPASS}"
     local forced_set="${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
-    local prerouting="" has_main=0 has_shadow=0 rc=0 target
+    local targets_raw="" rc=0 target
 
     _XRAY_FORCED_BYPASS_MODIFIED=0
     _XRAY_FORCED_BYPASS_MAIN_MODIFIED=0
-    [[ -n $chain ]] || return 0
 
-    if fw_chain_exists mangle "$chain"; then
-        has_main=1
-    fi
-    if prerouting="$(iptables -t mangle -S PREROUTING 2>/dev/null)"; then
-        if [[ $prerouting$'\n' == *" -j ${chain}"$'\n'* ]]; then
-            has_main=1
-        fi
-        if [[ $prerouting$'\n' == *" -j ${shadow}"$'\n'* ]]; then
-            has_shadow=1
-        fi
-    elif fw_chain_exists mangle "$shadow"; then
-        log -l ERROR "Cannot inspect mangle PREROUTING while $shadow exists"
+    if ! targets_raw="$(_vpnonly_live_xray_chains "$chain")"; then
+        log -l ERROR "Cannot inspect mangle PREROUTING to locate active Xray chains"
         return 1
     fi
+    [[ -n $targets_raw ]] || return 0
 
-    local -a targets=()
-    (( has_main == 1 )) && targets+=("$chain")
-    (( has_shadow == 1 )) && targets+=("$shadow")
-    (( ${#targets[@]} > 0 )) || return 0
-
-    for target in "${targets[@]}"; do
+    while IFS= read -r target; do
+        [[ -n $target ]] || continue
         if _ensure_xray_forced_bypass_in_chain "$target" "$bypass_set" "$forced_set"; then
             if (( _XRAY_CHAIN_MODIFIED == 1 )); then
                 _XRAY_FORCED_BYPASS_MODIFIED=1
@@ -407,7 +394,7 @@ _ensure_xray_forced_bypass_rule() {
         else
             rc=1
         fi
-    done
+    done <<< "$targets_raw"
     return "$rc"
 }
 

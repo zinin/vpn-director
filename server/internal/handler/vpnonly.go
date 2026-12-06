@@ -415,7 +415,8 @@ func (h *VPNOnlyHandler) handleRestoreTunnel(chatID int64, msgID int, spec vpnco
 	}
 
 	rt, ok := findRuntimeRoute(status.Routes, spec.ID)
-	if !ok || vpnconfig.ValidateVPNOnlyTunnel(rt.Tunnel) != nil {
+	confirmed := rt.RestorableTunnel()
+	if !ok || confirmed == "" {
 		cfg, err := h.deps.Config.LoadVPNConfig()
 		if err != nil {
 			h.deps.Sender.EditMessage(chatID, msgID, telegram.EscapeMarkdownV2(fmt.Sprintf("Config load error: %v", err)), noButtons())
@@ -425,18 +426,18 @@ func (h *VPNOnlyHandler) handleRestoreTunnel(chatID int64, msgID int, spec vpnco
 		h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 		return
 	}
-	if vpnOnlyRestoreToken(rt.Tunnel) != expectedToken {
+	if vpnOnlyRestoreToken(confirmed) != expectedToken {
 		cfg, err := h.deps.Config.LoadVPNConfig()
 		if err != nil {
 			h.deps.Sender.EditMessage(chatID, msgID, telegram.EscapeMarkdownV2(fmt.Sprintf("Config load error: %v", err)), noButtons())
 			return
 		}
-		text, kb := h.buildView(cfg, false, fmt.Sprintf("Active forced tunnel changed to %s; please choose again.", rt.Tunnel))
+		text, kb := h.buildView(cfg, false, fmt.Sprintf("Active forced tunnel changed to %s; please choose again.", confirmed))
 		h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 		return
 	}
 
-	h.applyPolicyAndEdit(chatID, msgID, spec.ID, vpnconfig.VPNOnlyModeTunnel, rt.Tunnel, true)
+	h.applyPolicyAndEdit(chatID, msgID, spec.ID, vpnconfig.VPNOnlyModeTunnel, confirmed, true)
 }
 
 func (h *VPNOnlyHandler) setPolicy(serviceID, mode, tunnel string) (*vpnconfig.VPNDirectorConfig, error, error) {
@@ -524,10 +525,10 @@ func (h *VPNOnlyHandler) buildView(cfg *vpnconfig.VPNDirectorConfig, reconnectHi
 		kb.Button("⚙️ "+spec.Name, fmt.Sprintf("vpnonly:cfg:%s", spec.ID))
 		if runtimeKnown && view.Mode == vpnconfig.VPNOnlyModeBlock && view.RuntimeMode == vpnconfig.VPNOnlyModeTunnel {
 			kb.Row()
-			if vpnconfig.ValidateVPNOnlyTunnel(view.RuntimeTunnel) == nil {
-				restoreData := fmt.Sprintf("vpnonly:restore:%s:%s", spec.ID, vpnOnlyRestoreToken(view.RuntimeTunnel))
+			if view.ConfirmedTunnel != "" && vpnconfig.ValidateVPNOnlyTunnel(view.ConfirmedTunnel) == nil {
+				restoreData := fmt.Sprintf("vpnonly:restore:%s:%s", spec.ID, vpnOnlyRestoreToken(view.ConfirmedTunnel))
 				if len(restoreData) <= telegramCallbackLimit {
-					kb.Button("🔁 Restore via "+view.RuntimeTunnel, restoreData)
+					kb.Button("🔁 Restore via "+view.ConfirmedTunnel, restoreData)
 				}
 			}
 			kb.Button("🛡 Switch to block", fmt.Sprintf("vpnonly:block:%s", spec.ID))

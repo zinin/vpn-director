@@ -441,23 +441,80 @@ _guard_svcroute_lines_write() {
     return 0
 }
 
+# _guard_svcroute_del_ambiguous <pref> <rules> <norm> <target_line_num> - returns 0 (and prints the
+# blocking earlier normalized rule) when Linux `ip rule del pref <pref> <norm>` would match an
+# earlier non-identical rule at <pref> (e.g. a narrower foreign rule with the same `to <dst>` and
+# action plus extra selectors like `from <src>`, `iif`, `oif`, or `fwmark`), since `from all` in
+# `ip rule del` leaves src_len=0 and matches any earlier rule sharing dst and action.
+# Returns 1 when deleting the rule at <target_line_num> is unambiguous.
+_guard_svcroute_del_ambiguous() {
+    local pref="$1" rules="$2" norm="$3" target_ln="$4"
+    local -a nw=() rw=()
+    local want_dst want_act want_tbl="" rline rnorm ln=0 j has_dst has_act
+
+    read -ra nw <<< "$norm"
+    (( ${#nw[@]} >= 5 )) || return 1
+    want_dst="${nw[3]}"
+    want_act="${nw[4]}"
+    [[ $want_act == lookup ]] && want_tbl="${nw[5]:-}"
+
+    while IFS= read -r rline; do
+        ln=$((ln + 1))
+        (( ln < target_ln )) || break
+        [[ $rline == "${pref}:"* ]] || continue
+        _guard_norm rnorm "${rline#*:}"
+        [[ $rnorm != "$norm" ]] || continue
+        [[ $rnorm != "not "* ]] || continue
+        read -ra rw <<< "$rnorm"
+        has_dst=0
+        has_act=0
+        for (( j = 0; j < ${#rw[@]}; j++ )); do
+            if (( j + 1 < ${#rw[@]} )) && [[ ${rw[j]} == "to" && ${rw[j + 1]} == "$want_dst" ]]; then
+                has_dst=1
+            fi
+            if [[ $want_act == "lookup" ]]; then
+                if (( j + 1 < ${#rw[@]} )) && [[ ${rw[j]} == "lookup" && ${rw[j + 1]} == "$want_tbl" ]]; then
+                    has_act=1
+                fi
+            elif [[ ${rw[j]} == "$want_act" ]]; then
+                has_act=1
+            fi
+        done
+        if (( has_dst == 1 && has_act == 1 )); then
+            printf '%s\n' "$rnorm"
+            return 0
+        fi
+    done <<< "$rules"
+    return 1
+}
+
 # _guard_svcroute_clear_owned <pref> <rules> <owned_lines> - delete only svcroute rules at <pref>
-# whose exact "<pref>: <norm>" entry appears in <owned_lines>. Never deletes foreign rules sharing
-# <pref>. Sets _GUARD_PREF_CLEAR_FAILED=1 if any delete fails and appends failed "<pref>: <norm>"
-# lines to _GUARD_SVCROUTE_FAILED_LINES.
+# whose exact "<pref>: <norm>" entry appears in <owned_lines>, refusing any ambiguous delete that
+# would match an earlier narrower foreign rule at <pref>. Never deletes foreign rules sharing
+# <pref>. Sets _GUARD_PREF_CLEAR_FAILED=1 if any delete fails or is refused as ambiguous and
+# appends failed "<pref>: <norm>" lines to _GUARD_SVCROUTE_FAILED_LINES.
 _GUARD_SVCROUTE_FAILED_LINES=""
 _guard_svcroute_clear_owned() {
     local pref="$1" rules="$2" owned_lines="$3"
-    local line norm entry
+    local line norm entry blocker ln=0
     local -a sel=()
     _GUARD_PREF_CLEAR_FAILED=0
     (( pref < 32766 )) || return 0
     while IFS= read -r line; do
+        ln=$((ln + 1))
         [[ $line == "$pref:"* ]] || continue
         _guard_is svcroute "${line#*:}" || continue
         _guard_norm norm "${line#*:}"
         entry="$pref: $norm"
         [[ $'\n'$owned_lines == *$'\n'"$entry"$'\n'* ]] || continue
+        if blocker="$(_guard_svcroute_del_ambiguous "$pref" "$rules" "$norm" "$ln")"; then
+            log -l ERROR "Guard (svcroute): refusing ambiguous ip rule del at pref $pref for '$norm' (earlier rule '$blocker' would be matched first)"
+            _GUARD_PREF_CLEAR_FAILED=1
+            if [[ $'\n'$_GUARD_SVCROUTE_FAILED_LINES != *$'\n'"$entry"$'\n'* ]]; then
+                _GUARD_SVCROUTE_FAILED_LINES+="$entry"$'\n'
+            fi
+            continue
+        fi
         read -ra sel <<< "${line#*:}"
         if ! ip rule del pref "$pref" "${sel[@]}" 2>/dev/null; then
             log -l WARN "The ip rule at pref $pref did not go: ${sel[*]}"
@@ -1501,9 +1558,10 @@ guard_sync_svcroute() {
 guard_clear_svcroute() {
     local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
     local lines_file="$gdir/svcroute.lines"
-    local line pref norm rules failed_prefs=""
+    local rec_prefs="" line pref norm rules failed_prefs=""
     local -a rec_lines=() sel=()
 
+    rec_prefs="$(_guard_record svcroute)"
     if [[ -f $lines_file && ! -L $lines_file && -O $lines_file && -s $lines_file ]]; then
         while IFS= read -r line; do
             [[ -n $line && $line == *:* ]] || continue
@@ -1516,6 +1574,28 @@ guard_clear_svcroute() {
     fi
 
     if (( ${#rec_lines[@]} == 0 )); then
+        if [[ -n $rec_prefs ]]; then
+            if ! rules=$(ip rule show 2>/dev/null); then
+                log -l ERROR "Guards (svcroute): cannot list the ip rules while svcroute.lines is missing; keeping records"
+                return 1
+            fi
+            local unverified_prefs="" p rline
+            for p in $rec_prefs; do
+                [[ $p =~ ^[1-9][0-9]{0,9}$ ]] || continue
+                (( 10#$p > GUARD_ANCHOR_PREF && 10#$p < 32766 )) || continue
+                while IFS= read -r rline; do
+                    [[ $rline == "${p}:"* ]] || continue
+                    if _guard_is svcroute "${rline#*:}"; then
+                        [[ " $unverified_prefs " == *" $p "* ]] || unverified_prefs+="${unverified_prefs:+ }$p"
+                        break
+                    fi
+                done <<< "$rules"
+            done
+            if [[ -n $unverified_prefs ]]; then
+                log -l ERROR "Guard (svcroute): svcroute.lines is missing or empty while unverified svcroute-shaped ip rules remain at recorded pref(s): $unverified_prefs; keeping metadata and refusing to confirm clear"
+                return 1
+            fi
+        fi
         _guard_record_drop svcroute
         _guard_record_drop svcroute.lines
         _guard_record_drop svcroute.tables
@@ -1527,15 +1607,28 @@ guard_clear_svcroute() {
         return 1
     fi
 
-    local failed_lines="" failed_seen=" " rule_line rule_norm matched_line
+    local failed_lines="" failed_seen=" " rule_line rule_norm matched_line blocker ln
     for matched_line in "${rec_lines[@]}"; do
         pref="${matched_line%%:*}"
         norm="${matched_line#*: }"
         (( 10#$pref > GUARD_ANCHOR_PREF && 10#$pref < 32766 )) || continue
+        ln=0
         while IFS= read -r rule_line; do
+            ln=$((ln + 1))
             [[ $rule_line == "${pref}:"* ]] || continue
             _guard_norm rule_norm "${rule_line#*:}"
             [[ $rule_norm == "$norm" ]] || continue
+            if blocker="$(_guard_svcroute_del_ambiguous "$pref" "$rules" "$norm" "$ln")"; then
+                log -l ERROR "Guard (svcroute): refusing ambiguous ip rule del at pref $pref for '$norm' (earlier rule '$blocker' would be matched first)"
+                if [[ $'\n'$failed_lines != *$'\n'"$matched_line"$'\n'* ]]; then
+                    failed_lines+="$matched_line"$'\n'
+                fi
+                if [[ $failed_seen != *" $pref "* ]]; then
+                    failed_seen+="$pref "
+                    failed_prefs+="${failed_prefs:+ }$pref"
+                fi
+                continue
+            fi
             read -ra sel <<< "${rule_line#*:}"
             if ! ip rule del pref "$pref" "${sel[@]}" 2>/dev/null; then
                 log -l WARN "The ip rule at pref $pref did not go: ${sel[*]}"

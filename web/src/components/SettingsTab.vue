@@ -201,6 +201,11 @@ function vpnOnlyShowBlockTunnelRecovery(svc: VPNOnlyServiceItem): boolean {
   return !!vpnOnly.value?.runtime_known && svc.mode === 'block' && svc.runtime_mode === 'tunnel'
 }
 
+function vpnOnlyConfirmedTunnel(svc: VPNOnlyServiceItem): string {
+  const t = svc.confirmed_tunnel ?? ''
+  return isValidTunnelTarget(t) ? t : ''
+}
+
 function vpnOnlyShowReapply(svc: VPNOnlyServiceItem): boolean {
   const data = vpnOnly.value
   if (!data || !data.runtime_known) return false
@@ -415,8 +420,9 @@ async function reapplyVPNOnlyService(svc: VPNOnlyServiceItem) {
 }
 
 async function restoreVPNOnlyTunnel(svc: VPNOnlyServiceItem) {
-  if (!isValidTunnelTarget(svc.runtime_tunnel)) return
-  await applyVPNOnlyPolicy(svc.id, 'tunnel', svc.runtime_tunnel, 'restore')
+  const target = vpnOnlyConfirmedTunnel(svc)
+  if (!target) return
+  await applyVPNOnlyPolicy(svc.id, 'tunnel', target, 'restore')
 }
 
 async function switchVPNOnlyToBlock(svc: VPNOnlyServiceItem) {
@@ -754,12 +760,12 @@ onUnmounted(() => {
             {{ vpnOnlyBusy === `${svc.id}:reapply` ? '...' : 'Re-apply' }}
           </button>
           <button
-            v-if="vpnOnlyShowBlockTunnelRecovery(svc) && isValidTunnelTarget(svc.runtime_tunnel)"
+            v-if="vpnOnlyShowBlockTunnelRecovery(svc) && vpnOnlyConfirmedTunnel(svc)"
             class="btn btn-yellow vpnonly-action-btn"
             :disabled="!!vpnOnlyBusy"
             @click="restoreVPNOnlyTunnel(svc)"
           >
-            {{ vpnOnlyBusy === `${svc.id}:restore` ? '...' : `Restore via ${svc.runtime_tunnel}` }}
+            {{ vpnOnlyBusy === `${svc.id}:restore` ? '...' : `Restore via ${vpnOnlyConfirmedTunnel(svc)}` }}
           </button>
           <button
             v-if="vpnOnlyShowBlockTunnelRecovery(svc)"

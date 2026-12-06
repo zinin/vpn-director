@@ -24,9 +24,10 @@ type vpnOnlyServiceItem struct {
 	Active        bool     `json:"active"`
 	Mode          string   `json:"mode"`
 	Tunnel        string   `json:"tunnel"`
-	RuntimeMode   string   `json:"runtime_mode"`
-	RuntimeTunnel string   `json:"runtime_tunnel"`
-	RouteState    string   `json:"route_state"`
+	RuntimeMode     string   `json:"runtime_mode"`
+	RuntimeTunnel   string   `json:"runtime_tunnel"`
+	ConfirmedTunnel string   `json:"confirmed_tunnel"`
+	RouteState      string   `json:"route_state"`
 	RouteIface    string   `json:"route_iface"`
 	RouteError    string   `json:"route_error"`
 }
@@ -132,9 +133,10 @@ func handleGetVPNOnly(deps *Deps) http.HandlerFunc {
 				Active:        view.Active,
 				Mode:          view.Mode,
 				Tunnel:        view.Tunnel,
-				RuntimeMode:   view.RuntimeMode,
-				RuntimeTunnel: view.RuntimeTunnel,
-				RouteState:    view.RouteState,
+				RuntimeMode:     view.RuntimeMode,
+				RuntimeTunnel:   view.RuntimeTunnel,
+				ConfirmedTunnel: view.ConfirmedTunnel,
+				RouteState:      view.RouteState,
 				RouteIface:    view.RouteIface,
 				RouteError:    view.RouteError,
 			})
@@ -353,17 +355,18 @@ func handleRestoreVPNOnly(deps *Deps) http.HandlerFunc {
 		}
 
 		rt, found := findRuntimeVPNOnlyRoute(status.Routes, spec.ID)
-		if !found || vpnconfig.ValidateVPNOnlyTunnel(rt.Tunnel) != nil {
-			jsonError(w, http.StatusConflict, "no valid active forced tunnel to restore")
+		confirmed := rt.RestorableTunnel()
+		if !found || confirmed == "" {
+			jsonError(w, http.StatusConflict, "no confirmed active forced tunnel to restore")
 			return
 		}
-		if reqTunnel != "" && rt.Tunnel != reqTunnel {
-			jsonError(w, http.StatusConflict, fmt.Sprintf("active forced tunnel changed to %q; refresh and try again", rt.Tunnel))
+		if reqTunnel != "" && confirmed != reqTunnel {
+			jsonError(w, http.StatusConflict, fmt.Sprintf("confirmed forced tunnel changed to %q; refresh and try again", confirmed))
 			return
 		}
 
 		writeSaveApplyResult(w, updateAndApplyWith(deps, deps.VPN.ApplyVPNOnly, func(cfg *vpnconfig.VPNDirectorConfig) error {
-			if err := vpnconfig.SetVPNOnlyPolicy(cfg, spec.ID, vpnconfig.VPNOnlyModeTunnel, rt.Tunnel); err != nil {
+			if err := vpnconfig.SetVPNOnlyPolicy(cfg, spec.ID, vpnconfig.VPNOnlyModeTunnel, confirmed); err != nil {
 				if errors.Is(err, vpnconfig.ErrUnknownVPNOnlyService) ||
 					errors.Is(err, vpnconfig.ErrInvalidVPNOnlyMode) ||
 					errors.Is(err, vpnconfig.ErrInvalidVPNOnlyTunnel) {

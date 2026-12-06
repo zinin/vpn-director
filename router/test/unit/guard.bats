@@ -2374,3 +2374,62 @@ EOF
     [ ! -e "$GUARD_STATE_DIR/svcroute" ]
     [ ! -e "$GUARD_STATE_DIR/svcroute.lines" ]
 }
+
+@test "guard_sync_svcroute and guard_clear_svcroute: refuse ambiguous ip rule del when earlier narrower rule shares dst and action" {
+    load_guard
+
+    # Pre-place a narrower foreign rule at 16382 with same dst+action but narrower src (from 192.168.1.50).
+    # It is NOT svcroute-shaped, so guard_sync_svcroute installs our broader rule after it at 16382.
+    ip rule add pref 16382 from 192.168.1.50 to 153.61.0.0/16 lookup 2000
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    assert_success
+
+    # 1. Switching to table 2001 installs on 16383 and tries to clear 16382 via _guard_svcroute_clear_owned:
+    #    deleting "from all to 153.61.0.0/16 lookup 2000" at 16382 would match the earlier narrower rule in Linux!
+    : > /tmp/bats_ip_calls.log
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2001\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    assert_output --partial "ambiguous"
+    refute grep -qE '^ip rule del pref 16382 from all to 153\.61\.0\.0/16 lookup 2000$' /tmp/bats_ip_calls.log
+    run ip rule show
+    assert_line $'16382:\tfrom 192.168.1.50 to 153.61.0.0/16 lookup 2000'
+
+    # 2. guard_clear_svcroute must also refuse ambiguous delete on 16382, preserve foreign rule and records, and return 1.
+    : > /tmp/bats_ip_calls.log
+    run guard_clear_svcroute
+    assert_failure 1
+    assert_output --partial "ambiguous"
+    refute grep -qE '^ip rule del pref 16382 from all to 153\.61\.0\.0/16 lookup 2000$' /tmp/bats_ip_calls.log
+    run ip rule show
+    assert_line $'16382:\tfrom 192.168.1.50 to 153.61.0.0/16 lookup 2000'
+    [ -f "$GUARD_STATE_DIR/svcroute" ]
+    [ -f "$GUARD_STATE_DIR/svcroute.lines" ]
+}
+
+@test "guard_clear_svcroute: refuses clean clear and keeps metadata when svcroute.lines is lost while recorded prefs still hold rules" {
+    load_guard
+
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    assert_success
+    printf 'anthropic ovpnc1 2000\n' > "$GUARD_STATE_DIR/svcroute.tables"
+
+    # Simulate loss/truncation of svcroute.lines while svcroute pref record and kernel rules remain.
+    rm -f "$GUARD_STATE_DIR/svcroute.lines"
+
+    : > /tmp/bats_ip_calls.log
+    run guard_clear_svcroute
+    assert_failure 1
+    refute grep -qE '^ip rule del ' /tmp/bats_ip_calls.log
+    [ -f "$GUARD_STATE_DIR/svcroute" ]
+    [ -f "$GUARD_STATE_DIR/svcroute.tables" ]
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+
+    # Once rules are actually absent on recorded prefs, guard_clear_svcroute cleans up orphaned metadata and succeeds.
+    ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2000
+    ip rule del pref 16382 from all to 153.61.0.0/16 prohibit
+    run guard_clear_svcroute
+    assert_success
+    [ ! -e "$GUARD_STATE_DIR/svcroute" ]
+    [ ! -e "$GUARD_STATE_DIR/svcroute.tables" ]
+}

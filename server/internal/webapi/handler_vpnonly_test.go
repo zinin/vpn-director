@@ -1725,6 +1725,35 @@ func TestHandleRestoreVPNOnly(t *testing.T) {
 		}
 	})
 
+	t.Run("restores kernel-confirmed tunnel A rather than requested B after failed switch A to B", func(t *testing.T) {
+		mc := &mockConfig{
+			cfg: &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+			},
+		}
+		vpn := &mockVPN{
+			vpnOnlyStatus: vpnconfig.VPNOnlyRuntimeStatus{
+				Active:   true,
+				Layer1OK: true,
+				Services: []string{"anthropic"},
+				Routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "ovpnc1", State: "degraded", RulesOK: false},
+				},
+			},
+		}
+		deps := newTestDeps(t)
+		deps.Config = mc
+		deps.VPN = vpn
+
+		rec := doRestore(t, deps, `{"service":"anthropic","tunnel":"ovpnc1"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/vpn-only/restore for confirmed ovpnc1 got %d: %s", rec.Code, rec.Body.String())
+		}
+		if got := mc.savedCfg.VPNOnly.Routes["anthropic"]; got != "ovpnc1" {
+			t.Errorf("saved routes[anthropic] = %q, want %q", got, "ovpnc1")
+		}
+	})
+
 	t.Run("returns 503 when live runtime status is unavailable", func(t *testing.T) {
 		mc := &mockConfig{
 			cfg: &vpnconfig.VPNDirectorConfig{
@@ -1759,7 +1788,7 @@ func TestHandleRestoreVPNOnly(t *testing.T) {
 			{
 				name: "runtime tunnel changed",
 				routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
-					"anthropic": {Tunnel: "wgc1", State: "active"},
+					"anthropic": {Tunnel: "wgc1", ConfirmedTunnel: "wgc1", State: "active", RulesOK: true},
 				},
 				body: `{"service":"anthropic","tunnel":"ovpnc1"}`,
 			},
@@ -1769,6 +1798,20 @@ func TestHandleRestoreVPNOnly(t *testing.T) {
 					"anthropic": {Tunnel: "xray", State: "degraded"},
 				},
 				body: `{"service":"anthropic"}`,
+			},
+			{
+				name: "unconfirmed requested tunnel after failed switch A to B rejects B",
+				routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "ovpnc1", State: "degraded", RulesOK: false},
+				},
+				body: `{"service":"anthropic","tunnel":"ovpnc2"}`,
+			},
+			{
+				name: "unconfirmed runtime tunnel with empty confirmed_tunnel and rules_ok=false rejected",
+				routes: map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{
+					"anthropic": {Tunnel: "ovpnc2", ConfirmedTunnel: "", State: "degraded", RulesOK: false},
+				},
+				body: `{"service":"anthropic","tunnel":"ovpnc2"}`,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
