@@ -215,7 +215,7 @@ func (b *Bot) RegisterCommands() error {
 		{Command: "configure", Description: "Configuration wizard"},
 		{Command: "exclude", Description: "Manage excluded IPs"},
 		{Command: "clients", Description: "Manage VPN clients"},
-		{Command: "vpnonly", Description: "Block direct WAN to VPN-only services"},
+		{Command: "vpnonly", Description: "Manage VPN-only policies (block direct WAN or force via tunnel)"},
 		{Command: "restart", Description: "Restart VPN Director"},
 		{Command: "stop", Description: "Stop VPN Director"},
 		{Command: "logs", Description: "Recent logs"},

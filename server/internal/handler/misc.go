@@ -35,7 +35,7 @@ Commands:
 /subs \- subscriptions: refresh, rename, delete
 /import \[url\] \[name\] \- add a subscription; alone: refresh them all
 /configure \- configuration
-/vpnonly \- block direct WAN to VPN\-only services
+/vpnonly \- manage VPN\-only policies \(block direct WAN or force via tunnel\)
 /restart \- restart VPN Director
 /stop \- stop VPN Director
 /logs \- recent logs

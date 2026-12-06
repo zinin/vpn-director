@@ -299,15 +299,25 @@ func TestExecutor_MockCommand_VPNDirectorVPNOnlyStatusJSON(t *testing.T) {
 	if strings.Count(result.Output, "\n") != 1 {
 		t.Errorf("expected single JSON line terminated by newline, got %q", result.Output)
 	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(strings.TrimSpace(result.Output)), &raw); err != nil {
+		t.Fatalf("unmarshal raw mock output %q: %v", result.Output, err)
+	}
+	if string(raw["stopped"]) != "false" {
+		t.Errorf("raw stopped = %q, want false", raw["stopped"])
+	}
+	if string(raw["routes"]) != "{}" {
+		t.Errorf("raw routes = %q, want {}", raw["routes"])
+	}
 	var st vpnconfig.VPNOnlyRuntimeStatus
 	if err := json.Unmarshal([]byte(strings.TrimSpace(result.Output)), &st); err != nil {
 		t.Fatalf("unmarshal mock output %q: %v", result.Output, err)
 	}
-	if st.Active || st.IPv6Enabled || st.Layer1OK || st.Layer2Active || st.Layer2Routes != 0 || st.LastError != "" {
+	if st.Active || st.Stopped || st.IPv6Enabled || st.Layer1OK || st.Layer2Active || st.Layer2Routes != 0 || st.LastError != "" {
 		t.Errorf("unexpected mock status = %+v", st)
 	}
-	if st.Services == nil || len(st.Services) != 0 || st.Prefixes == nil || len(st.Prefixes) != 0 {
-		t.Errorf("expected empty non-nil Services/Prefixes, got %+v", st)
+	if st.Services == nil || len(st.Services) != 0 || st.Routes == nil || len(st.Routes) != 0 || st.Prefixes == nil || len(st.Prefixes) != 0 {
+		t.Errorf("expected empty non-nil Services/Routes/Prefixes, got %+v", st)
 	}
 
 	// Verify end-to-end decoding through VPNDirectorService.

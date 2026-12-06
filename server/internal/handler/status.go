@@ -47,26 +47,59 @@ func (h *StatusHandler) HandleStop(msg *tgbotapi.Message) {
 		return
 	}
 	reply := "⏹ VPN Director stopped"
-	if h.vpnOnlyRemainsActive() {
-		reply += "\n" + telegram.EscapeMarkdownV2("VPN-only direct block remains active; use /vpnonly to disable.")
+	if notice := h.vpnOnlyStopNotice(); notice != "" {
+		reply += "\n" + telegram.EscapeMarkdownV2(notice)
 	}
 	h.deps.Sender.Send(msg.Chat.ID, reply)
 }
 
-func (h *StatusHandler) vpnOnlyRemainsActive() bool {
+func (h *StatusHandler) vpnOnlyStopNotice() string {
+	cfgHasVPNOnly := false
 	if h.deps.Config != nil {
-		if cfg, err := h.deps.Config.LoadVPNConfig(); err == nil && cfg != nil && cfg.VPNOnly != nil && len(cfg.VPNOnly.Services) > 0 {
+		if cfg, err := h.deps.Config.LoadVPNConfig(); err == nil && cfg != nil && cfg.VPNOnly != nil {
 			for _, spec := range vpnconfig.KnownVPNOnlyServices() {
-				if vpnconfig.VPNOnlyEnabled(cfg, spec.ID) {
-					return true
+				if mode, _ := vpnconfig.VPNOnlyPolicy(cfg, spec.ID); mode != vpnconfig.VPNOnlyModeOff {
+					cfgHasVPNOnly = true
+					break
 				}
 			}
 		}
 	}
-	if h.deps.VPN != nil {
-		if st, err := h.deps.VPN.VPNOnlyStatus(); err == nil && (st.Active || st.Layer1OK || st.Layer2Active || st.Layer2Routes > 0) {
-			return true
+
+	if h.deps.VPN == nil {
+		if cfgHasVPNOnly {
+			return "VPN-only protection status could not be verified; check /vpnonly."
 		}
+		return ""
 	}
-	return false
+
+	st, err := h.deps.VPN.VPNOnlyStatus()
+	if err != nil {
+		return "VPN-only protection status could not be verified; check /vpnonly."
+	}
+
+	if len(st.Routes) > 0 {
+		allConfirmed := st.Layer1OK
+		for _, rt := range st.Routes {
+			if rt.State == "" || rt.State == "degraded" {
+				allConfirmed = false
+				break
+			}
+		}
+		if allConfirmed {
+			return "VPN-only protection remains active (forced-tunnel routing is stopped; direct WAN access remains blocked); use /vpnonly to change."
+		}
+		return "VPN-only protection is degraded (not fully confirmed); check /vpnonly."
+	}
+
+	if st.Layer1OK {
+		return "VPN-only direct block remains active; use /vpnonly to disable."
+	}
+	if st.Active || st.Layer2Active || st.Layer2Routes > 0 {
+		return "VPN-only protection is degraded (Layer 1 filter inactive); check /vpnonly."
+	}
+	if cfgHasVPNOnly {
+		return "VPN-only protection is not active in the kernel; use /vpnonly to reapply."
+	}
+	return ""
 }
