@@ -92,8 +92,9 @@ fi
 # Module state variables (initialized by _tunnel_init)
 ###################################################################################################
 
-# Valid routing tables (space-separated)
+# Valid routing tables (space-separated) and exit code of vpd_tunnels
 _tunnel_valid_tables=""
+_tunnel_vpd_rc=0
 
 # Fwmark helpers (computed from config)
 _tunnel_mark_mask_val=""
@@ -153,7 +154,8 @@ _tunnel_init() {
     # every $(vpd_*) below finds it checked.
     iftunnel_init
     local tables_list
-    tables_list="$(vpd_tunnels || true)"
+    _tunnel_vpd_rc=0
+    tables_list="$(vpd_tunnels)" || _tunnel_vpd_rc=$?
 
     # Single-line, space-separated (for matching)
     _tunnel_valid_tables="$(printf '%s\n' "$tables_list" | xargs)"
@@ -165,6 +167,21 @@ _tunnel_init() {
     _tunnel_mark_mask_hex="$(printf '0x%x' "$_tunnel_mark_mask_val")"
 
     _tunnel_initialized=1
+}
+
+# _tunnel_fw_inventory_unavailable - returns 0 iff firmware tunnel inventory is degraded or
+# unavailable (vpd_tunnels returned non-zero rc, e.g. unreadable Merlin rt_tables, OR a non-Merlin
+# platform such as KeeneticOS returned zero firmware tunnels due to silent RCI). An authoritative
+# empty Merlin rt_tables (vpd_tunnels rc 0 with 0 firmware tunnels) returns 1.
+_tunnel_fw_inventory_unavailable() {
+    (( ${_tunnel_vpd_rc:-0} != 0 )) && return 0
+    local tid
+    for tid in $_tunnel_valid_tables; do
+        if [[ $tid != main ]] && ! iftunnel_is "$tid"; then
+            return 1
+        fi
+    done
+    [[ $(platform_name 2>/dev/null || true) != "merlin" ]]
 }
 
 # -------------------------------------------------------------------------------------------------
@@ -577,70 +594,79 @@ _tunnel_collect_applied() {
         [[ -n $tunnel ]] || continue
         is_forced=0
         [[ $forced_set == *" $tunnel "* ]] && is_forced=1
-        if ! _tunnel_table_allowed "$tunnel"; then
-            reason="$(vpd_tunnel_unlisted_reason "$tunnel")" || reason=""
+        tunnel_type=$(_tunnel_json | jq -r --arg t "$tunnel" '.[$t] | type')
+        if [[ $tunnel_type != "object" ]]; then
             warnings=1
-            # A tunnel with no clients and not a forced VPN-only target gets no
-            # slot whether the platform lists it or not, so there is nothing for
-            # a later apply to retry: it does not keep the hash from being recorded.
-            clients="$(_tunnel_clients_of "$tunnel")"
-            if [[ -z $clients && $is_forced -eq 0 ]]; then
+            if [[ $is_forced -eq 0 ]]; then
+                if ! _tunnel_table_allowed "$tunnel"; then
+                    reason="$(vpd_tunnel_unlisted_reason "$tunnel")" || reason=""
+                    if [[ -n $reason ]]; then
+                        log -l WARN "Tunnel '$tunnel' is skipped: $reason"
+                    else
+                        log -l WARN "Tunnel '$tunnel' is not a tunnel this platform knows; skipping"
+                    fi
+                else
+                    log -l WARN "Tunnel '$tunnel' has invalid config (expected object, got $tunnel_type); skipping"
+                fi
+                continue
+            fi
+            # Defer clientless forced VPN-only targets to Pass 2 so client-carrying tunnels always
+            # receive slots first on tight mark fields.
+            log -l WARN "Tunnel '$tunnel' has invalid config (expected object, got $tunnel_type); allocating route-only slot for forced VPN-only route"
+            continue
+        fi
+        clients_type=$(_tunnel_json | jq -r --arg t "$tunnel" '.[$t].clients | type')
+        if [[ $clients_type != "array" ]] && [[ $clients_type != "null" ]]; then
+            warnings=1
+            if [[ $is_forced -eq 0 ]]; then
+                if ! _tunnel_table_allowed "$tunnel"; then
+                    reason="$(vpd_tunnel_unlisted_reason "$tunnel")" || reason=""
+                    if [[ -n $reason ]]; then
+                        log -l WARN "Tunnel '$tunnel' is skipped: $reason"
+                    else
+                        log -l WARN "Tunnel '$tunnel' is not a tunnel this platform knows; skipping"
+                    fi
+                else
+                    log -l WARN "Tunnel '$tunnel' has invalid clients (expected array, got $clients_type); skipping"
+                fi
+                continue
+            fi
+            log -l WARN "Tunnel '$tunnel' has invalid clients (expected array, got $clients_type); allocating route-only slot for forced VPN-only route"
+            continue
+        fi
+        clients="$(_tunnel_clients_of "$tunnel")"
+        if [[ -z $clients ]]; then
+            if [[ $is_forced -eq 1 ]]; then
+                # Clientless forced VPN-only tunnel: defer to Pass 2 after all client-carrying tunnels.
+                continue
+            fi
+            warnings=1
+            if ! _tunnel_table_allowed "$tunnel"; then
+                reason="$(vpd_tunnel_unlisted_reason "$tunnel")" || reason=""
                 if [[ -n $reason ]]; then
                     log -l WARN "Tunnel '$tunnel' is skipped: $reason"
                 else
                     log -l WARN "Tunnel '$tunnel' is not a tunnel this platform knows; skipping"
                 fi
-                continue
-            fi
-            # One with clients (or a forced VPN-only target) keeps a slot: their
-            # MARK rules and the slot's block rule (or prohibit-only svcroute)
-            # refuse what they would send through it. Skipped, they went unmarked -
-            # out through the WAN, every client of every tunnel at once while
-            # KeeneticOS's RCI was silent. The hash stays unrecorded, so the next
-            # apply looks again.
-            if [[ -n $clients ]]; then
-                if [[ -n $reason ]]; then
-                    log -l WARN "Tunnel '$tunnel' is not on the platform's list: $reason; its clients are refused"
-                else
-                    log -l WARN "Tunnel '$tunnel' is not a tunnel this platform knows; its clients are refused"
-                fi
-                _tunnel_not_carried_on "$tunnel" "$clients"
             else
-                if [[ -n $reason ]]; then
-                    log -l WARN "Tunnel '$tunnel' is not on the platform's list: $reason; forced VPN-only routes targeting it are refused"
-                else
-                    log -l WARN "Tunnel '$tunnel' is not a tunnel this platform knows; forced VPN-only routes targeting it are refused"
-                fi
+                log -l WARN "Tunnel '$tunnel' has no clients; skipping"
             fi
-            skipped_unknown=1
-        fi
-        tunnel_type=$(_tunnel_json | jq -r --arg t "$tunnel" '.[$t] | type')
-        if [[ $tunnel_type != "object" ]]; then
-            warnings=1
-            if [[ $is_forced -eq 0 ]]; then
-                log -l WARN "Tunnel '$tunnel' has invalid config (expected object, got $tunnel_type); skipping"
-                continue
-            fi
-            log -l WARN "Tunnel '$tunnel' has invalid config (expected object, got $tunnel_type); allocating route-only slot for forced VPN-only route"
-            clients=""
-        else
-            clients_type=$(_tunnel_json | jq -r --arg t "$tunnel" '.[$t].clients | type')
-            if [[ $clients_type != "array" ]] && [[ $clients_type != "null" ]]; then
-                warnings=1
-                if [[ $is_forced -eq 0 ]]; then
-                    log -l WARN "Tunnel '$tunnel' has invalid clients (expected array, got $clients_type); skipping"
-                    continue
-                fi
-                log -l WARN "Tunnel '$tunnel' has invalid clients (expected array, got $clients_type); allocating route-only slot for forced VPN-only route"
-                clients=""
-            else
-                clients="$(_tunnel_clients_of "$tunnel")"
-            fi
-        fi
-        if [[ -z $clients && $is_forced -eq 0 ]]; then
-            log -l WARN "Tunnel '$tunnel' has no clients; skipping"
-            warnings=1
             continue
+        fi
+        if ! _tunnel_table_allowed "$tunnel"; then
+            reason="$(vpd_tunnel_unlisted_reason "$tunnel")" || reason=""
+            warnings=1
+            # One with clients keeps a slot: their MARK rules and the slot's block rule refuse
+            # what they would send through it. Skipped, they went unmarked - out through the WAN,
+            # every client of every tunnel at once while KeeneticOS's RCI was silent. The hash
+            # stays unrecorded, so the next apply looks again.
+            if [[ -n $reason ]]; then
+                log -l WARN "Tunnel '$tunnel' is not on the platform's list: $reason; its clients are refused"
+            else
+                log -l WARN "Tunnel '$tunnel' is not a tunnel this platform knows; its clients are refused"
+            fi
+            _tunnel_not_carried_on "$tunnel" "$clients"
+            skipped_unknown=1
         fi
         seen_tunnels+="$tunnel "
         idx=$(awk -v id="$tunnel" '$2 == id { print $1; exit }' "$prev" 2>/dev/null)
@@ -1148,12 +1174,12 @@ _tunnel_svcroute_tables_write() {
     return 0
 }
 
-# _tunnel_svcroute_resolve_table <tunnel> <slots_file> <has_fw_tunnels> - print the routing table
+# _tunnel_svcroute_resolve_table <tunnel> <slots_file> <fw_inv_unavail> - print the routing table
 # for forced target <tunnel> if valid, allocated a slot, and routable via vpd_* (matching
-# vpnonly.sh's strict unlisted/Merlin policy-mode rules while keeping Keenetic RCI-silence
-# tolerance when has_fw_tunnels == 0). Returns 1 when fail-closed (prohibit-only, '-' in record).
+# vpnonly.sh's strict unlisted/Merlin policy-mode rules while keeping Keenetic RCI-silence /
+# unreadable rt_tables tolerance when fw_inv_unavail == 1). Returns 1 when fail-closed.
 _tunnel_svcroute_resolve_table() {
-    local tunnel="$1" slots="$2" has_fw_tunnels="$3" idx table
+    local tunnel="$1" slots="$2" fw_inv_unavail="$3" idx table
     _tunnel_svcroute_target_valid "$tunnel" || return 1
     [[ -f $slots ]] || return 1
     idx="$(awk -v id="$tunnel" '$2 == id { print $1; exit }' "$slots")"
@@ -1168,7 +1194,7 @@ _tunnel_svcroute_resolve_table() {
     if vpd_tunnel_unlisted_reason "$tunnel" >/dev/null 2>&1; then
         return 1
     fi
-    if (( has_fw_tunnels == 0 )) && ! _tunnel_routeless "$tunnel" "$idx"; then
+    if (( fw_inv_unavail == 1 )) && ! _tunnel_routeless "$tunnel" "$idx"; then
         table="$(vpd_tunnel_table "$tunnel" "$idx" 2>/dev/null)" || return 1
         [[ -n $table && $table != main ]] || return 1
         printf '%s\n' "$table"
@@ -1256,13 +1282,8 @@ _tunnel_svcroute_sync() {
         return 0
     fi
 
-    local has_fw_tunnels=0 tid
-    for tid in $_tunnel_valid_tables; do
-        if [[ $tid != main ]] && ! iftunnel_is "$tid"; then
-            has_fw_tunnels=1
-            break
-        fi
-    done
+    local fw_inv_unavail=0
+    _tunnel_fw_inventory_unavailable && fw_inv_unavail=1
 
     local -a svc_order=() svc_tuns=() svc_tbls=() svc_capped=()
     local svc tun cidr table table_resolved cnorm
@@ -1283,7 +1304,7 @@ _tunnel_svcroute_sync() {
         done
         if (( found < 0 )); then
             table="-"
-            if table_resolved="$(_tunnel_svcroute_resolve_table "$tun" "$slots" "$has_fw_tunnels")"; then
+            if table_resolved="$(_tunnel_svcroute_resolve_table "$tun" "$slots" "$fw_inv_unavail")"; then
                 table="$table_resolved"
             fi
             found=${#svc_order[@]}
@@ -1572,13 +1593,8 @@ _tunnel_slot_release() {
 # fails is a WARN.
 _tunnel_routes_write() {
     local idx tunnel iface table lines="" new="$TUN_DIR_ROUTES.new"
-    local has_fw_tunnels=0 tid
-    for tid in $_tunnel_valid_tables; do
-        if [[ $tid != main ]] && ! iftunnel_is "$tid"; then
-            has_fw_tunnels=1
-            break
-        fi
-    done
+    local fw_inv_unavail=0
+    _tunnel_fw_inventory_unavailable && fw_inv_unavail=1
     if [[ -f $TUN_DIR_TABLES ]]; then
         while read -r idx tunnel; do
             [[ -n $tunnel && $tunnel != main ]] || continue
@@ -1587,7 +1603,7 @@ _tunnel_routes_write() {
                 if vpd_tunnel_unlisted_reason "$tunnel" >/dev/null 2>&1; then
                     continue
                 fi
-                (( has_fw_tunnels == 0 )) || continue
+                (( fw_inv_unavail == 1 )) || continue
             fi
             iface=$(vpd_tunnel_iface "$tunnel" 2>/dev/null) || continue
             table=$(vpd_tunnel_table "$tunnel" "$idx" 2>/dev/null) || continue
@@ -1948,6 +1964,199 @@ tunnel_stop() {
     fi
 
     log "Tunnel Director stopped"
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# tunnel_apply_svcroute_only - sync forced VPN-only service routes and route-only slots without
+# rebuilding or touching the live TUN_DIR client chain, client guards, fuse records, or TUN_DIR_HASH
+# -------------------------------------------------------------------------------------------------
+# Called by `vpn-director.sh apply vpn-only` (and offline `ensure-routes` svcroute recovery) so
+# changing or repairing a VPN-only service policy never rebuilds the regular client TUN_DIR chain
+# (e.g. when a regular tunnel has a saved country exclude whose ipset is not yet downloaded).
+# Preserves every live client-carrying slot already in TUN_DIR_TABLES, allocates/ensures routes for
+# forced VPN-only target slots, runs make-before-break _tunnel_svcroute_sync, and releases only
+# dropped clientless route-only slots. Retries once if a forced target was slot-starved solely by
+# an outgoing route-only slot that Step 3 just freed.
+# -------------------------------------------------------------------------------------------------
+tunnel_apply_svcroute_only() {
+    TUNNEL_SVCROUTE_OK=1
+    _tunnel_init
+
+    local forced_tunnels_raw="" forced_entries_raw="" forced_resolve_err=0
+    if declare -F vpnonly_forced_entries >/dev/null 2>&1; then
+        if forced_entries_raw="$(vpnonly_forced_entries 2>/dev/null)"; then
+            if declare -F vpnonly_route_tunnels >/dev/null 2>&1; then
+                forced_tunnels_raw="$(vpnonly_route_tunnels 2>/dev/null || true)"
+            fi
+        else
+            forced_resolve_err=1
+            log -l WARN "Tunnel Director: failed to resolve forced VPN-only routes; preserving live svcroute rules and slots"
+        fi
+    fi
+
+    # Validate pref/mark layout before installing any svcroute ip rules.
+    guard_layout_check || return 1
+
+    local prev_tmp slots_tmp
+    prev_tmp="$(tmp_file)"
+    slots_tmp="$(tmp_file)"
+    if [[ -f $TUN_DIR_TABLES ]]; then
+        cp -f "$TUN_DIR_TABLES" "$prev_tmp"
+    else
+        : > "$prev_tmp"
+    fi
+
+    local tun_dir_out=""
+    if fw_chain_exists mangle "$TUN_DIR_CHAIN"; then
+        tun_dir_out="$(iptables -t mangle -S "$TUN_DIR_CHAIN" 2>/dev/null || true)"
+    fi
+
+    local used=" $(awk '{ printf "%s ", $1 }' "$prev_tmp" 2>/dev/null) "
+    local seen_tunnels=" " forced_set=" "
+    if [[ -n $forced_tunnels_raw ]]; then
+        forced_set=" ${forced_tunnels_raw//$'\n'/ } "
+    fi
+
+    # Pass 1: preserve every live client-carrying slot from TUN_DIR_TABLES on its current index
+    # (never dropping a slot marked by the live TUN_DIR chain or carrying configured clients).
+    local idx tunnel mark_hex
+    : > "$slots_tmp"
+    while read -r idx tunnel; do
+        [[ -n $tunnel && $idx =~ ^[0-9]+$ ]] || continue
+        mark_hex="$(_tunnel_mark_hex "$idx")"
+        if { [[ -n $tun_dir_out ]] && [[ $tun_dir_out == *"--set-xmark ${mark_hex}/"* || $tun_dir_out == *"--set-xmark ${mark_hex} "* ]]; } ||
+           [[ -n $(_tunnel_clients_of "$tunnel") ]]; then
+            seen_tunnels+="$tunnel "
+            printf '%s %s\n' "$idx" "$tunnel" >> "$slots_tmp"
+        fi
+    done < "$prev_tmp"
+
+    # Pass 2: allocate route-only slots for forced VPN-only target tunnels not already kept above.
+    local forced_slot_starved=0 reason=""
+    if [[ -n $forced_tunnels_raw ]]; then
+        while IFS= read -r tunnel; do
+            [[ -n $tunnel ]] || continue
+            [[ $seen_tunnels != *" $tunnel "* ]] || continue
+            seen_tunnels+="$tunnel "
+            if ! _tunnel_table_allowed "$tunnel"; then
+                reason="$(vpd_tunnel_unlisted_reason "$tunnel")" || reason=""
+                if [[ -n $reason ]]; then
+                    log -l WARN "Tunnel '$tunnel' is not on the platform's list: $reason; forced VPN-only routes targeting it are refused"
+                else
+                    log -l WARN "Tunnel '$tunnel' is not a tunnel this platform knows; forced VPN-only routes targeting it are refused"
+                fi
+            fi
+            idx=$(awk -v id="$tunnel" '$2 == id { print $1; exit }' "$prev_tmp" 2>/dev/null)
+            [[ $idx =~ ^[0-9]+$ ]] || idx=""
+            if [[ -z $idx ]]; then
+                idx=0
+                while [[ $used == *" $idx "* ]]; do
+                    idx=$((idx + 1))
+                done
+            fi
+            if [[ $((idx + 1)) -gt $_tunnel_mark_field_max ]]; then
+                log -l WARN "Too many tunnels (max $_tunnel_mark_field_max); skipping '$tunnel'"
+                forced_slot_starved=1
+                continue
+            fi
+            used+="$idx "
+            printf '%s %s\n' "$idx" "$tunnel" >> "$slots_tmp"
+        done <<< "$forced_tunnels_raw"
+    fi
+
+    # Pass 3: on vpnonly resolver failure, preserve prior route-only slots referenced by svcroute.
+    if [[ $forced_resolve_err -eq 1 && -s $prev_tmp ]]; then
+        local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
+        local st_file="$gdir/svcroute.tables"
+        local preserve_tuns=" " _r_svc r_tun _r_rest prev_idx prev_tun
+        if [[ -f $st_file && ! -L $st_file && -O $st_file && -s $st_file ]]; then
+            while read -r _r_svc r_tun _r_rest; do
+                [[ -n $r_tun && $r_tun != "-" && $r_tun != "?" ]] || continue
+                preserve_tuns+="$r_tun "
+            done < "$st_file"
+        fi
+        while read -r prev_idx prev_tun; do
+            [[ -n $prev_tun && $prev_idx =~ ^[0-9]+$ ]] || continue
+            [[ $seen_tunnels != *" $prev_tun "* ]] || continue
+            if [[ $preserve_tuns == *" $prev_tun "* ]] ||
+               { [[ $preserve_tuns == " " ]] && [[ -f $gdir/svcroute || -f $gdir/svcroute.lines ]]; }; then
+                seen_tunnels+="$prev_tun "
+                used+="$prev_idx "
+                printf '%s %s\n' "$prev_idx" "$prev_tun" >> "$slots_tmp"
+            fi
+        done < "$prev_tmp"
+    fi
+
+    # Record union of old + new slots before mutating tables so a crash still tracks every slot.
+    if [[ -s $prev_tmp || -s $slots_tmp ]]; then
+        _tunnel_tables_write "$prev_tmp" "$slots_tmp" || {
+            log -l ERROR "Tunnel Director: cannot write $TUN_DIR_TABLES"
+            TUNNEL_SVCROUTE_OK=0
+            return 1
+        }
+    fi
+
+    # Step 1 (forced slots only): ensure routing table and default route for forced target slots.
+    while read -r idx tunnel; do
+        [[ -n $tunnel ]] || continue
+        [[ $forced_set == *" $tunnel "* ]] || continue
+        if ! _tunnel_table_allowed "$tunnel" && _tunnel_routeless "$tunnel" "$idx"; then
+            _tunnel_unroute "$idx" "$tunnel"
+        elif grep -qxF "$idx $tunnel" "$prev_tmp"; then
+            if ! vpd_tunnel_route_ensure "$tunnel" "$idx" "$(_tunnel_gateway "$tunnel")"; then
+                _tunnel_route_warn "$tunnel"
+            fi
+        else
+            vpd_tunnel_table_release "$tunnel" "$idx" || true
+            if ! vpd_tunnel_route_ensure "$tunnel" "$idx" "$(_tunnel_gateway "$tunnel")"; then
+                _tunnel_route_warn "$tunnel"
+            fi
+        fi
+    done < "$slots_tmp"
+
+    # Step 1.5: make-before-break svcroute sync.
+    local svcroute_rules_synced=1
+    if ! _tunnel_svcroute_sync "$slots_tmp"; then
+        TUNNEL_SVCROUTE_OK=0
+    fi
+
+    # Step 3: release only dropped clientless route-only slots once svcroute switched cleanly.
+    local released_any=0
+    if [[ $svcroute_rules_synced -eq 1 ]]; then
+        local old_idx old_tunnel
+        while read -r old_idx old_tunnel; do
+            [[ -n $old_tunnel ]] || continue
+            grep -qxF "$old_idx $old_tunnel" "$slots_tmp" && continue
+            _tunnel_slot_release "$old_idx" "$old_tunnel"
+            released_any=1
+        done < "$prev_tmp"
+        if [[ -s $slots_tmp ]]; then
+            _tunnel_tables_write "$slots_tmp" || {
+                log -l ERROR "Tunnel Director: cannot write $TUN_DIR_TABLES"
+                TUNNEL_SVCROUTE_OK=0
+                return 1
+            }
+            iftunnel_state_write "$TUN_DIR_TABLES" ||
+                log -l WARN "Tunnel Director: cannot write $IFTUNNEL_STATE_FILE; ensure-routes does not see the interface tunnels"
+            _tunnel_routes_write
+        else
+            rm -f "$TUN_DIR_TABLES" "$IFTUNNEL_STATE_FILE" "$TUN_DIR_ROUTES"
+        fi
+    fi
+
+    if (( forced_slot_starved == 1 && released_any == 1 && ${_TUNNEL_SLOT_RETRY:-0} == 0 )); then
+        log "Tunnel Director: retrying forced VPN-only slot allocation after releasing old slot(s)"
+        _TUNNEL_SLOT_RETRY=1 tunnel_apply_svcroute_only
+        return $?
+    fi
+    if (( forced_slot_starved == 1 )); then
+        TUNNEL_SVCROUTE_OK=0
+    fi
+
+    if [[ $TUNNEL_SVCROUTE_OK -eq 1 ]]; then
+        log "Forced VPN-only service routes synced"
+    fi
     return 0
 }
 

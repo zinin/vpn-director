@@ -4065,3 +4065,78 @@ EOF
     assert_success
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
 }
+
+@test "vpnonly_apply: fails closed on Merlin when rt_tables is validly empty (0 firmware tunnels) even if wgc1 exists" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # Merlin successfully reads rt_tables with zero VPN tunnels (returns 0, prints only main).
+    platform_name() { printf 'merlin\n'; }
+    platform_tunnels() { printf 'main\n'; return 0; }
+    platform_tunnel_unlisted_reason() { return 1; }
+    platform_tunnel_iface() {
+        [[ $1 == wgc1 ]] && { printf 'wgc1\n'; return 0; }
+        return 1
+    }
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=wgc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    # wgc1 is NOT in the authoritative empty Merlin inventory -> must fail closed (empty ROUTE_IFACES, deny-only filter).
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic="
+    run iptables -t filter -S VPD_VPN_ONLY
+    refute_line --partial "-o wgc1 -j RETURN"
+    assert_line --partial "-d 153.61.0.0/16 -j REJECT"
+}
+
+@test "vpnonly_status_json and vpnonly_status: do not report active block mode when tunnel -> block filter rebuild failed after stop tunnel" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # 1. Active forced tunnel ovpnc1, then stop tunnel (clears svcroute and svcroute.tables).
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+    guard_clear_svcroute
+    printf '1\n' > "$TUN_DIR_STOPPED_FILE"
+
+    # 2. Switch tunnel -> block while _vpnonly_swap_chain fails:
+    #    live VPD_VPN_ONLY stays strict (only tun11) and VPD_VPN_ONLY_FORCED stays populated,
+    #    while vpn_only.state drops ROUTES and records LAYER1_OK=0, with no svcroute.tables.
+    VPN_ONLY_ROUTES=""
+    run eval '_vpnonly_swap_chain() { return 1; }; vpnonly_apply'
+    assert_failure 1
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    # Status MUST report layer1_ok=false / Degraded (NOT active Any VPN!).
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.layer1_ok')" "false"
+
+    run vpnonly_status
+    assert_success
+    assert_output --partial "State:    Degraded"
+
+    # Even if LAYER1_OK were 1 in state, lingering VPD_VPN_ONLY_FORCED or strict filter without
+    # broad -o allow rules must STILL keep layer1_ok=false and vpnonly_needs_repair=0.
+    sed -i 's/^LAYER1_OK=0$/LAYER1_OK=1/' "$VPN_ONLY_STATE_FILE"
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.layer1_ok')" "false"
+    run vpnonly_needs_repair
+    assert_success
+}

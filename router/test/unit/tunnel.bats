@@ -5055,6 +5055,7 @@ tun11_and_tun12_addressed() {
     # Simulate Keenetic with silent RCI: platform_tunnels lists only main,
     # vpd_tunnel_unlisted_reason fails (not Merlin out-of-policy),
     # vpd_tunnel_iface returns convention name ovpn_br0, vpd_tunnel_table returns 2000+idx.
+    platform_name() { printf 'keenetic\n'; }
     platform_tunnels() { printf 'main\n'; }
     platform_tunnel_unlisted_reason() { return 1; }
     platform_tunnel_iface() {
@@ -5154,4 +5155,53 @@ tun11_and_tun12_addressed() {
     assert_output 'anthropic ovpnc2 2000'
     run guard_list_svcroute
     assert_line --partial 'from all to 153.61.0.0/16 lookup 2000'
+}
+
+@test "tunnel_apply: prioritizes client-carrying tunnels over clientless forced VPN-only tunnels on cold start under 1-slot mask" {
+    # ovpnc1 (clients: []) appears BEFORE wgc1 (clients: [192.168.1.50]) in JSON,
+    # and vpn_only.routes points to ovpnc1 under a 1-slot mark mask.
+    load_tunnel_with_vpnonly '{"ovpnc1":{"clients":[],"exclude":[]},"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+    TUN_DIR_MARK_MASK="0x00010000"
+    TUN_DIR_MARK_SHIFT=16
+
+    tunnel_apply > /dev/null
+
+    # Client-carrying wgc1 MUST get the single slot 0; route-only ovpnc1 must not displace it.
+    run cat "$TUN_DIR_TABLES"
+    assert_output '0 wgc1'
+    run iptables -t mangle -S TUN_DIR
+    assert_line --partial '192.168.1.50'
+}
+
+@test "_tunnel_svcroute_resolve_table: rejects unlisted wgc1 on Merlin when rt_tables is validly empty (rc 0)" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=wgc1'
+    use_stateful_iptables
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    # Merlin successfully reads rt_tables with 0 VPN tunnels (rc 0, prints only main).
+    platform_name() { printf 'merlin\n'; }
+    platform_tunnels() { printf 'main\n'; return 0; }
+    platform_tunnel_unlisted_reason() { return 1; }
+    platform_tunnel_iface() {
+        [[ $1 == wgc1 ]] && { printf 'wgc1\n'; return 0; }
+        return 1
+    }
+    platform_tunnel_table() {
+        case "$1" in
+            main) printf 'main\n' ;;
+            wgc1) printf '%d\n' $((2000 + $2)) ;;
+            *) return 1 ;;
+        esac
+    }
+
+    tunnel_apply > /dev/null
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output 'anthropic wgc1 -'
+    run guard_list_svcroute
+    refute_line --partial 'lookup 2000'
+    assert_line --partial 'from all to 153.61.0.0/16 prohibit'
 }

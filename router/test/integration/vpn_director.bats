@@ -4197,6 +4197,7 @@ EOF
     run bash -c '
         script=$1
         source "$script" --source-only ensure-routes
+        _load_common
         acquire_lock() { :; }
         _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS" >&2; return 1; }
         cmd_ensure_routes
@@ -4205,4 +4206,73 @@ EOF
     refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
     run ip rule show
     assert_line --partial 'from all to 153.61.0.0/16 lookup 2001'
+}
+
+@test "vpn-director: apply vpn-only updates svcroute without rebuilding TUN_DIR when regular tunnel exclude ipset is unavailable" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": [], "routes": {}} | .tunnel_director.tunnels.wgc1 = {"clients": ["192.168.1.50"], "exclude": ["ru"]}'
+
+    ipset create -exist ru hash:net family inet
+    ipset add ru 198.51.100.0/24
+    run_cli apply
+    assert_success
+    run iptables -t mangle -S TUN_DIR
+    assert_line --partial "-m set --match-set ru dst"
+
+    # Operator saved a new country exclude "us" for wgc1 (not downloaded yet) AND enabled forced
+    # routing for anthropic via ovpnc1, then runs `apply vpn-only` while both ru/us ipsets report missing.
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}} | .tunnel_director.tunnels.wgc1 = {"clients": ["192.168.1.50"], "exclude": ["ru", "us"]}'
+    local wrap_dir="$BATS_TEST_TMPDIR/ipset_missing_country"
+    mkdir -p "$wrap_dir"
+    local real_ipset
+    real_ipset="$(command -v ipset)"
+    cat > "$wrap_dir/ipset" <<EOF
+#!/bin/bash
+if [[ \$1 == list && ( \$* == *" ru"* || \$* == *" us"* ) ]]; then
+    exit 1
+fi
+exec "$real_ipset" "\$@"
+EOF
+    chmod +x "$wrap_dir/ipset"
+
+    PATH="$wrap_dir:$PATH" run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+
+    # Live TUN_DIR must NOT have been rebuilt (ru exclusion stays intact) while svcroute is applied.
+    run iptables -t mangle -S TUN_DIR
+    assert_line --partial "-m set --match-set ru dst"
+    refute_line --partial "-m set --match-set us dst"
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+}
+
+@test "vpn-director: apply vpn-only prints failure reason on its last line when Rule 4b fails after Tunnel Director succeeds" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -I PREROUTING 1 -i br0 -j XRAY_TPROXY
+
+    local wrap_dir="$BATS_TEST_TMPDIR/ipt_wrap_lastline"
+    mkdir -p "$wrap_dir"
+    local real_ipt
+    real_ipt="$(command -v iptables)"
+    cat > "$wrap_dir/iptables" <<EOF
+#!/bin/bash
+if [[ \$* == *"XRAY_TPROXY"* && \$* == *"VPD_VPN_ONLY_FORCED"* && ( \$* == *" -I "* || \$* == *" -A "* ) ]]; then
+    exit 1
+fi
+exec "$real_ipt" "\$@"
+EOF
+    chmod +x "$wrap_dir/iptables"
+
+    PATH="$wrap_dir:$PATH" run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_failure 1
+
+    local last_line
+    last_line="$(printf '%s\n' "$output" | awk 'NF { line = $0 } END { print line }')"
+    [[ $last_line == *"ERROR"* && $last_line == *"Rule 4b"* ]]
+    [[ $last_line != *"All rules applied successfully"* ]]
 }

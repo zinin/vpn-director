@@ -727,24 +727,39 @@ cmd_apply() {
                 if [[ -n $forced_cidrs ]]; then
                     _ensure_xray_forced_bypass_rule || bypass_ok=0
                 fi
+                _routes_cron_sync
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
             else
                 if [[ -n $forced_cidrs ]]; then
                     _ensure_xray_forced_bypass_rule || bypass_ok=0
                 fi
-                # Bare command (no || or if !): preserve errexit on hard layout/config failures
-                # so fwsnap_save is skipped and the command exits 1.
-                TUN_DIR_OFFLINE_APPLY=1 tunnel_apply
-                guard_fuse_settle tunnel
+                # Update only forced VPN-only slots and svcroute rules without rebuilding the
+                # live TUN_DIR client chain (preserving client exclusions when country lists are
+                # not yet downloaded). Bare command preserves errexit on hard layout failures.
+                tunnel_apply_svcroute_only
+                _routes_cron_sync
+                if [[ ${_XRAY_FORCED_BYPASS_MAIN_MODIFIED:-0} -eq 1 &&
+                      ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+                    FWSNAP_SKIP_FILTER=1 fwsnap_save
+                fi
             fi
-            _routes_cron_sync
-            FWSNAP_SKIP_FILTER=1 fwsnap_save
 
             if [[ ${TUNNEL_SVCROUTE_OK:-1} -ne 1 || $bypass_ok -ne 1 ]]; then
+                local -a fail_parts=()
+                [[ $bypass_ok -ne 1 ]] && fail_parts+=("Xray forced-bypass rule (Rule 4b)")
+                [[ ${TUNNEL_SVCROUTE_OK:-1} -ne 1 ]] && fail_parts+=("forced service routes (svcroute)")
+                local fail_msg="" fsep="" fp
+                for fp in "${fail_parts[@]}"; do
+                    fail_msg+="${fsep}${fp}"
+                    fsep=", "
+                done
+                log -l ERROR "VPN-only apply incomplete: failed to apply ${fail_msg}"
                 return 1
             fi
         elif [[ -n $forced_cidrs ]]; then
             _ensure_xray_forced_bypass_rule || bypass_ok=0
             if [[ $bypass_ok -ne 1 ]]; then
+                log -l ERROR "VPN-only apply incomplete: failed to apply Xray forced-bypass rule (Rule 4b)"
                 return 1
             fi
             if [[ ${_XRAY_FORCED_BYPASS_MAIN_MODIFIED:-0} -eq 1 &&
@@ -882,7 +897,10 @@ cmd_apply() {
             _reconcile_vpnonly_after_routing
             _routes_cron_sync
             FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
-            [[ ${_XRAY_FORCED_BYPASS_FAILED:-0} -eq 0 ]] || return 1
+            if [[ ${_XRAY_FORCED_BYPASS_FAILED:-0} -ne 0 ]]; then
+                log -l ERROR "Apply incomplete: failed to apply Xray forced-bypass rule (Rule 4b)"
+                return 1
+            fi
             ;;
         tunnel)
             local vpnonly_relevant=0 started_marker_ok=1
@@ -912,7 +930,11 @@ cmd_apply() {
             guard_fuse_settle tunnel
             _routes_cron_sync
             FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
-            [[ $started_marker_ok -eq 1 && ${_XRAY_FORCED_BYPASS_FAILED:-0} -eq 0 ]] || return 1
+            if [[ ${_XRAY_FORCED_BYPASS_FAILED:-0} -ne 0 ]]; then
+                log -l ERROR "Apply tunnel incomplete: failed to apply Xray forced-bypass rule (Rule 4b)"
+                return 1
+            fi
+            [[ $started_marker_ok -eq 1 ]] || return 1
             ;;
         xray|tproxy)
             required_ipsets=$(tproxy_get_required_ipsets)

@@ -114,6 +114,7 @@ function shownPolicyValue(svc: VPNOnlyServiceItem): string {
 }
 
 function servicePolicyOptions(svc: VPNOnlyServiceItem): VPNOnlyPolicyOption[] {
+  const awaitingPlatform = !platformLoaded.value && !platformError.value
   const opts: VPNOnlyPolicyOption[] = [
     { value: 'off', label: 'Off' },
     { value: 'block', label: 'Block direct WAN (any VPN)' },
@@ -121,7 +122,11 @@ function servicePolicyOptions(svc: VPNOnlyServiceItem): VPNOnlyPolicyOption[] {
   for (const t of eligiblePlatformTunnels.value) {
     const desc = t.description ? ` — ${t.description}` : ''
     const down = t.connected ? '' : ' (down)'
-    opts.push({ value: `tunnel:${t.id}`, label: `Force via ${t.id}${desc}${down}` })
+    opts.push({
+      value: `tunnel:${t.id}`,
+      label: `Force via ${t.id}${desc}${down}`,
+      disabled: awaitingPlatform && !(svc.mode === 'tunnel' && svc.tunnel === t.id),
+    })
   }
 
   const ensureTunnelOption = (tunnel: string) => {
@@ -136,7 +141,11 @@ function servicePolicyOptions(svc: VPNOnlyServiceItem): VPNOnlyPolicyOption[] {
       return
     }
     const suffix = platformLoaded.value && !platformError.value ? ' (unknown)' : ''
-    opts.push({ value: val, label: `Force via ${tunnel}${suffix}` })
+    opts.push({
+      value: val,
+      label: `Force via ${tunnel}${suffix}`,
+      disabled: awaitingPlatform && !(svc.mode === 'tunnel' && svc.tunnel === tunnel),
+    })
   }
 
   for (const t of vpnOnly.value?.configured_tunnels ?? []) {
@@ -377,6 +386,10 @@ async function onPolicyChange(svc: VPNOnlyServiceItem, event: Event) {
   const { mode, tunnel } = decodePolicyValue(nextValue)
   if (mode === 'tunnel') {
     if (!tunnel || !isValidTunnelTarget(tunnel)) {
+      select.value = prevValue
+      return
+    }
+    if (!platformLoaded.value && !platformError.value) {
       select.value = prevValue
       return
     }

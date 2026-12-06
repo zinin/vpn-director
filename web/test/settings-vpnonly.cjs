@@ -1111,6 +1111,49 @@ async function test(name, fn) {
     await errPromise
   })
 
+  await test('disables selecting Force via until /api/platform finishes loading so down/unlisted confirmation is never bypassed', async () => {
+    const http = makeHTTP()
+    http.hold('/api/platform')
+    http.set('/api/vpn-only', {
+      ...anthropicOff,
+      configured_tunnels: ['ovpnc2'],
+    })
+    const page = instantiateSettings(http)
+    await page.mount()
+
+    // While /api/platform is still in flight: Off & Block are selectable, Force via ovpnc2 is disabled.
+    const optsBefore = selectOptions(findPolicySelect(page))
+    const optOff = optsBefore.find(o => o.value === 'off')
+    const optBlock = optsBefore.find(o => o.value === 'block')
+    const optOvpn2 = optsBefore.find(o => o.value === 'tunnel:ovpnc2')
+    assert.ok(optOff && !optOff.disabled)
+    assert.ok(optBlock && !optBlock.disabled)
+    assert.ok(optOvpn2 && optOvpn2.disabled, 'Force via ovpnc2 must be disabled while /api/platform is loading')
+
+    // Even a programmatic change event before /api/platform settles must NOT POST without confirmation.
+    const targetBefore = { value: 'tunnel:ovpnc2' }
+    await findPolicySelect(page).props.onChange({ target: targetBefore })
+    assert.equal(http.requests.filter(r => r.method === 'POST').length, 0)
+    assert.equal(targetBefore.value, 'off')
+
+    // Once /api/platform resolves (ovpnc2 is down), Force via ovpnc2 unlocks and prompts confirm().
+    const platReq = http.pending('/api/platform', 'GET')[0]
+    assert.ok(platReq)
+    http.answer(platReq, defaultPlatform)
+    await flush()
+
+    const optAfter = selectOptions(findPolicySelect(page)).find(o => o.value === 'tunnel:ovpnc2')
+    assert.ok(optAfter && !optAfter.disabled, 'Force via ovpnc2 must unlock after /api/platform resolves')
+
+    page.setConfirm(false)
+    const targetAfter = { value: 'tunnel:ovpnc2' }
+    await findPolicySelect(page).props.onChange({ target: targetAfter })
+    assert.equal(page.confirms.length, 1)
+    assert.match(page.confirms[0], /ovpnc2 is down/)
+    assert.equal(http.requests.filter(r => r.method === 'POST').length, 0)
+    assert.equal(targetAfter.value, 'off')
+  })
+
   console.log(`RESULT ${passes} PASS / ${failures} FAIL`)
   if (failures > 0) process.exit(1)
 })()
