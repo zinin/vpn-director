@@ -658,6 +658,7 @@ _tunnel_collect_applied() {
             log -l WARN "Too many tunnels (max $_tunnel_mark_field_max); skipping '$tunnel'"
             warnings=1
             incomplete=1
+            [[ $is_forced -eq 1 ]] && forced_slot_starved=1
             [[ -z $clients ]] || _tunnel_not_carried_on "$tunnel" "$(_tunnel_clients_of "$tunnel")"
             continue
         fi
@@ -693,6 +694,7 @@ _tunnel_collect_applied() {
                 log -l WARN "Too many tunnels (max $_tunnel_mark_field_max); skipping '$tunnel'"
                 warnings=1
                 incomplete=1
+                forced_slot_starved=1
                 continue
             fi
             used+="$idx "
@@ -1994,6 +1996,7 @@ tunnel_apply() {
     local warnings=0
     local skipped_unknown=0
     local incomplete=0
+    local forced_slot_starved=0
 
     # Resolve forced VPN-only routes once via lib/vpnonly.sh (guarded for isolated unit tests).
     # On resolver failure (rc 1), preserve existing svcroute rules and route-only slots untouched.
@@ -2446,12 +2449,14 @@ tunnel_apply() {
     # 3. Release the slots the new layout dropped - only once the new chain
     # carries every interface and svcroute rules have switched over (otherwise the
     # old chain or rolled-back live svcroute rules still route into those tables).
+    local released_any=0
     if [[ $jumps_ok -eq 1 && $svcroute_rules_synced -eq 1 ]]; then
         local old_idx old_tunnel
         while read -r old_idx old_tunnel; do
             [[ -n $old_tunnel ]] || continue
             grep -qxF "$old_idx $old_tunnel" "$slots_tmp" && continue
             _tunnel_slot_release "$old_idx" "$old_tunnel"
+            released_any=1
         done < "$prev_tmp"
         _tunnel_tables_write "$slots_tmp" || {
             log -l ERROR "Tunnel Director: cannot write $TUN_DIR_TABLES; the next apply rebuilds"
@@ -2465,6 +2470,18 @@ tunnel_apply() {
         iftunnel_state_write "$TUN_DIR_TABLES" ||
             log -l WARN "Tunnel Director: cannot write $IFTUNNEL_STATE_FILE; ensure-routes does not see the interface tunnels"
         _tunnel_routes_write
+    fi
+
+    # If a forced VPN-only tunnel could not get a slot solely because an outgoing slot still
+    # occupied the mark field during Pass 1/2, retry once now that Step 3 freed old slot(s).
+    if (( forced_slot_starved == 1 && released_any == 1 && ${_TUNNEL_SLOT_RETRY:-0} == 0 )); then
+        log "Tunnel Director: retrying forced VPN-only slot allocation after releasing old slot(s)"
+        _TUNNEL_SLOT_RETRY=1 tunnel_apply
+        return $?
+    fi
+    if (( forced_slot_starved == 1 )); then
+        TUNNEL_SVCROUTE_OK=0
+        svcroute_ok=0
     fi
 
     # 4. The hash is what makes the next apply take the up-to-date branch, so it

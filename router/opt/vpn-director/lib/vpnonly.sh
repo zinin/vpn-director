@@ -1477,14 +1477,16 @@ _vpnonly_xray_has_forced_bypass() {
 
 # _vpnonly_filter_route_ok <chain_out> <iface> <cidr>... - returns 0 iff filter VPD_VPN_ONLY
 # contains -d <cidr> -o <iface> -j RETURN followed by -d <cidr> -j REJECT|DROP before any broad
-# -o ... -j RETURN rule for every CIDR.
+# -o ... -j RETURN rule AND with no stray -d <cidr> -o <other_iface> -j RETURN rule before deny
+# for every CIDR.
 _vpnonly_filter_route_ok() {
     local chain_out="$1" iface="$2"
     shift 2
-    local cidr c_alt line idx allow_idx deny_idx broad_allow_idx
+    local cidr c_alt line idx allow_idx other_allow_idx deny_idx broad_allow_idx
     [[ -n $iface && $# -gt 0 ]] || return 1
     for cidr in "$@"; do
         allow_idx=-1
+        other_allow_idx=-1
         deny_idx=-1
         broad_allow_idx=-1
         idx=0
@@ -1497,6 +1499,9 @@ _vpnonly_filter_route_ok() {
             elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -o $iface -j RETURN" ||
                     $line == "-A $VPN_ONLY_CHAIN -d $c_alt -o $iface -j RETURN" ]]; then
                 (( allow_idx < 0 )) && allow_idx=$idx
+            elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -o "*" -j RETURN" ||
+                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -o "*" -j RETURN" ]]; then
+                (( other_allow_idx < 0 )) && other_allow_idx=$idx
             elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -j REJECT"* ||
                     $line == "-A $VPN_ONLY_CHAIN -d $cidr -j DROP" ||
                     $line == "-A $VPN_ONLY_CHAIN -d $c_alt -j REJECT"* ||
@@ -1505,6 +1510,7 @@ _vpnonly_filter_route_ok() {
             fi
         done <<< "$chain_out"
         (( allow_idx > 0 && deny_idx > allow_idx )) || return 1
+        (( other_allow_idx < 0 || other_allow_idx > deny_idx )) || return 1
         (( broad_allow_idx < 0 || broad_allow_idx > deny_idx )) || return 1
     done
     return 0
@@ -1971,6 +1977,29 @@ _vpnonly_collect_route_statuses() {
                                 fi
                             done <<< "$svcroute_lines_content"
                         fi
+                    else
+                        # Exact svcroute.lines journal is missing/empty while svcroute metadata
+                        # remains: check recorded svcroute prefs for any live svcroute-shaped rule.
+                        local rec_prefs_chk="" chk_p nline nsel
+                        if declare -F _guard_record >/dev/null 2>&1; then
+                            rec_prefs_chk="$(_guard_record svcroute 2>/dev/null || true)"
+                        fi
+                        for chk_p in $rec_prefs_chk; do
+                            [[ $chk_p =~ ^[0-9]+$ ]] || continue
+                            while IFS= read -r nline; do
+                                [[ $nline == "${chk_p}: "* ]] || continue
+                                nsel="${nline#*: }"
+                                if declare -F _guard_is >/dev/null 2>&1; then
+                                    if _guard_is svcroute "$nsel"; then
+                                        lingering_svcroute=1
+                                        break 2
+                                    fi
+                                elif [[ $nsel == "from all to "*" lookup "* || $nsel == "from all to "*" prohibit" ]]; then
+                                    lingering_svcroute=1
+                                    break 2
+                                fi
+                            done <<< "$norm_rules"
+                        done
                     fi
                 fi
                 if (( l1_ok == 1 && bypass_ok == 1 && filter_route_ok == 1 && lingering_svcroute == 0 )); then

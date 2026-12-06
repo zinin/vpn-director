@@ -4150,3 +4150,59 @@ EOF
     run iptables -t mangle -S CLASH_TPROXY
     refute_line --partial "VPD_VPN_ONLY_FORCED"
 }
+
+@test "vpn-director: apply tunnel fails when mandatory Rule 4b insertion into live Xray chain is rejected" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    # Live XRAY_TPROXY without Rule 4b.
+    iptables -t mangle -N XRAY_TPROXY
+    iptables -t mangle -A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -I PREROUTING 1 -i br0 -j XRAY_TPROXY
+
+    # Wrap iptables in PATH to reject inserting/appending Rule 4b (VPD_VPN_ONLY_FORCED) into XRAY_TPROXY.
+    local wrap_dir="$BATS_TEST_TMPDIR/ipt_wrap"
+    mkdir -p "$wrap_dir"
+    local real_ipt
+    real_ipt="$(command -v iptables)"
+    cat > "$wrap_dir/iptables" <<EOF
+#!/bin/bash
+if [[ \$* == *"XRAY_TPROXY"* && \$* == *"VPD_VPN_ONLY_FORCED"* && ( \$* == *" -I "* || \$* == *" -A "* ) ]]; then
+    exit 1
+fi
+exec "$real_ipt" "\$@"
+EOF
+    chmod +x "$wrap_dir/iptables"
+
+    PATH="$wrap_dir:$PATH" run_cli apply tunnel
+    assert_failure
+}
+
+@test "vpn-director: ensure-routes repairs drifted svcroute offline even when another tunnel's country ipset cannot be downloaded" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}} | .tunnel_director.tunnels.wgc1 = {"clients": ["192.168.1.50"], "exclude": ["ru"]}'
+
+    ipset create -exist ru hash:net family inet
+    ipset add ru 198.51.100.0/24
+    run_cli apply
+    assert_success
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+
+    # Simulate missing country ipset + failing _ensure_ipsets while one svcroute rule drifted.
+    ipset destroy ru
+    ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2001
+
+    run bash -c '
+        script=$1
+        source "$script" --source-only ensure-routes
+        acquire_lock() { :; }
+        _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS" >&2; return 1; }
+        cmd_ensure_routes
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_success
+    refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    run ip rule show
+    assert_line --partial 'from all to 153.61.0.0/16 lookup 2001'
+}

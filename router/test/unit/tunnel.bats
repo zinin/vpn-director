@@ -5124,3 +5124,34 @@ tun11_and_tun12_addressed() {
     assert_line --partial "fwmark ${wgc_mark}/"
     refute_line --partial "fwmark ${ovpn_mark}/"
 }
+
+@test "tunnel_apply: retries forced-tunnel slot allocation after releasing old slot under 1-slot mark mask" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    export BATS_IP_ADDRS_FILE="$BATS_TEST_TMPDIR/addrs"
+    printf '%s\n' "br0 192.168.1.1/24" "tun11 10.8.0.2/24" "tun12 10.8.2.2/24" > "$BATS_IP_ADDRS_FILE"
+    ovpn_mode 1 2
+    ovpn_mode 2 2
+    # 1-bit mark field -> _tunnel_mark_field_max=1 (only slot 0 exists).
+    TUN_DIR_MARK_MASK="0x00010000"
+    TUN_DIR_MARK_SHIFT=16
+
+    # 1. Initial apply: anthropic -> ovpnc1 occupies slot 0 (table 2000).
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output 'anthropic ovpnc1 2000'
+
+    # 2. Switch anthropic -> ovpnc2: old slot 0 (ovpnc1) occupies the only slot during first pass,
+    #    gets released in Step 3, and retry allocates slot 0 to ovpnc2 with lookup 2000 (NOT prohibit-only).
+    export VPN_ONLY_ROUTES='anthropic=ovpnc2'
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+    [ -f "$TUN_DIR_HASH" ]
+    run cat "$TUN_DIR_TABLES"
+    assert_output '0 ovpnc2'
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output 'anthropic ovpnc2 2000'
+    run guard_list_svcroute
+    assert_line --partial 'from all to 153.61.0.0/16 lookup 2000'
+}

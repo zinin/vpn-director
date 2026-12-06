@@ -4006,3 +4006,62 @@ EOF
     assert_success
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "active"
 }
+
+@test "vpnonly_status_json: reports degraded instead of stopped when svcroute.lines is missing while recorded prefs still hold rules" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Simulate stop tunnel after svcroute.lines was lost: marker written, svcroute pref record
+    # and live kernel svcroute rules remain on 16382, but svcroute.lines is absent.
+    rm -f "$GUARD_STATE_DIR/svcroute.lines"
+    printf '1\n' > "$TUN_DIR_STOPPED_FILE"
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+    [[ $(printf '%s' "$output" | jq -r '.routes.anthropic.error') == *"svcroute"* ]]
+}
+
+@test "_vpnonly_filter_route_ok, vpnonly_needs_repair, and vpnonly_status_json: treat extra allow rule for another iface before deny as drift" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    # Inject a stray allow rule for old iface tun12 before the REJECT rule for 153.61.0.0/16.
+    iptables -t filter -I VPD_VPN_ONLY 2 -d 153.61.0.0/16 -o tun12 -j RETURN
+
+    local chain_out
+    chain_out="$(iptables -t filter -S VPD_VPN_ONLY)"
+    run _vpnonly_filter_route_ok "$chain_out" tun11 153.61.0.0/16
+    assert_failure
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    run vpnonly_needs_repair
+    assert_success
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+}
