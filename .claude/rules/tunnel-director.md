@@ -194,7 +194,7 @@ an active VPN-only direct-WAN block (`VPN_ONLY_STATE_FILE`), or the fuse's pairs
 first (restoring `filter` from snapshot or reapplying `vpn-only` even while `stopped`), then when
 running checks tunnel interfaces that are UP with no default in their table (`vpd_routes_missing`,
 running `apply tunnel`), drifted forced-tunnel rules when `! -e $TUN_DIR_STOPPED_FILE` (`vpnonly_routes_needs_repair`,
-running `UNLESS_STOPPED=1 COMPONENT=tunnel cmd_apply`), and a blown fuse (`guard_fuse_check`, running a full apply) - under the
+running the offline `COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply`, no country-list downloads), and a blown fuse (`guard_fuse_check`, running a full apply) - under the
 lock, or in a later minute while another command holds it (no config, no jq on a quiet minute). The
 interface's own init script can
 run `vpn-director.sh --unless-stopped --wait apply tunnel` after bringing it up - in the background,

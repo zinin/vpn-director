@@ -5281,6 +5281,48 @@ tun11_and_tun12_addressed() {
     assert_line --partial 'default dev wgc1'
 }
 
+# The full apply that allocated a route-only slot on a router without clients recorded its hash.
+# Released by apply vpn-only, the last slot takes the hash with it while no TUN_DIR chain is in
+# mangle: kept, it would make the next full apply with no tunnels tear down what is already gone
+# (tunnel_stop). While a chain is there the hash stays: that apply tears the chain down anyway.
+@test "tunnel_apply_svcroute_only: releasing the last route-only slot drops TUN_DIR_HASH only while no TUN_DIR chain is in mangle" {
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+
+    tunnel_apply > /dev/null
+    run cat "$TUN_DIR_TABLES"
+    assert_output '0 ovpnc1'
+    [ -f "$TUN_DIR_HASH" ]
+
+    # 1. A TUN_DIR chain is in mangle: the hash stays.
+    iptables -t mangle -N TUN_DIR
+    VPN_ONLY_ROUTES=""
+    run tunnel_apply_svcroute_only
+    assert_success
+    [ ! -e "$TUN_DIR_TABLES" ]
+    [ -f "$TUN_DIR_HASH" ]
+
+    # 2. No chain: the hash goes with the last slot, and the next full apply has nothing to stop.
+    iptables -t mangle -X TUN_DIR
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    run tunnel_apply_svcroute_only
+    assert_success
+    run cat "$TUN_DIR_TABLES"
+    assert_output '0 ovpnc1'
+    VPN_ONLY_ROUTES=""
+    run tunnel_apply_svcroute_only
+    assert_success
+    [ ! -e "$TUN_DIR_TABLES" ]
+    [ ! -e "$TUN_DIR_HASH" ]
+
+    run tunnel_apply
+    assert_success
+    assert_output --partial "No tunnels configured"
+    refute_output --partial "Tunnel Director stopped"
+}
+
 @test "tunnel_apply: evicts previously allocated route-only VPN-only slot to give a newly added client tunnel priority on a 1-slot mask" {
     load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
     use_stateful_iptables

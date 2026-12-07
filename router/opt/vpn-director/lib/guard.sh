@@ -737,7 +737,6 @@ _guard_release_former() {
     read -ra recorded <<< "$(_guard_record "$1")"
     case "$2" in
         guard)    live=" $(guard_owner_prefs tunnel) $(guard_owner_prefs xray) " ;;
-        svcroute) live=" $(guard_svcroute_prefs 2>/dev/null || true) " ;;
         *)        live=" $(guard_direct_pref) " ;;
     esac
     for p in ${recorded[@]+"${recorded[@]}"}; do
@@ -1320,8 +1319,16 @@ guard_list() {
 # Records the active preference pair in $GUARD_STATE_DIR/svcroute and exact "<pref>: <norm>"
 # lines in $GUARD_STATE_DIR/svcroute.lines, then releases any former prefs recorded in svcroute.
 # Deliberately excluded from the Merlin fuse (_GUARD_FUSE_PARTS / guard_held).
+# Written anew at a preference (neither preference holds <lines> or a start of it), that
+# preference's owned rules go first. One that does not go would stay ahead of the new rules: then
+# nothing is added there and the other preference is not touched, svcroute.lines keeps every owned
+# line at another preference plus the lines that did not go, the preference record stays as
+# persisted, and it logs ERROR naming the preference and returns 1.
 # On partial ip rule add failure: logs ERROR, rolls back rules added in this call (in reverse
-# order) so the live preference stays intact and unshadowed, keeps records untouched, and returns 1.
+# order) so the live preference stays intact and unshadowed, and returns 1. A rollback that went
+# through puts the preference record back and records the owned lines - less those of a preference
+# written anew, whose rules the clear took away; one that did not adds the rules it left to
+# svcroute.lines.
 # An empty <lines> clears both current prefs and any former recorded prefs, and drops svcroute
 # and svcroute.lines.
 # -------------------------------------------------------------------------------------------------
@@ -1469,6 +1476,23 @@ guard_sync_svcroute() {
     if (( need_clear_t == 1 )); then
         _guard_svcroute_clear_owned "$t" "$rules" "$owned_lines"
         clear_t_fail=$_GUARD_PREF_CLEAR_FAILED
+        if (( clear_t_fail == 1 )); then
+            # A rule of ours left at t would come ahead of the new ones: add nothing there and
+            # leave o, which keeps routing. The record names what is still there: every owned
+            # rule at another preference, and the rules at t that did not go.
+            local ct_keep="" ct_line
+            while IFS= read -r ct_line; do
+                [[ -n $ct_line && ${ct_line%%:*} != "$t" ]] || continue
+                [[ $'\n'$ct_keep == *$'\n'"$ct_line"$'\n'* ]] || ct_keep+="$ct_line"$'\n'
+            done <<< "$owned_lines"
+            while IFS= read -r ct_line; do
+                [[ -n $ct_line ]] || continue
+                [[ $'\n'$ct_keep == *$'\n'"$ct_line"$'\n'* ]] || ct_keep+="$ct_line"$'\n'
+            done <<< "$_GUARD_SVCROUTE_FAILED_LINES"
+            _guard_svcroute_lines_write "$ct_keep" || true
+            log -l ERROR "Guard (svcroute) failed to clear stale ip rules at pref $t; service routes not changed"
+            return 1
+        fi
     fi
 
     for (( ; i < ${#add[@]}; i++ )); do
@@ -1528,8 +1552,18 @@ guard_sync_svcroute() {
             else
                 _guard_record_drop svcroute
             fi
-            if [[ -n $owned_lines ]]; then
-                _guard_svcroute_lines_write "$owned_lines" || true
+            # Written anew, t lost its owned rules to the clear before the adds: none is left to
+            # record there.
+            local rb_owned="$owned_lines" rb_oline
+            if (( need_clear_t == 1 )); then
+                rb_owned=""
+                while IFS= read -r rb_oline; do
+                    [[ -n $rb_oline && ${rb_oline%%:*} != "$t" ]] || continue
+                    rb_owned+="$rb_oline"$'\n'
+                done <<< "$owned_lines"
+            fi
+            if [[ -n $rb_owned ]]; then
+                _guard_svcroute_lines_write "$rb_owned" || true
             else
                 _guard_record_drop svcroute.lines
             fi

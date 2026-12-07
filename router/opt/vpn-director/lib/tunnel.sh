@@ -1989,6 +1989,7 @@ tunnel_stop() {
 # -------------------------------------------------------------------------------------------------
 # tunnel_apply_svcroute_only - sync forced VPN-only service routes and route-only slots without
 # rebuilding or touching the live TUN_DIR client chain, client guards, fuse records, or TUN_DIR_HASH
+# (but for the release of the last slot with no TUN_DIR chain in mangle, which drops the hash)
 # -------------------------------------------------------------------------------------------------
 # Called by `vpn-director.sh apply vpn-only` (and offline `ensure-routes` svcroute recovery) so
 # changing or repairing a VPN-only service policy never rebuilds the regular client TUN_DIR chain
@@ -2188,6 +2189,11 @@ tunnel_apply_svcroute_only() {
             _tunnel_routes_write
         else
             rm -f "$TUN_DIR_TABLES" "$IFTUNNEL_STATE_FILE" "$TUN_DIR_ROUTES"
+            # The hash an earlier full apply recorded named the slots just released: with no chain
+            # in mangle it would only make the next full apply with no tunnels run tunnel_stop.
+            if ! fw_chain_exists mangle "$TUN_DIR_CHAIN" && ! fw_chain_exists mangle "${TUN_DIR_CHAIN}_NEW"; then
+                rm -f "$TUN_DIR_HASH"
+            fi
         fi
     fi
 

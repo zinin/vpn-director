@@ -1309,3 +1309,64 @@ func TestVPNOnlyRouteRuntimeStatus_RestorableTunnel_ExplicitEmptyVsOmitted(t *te
 		}
 	})
 }
+
+// FindVPNOnlyRuntimeRoute folds the service id as lib/config.sh does, ASCII only, and answers with
+// the same key whatever order the map ranges in: the exact lowercase key first, else the smallest
+// ASCII-case variant in byte order. A key that equals the id only under Unicode folding - the
+// Kelvin sign K (U+212A) for k - is another key.
+func TestFindVPNOnlyRuntimeRoute(t *testing.T) {
+	cases := []struct {
+		name       string
+		routes     map[string]VPNOnlyRouteRuntimeStatus
+		id         string
+		wantTunnel string
+		wantOK     bool
+	}{
+		{
+			name: "exact lowercase key wins over its case variants",
+			routes: map[string]VPNOnlyRouteRuntimeStatus{
+				"ANTHROPIC": {Tunnel: "wgc1"},
+				"anthropic": {Tunnel: "ovpnc1"},
+				"Anthropic": {Tunnel: "ovpnc2"},
+			},
+			id:         "Anthropic",
+			wantTunnel: "ovpnc1",
+			wantOK:     true,
+		},
+		{
+			name: "smallest ASCII-case variant in byte order without the lowercase key",
+			routes: map[string]VPNOnlyRouteRuntimeStatus{
+				"anthropiC": {Tunnel: "ovpnc2"},
+				"Anthropic": {Tunnel: "ovpnc1"},
+				"ANTHROPIC": {Tunnel: "wgc1"},
+			},
+			id:         "anthropic",
+			wantTunnel: "wgc1",
+			wantOK:     true,
+		},
+		{
+			name:   "Kelvin sign equal only under Unicode folding",
+			routes: map[string]VPNOnlyRouteRuntimeStatus{"oK": {Tunnel: "ovpnc1"}},
+			id:     "ok",
+			wantOK: false,
+		},
+		{
+			name:   "no routes",
+			routes: nil,
+			id:     "anthropic",
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Map ranging order differs from call to call: ask more than once.
+			for i := 0; i < 32; i++ {
+				rt, ok := FindVPNOnlyRuntimeRoute(tc.routes, tc.id)
+				if ok != tc.wantOK || rt.Tunnel != tc.wantTunnel {
+					t.Fatalf("FindVPNOnlyRuntimeRoute(%q) = (%q, %v), want (%q, %v)", tc.id, rt.Tunnel, ok, tc.wantTunnel, tc.wantOK)
+				}
+			}
+		})
+	}
+}

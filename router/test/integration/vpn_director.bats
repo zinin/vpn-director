@@ -3367,7 +3367,7 @@ EOF
 
     run_cli ensure-routes
     assert_success
-    assert_output --partial "VPN-only forced routes drifted; applying Tunnel Director"
+    assert_output --partial "VPN-only forced routes drifted; reapplying VPN-only routes offline"
     run ip rule show
     assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
     assert_line $'16382:\tfrom all to 153.61.0.0/16 prohibit'
@@ -3764,7 +3764,7 @@ EOF
 
     run_cli ensure-routes
     assert_success
-    assert_output --partial "VPN-only forced routes drifted; applying Tunnel Director"
+    assert_output --partial "VPN-only forced routes drifted; reapplying VPN-only routes offline"
     run iptables -t mangle -S XRAY_TPROXY
     assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
     run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" status vpn-only --json
@@ -3851,6 +3851,69 @@ EOF
     run iptables -t mangle -S XRAY_TPROXY
     assert_line --partial "--set-xmark 0x400/0x400"
     assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+}
+
+# A Tunnel-Director-only router (TUN_DIR in mangle, no XRAY_TPROXY: Xray stopped). apply vpn-only
+# alone syncs only the service routes: after a pref_base change they would move to the new
+# pref_base - 2/-1 while TUN_DIR's lookup and block rules, the direct rule and the guards stayed at
+# the former base. After a direct_mark change TUN_DIR would keep setting the former bit. Both run
+# in full instead, offline, with a WARN naming Tunnel Director's rules.
+@test "vpn-director: apply vpn-only on a Tunnel-Director-only router escalates offline on guard_layout_moved and guard_direct_mark_moved" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run_cli stop xray
+    assert_success
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_failure
+    assert_equal "$(cat "$GUARD_STATE_DIR/direct")" 16894
+    run ip rule show
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2001'
+
+    # 1. pref_base moved: the direct rule's record (16894) is no longer the configured preference.
+    forced_cfg '.advanced.tunnel_director.pref_base = 20000 | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run bash -c '
+        script=$1
+        source "$script" --source-only apply vpn-only
+        _load_modules
+        acquire_lock() { :; }
+        _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS $*" >&2; return 99; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_success
+    assert_output --partial "pref_base, mark_mask or mark_shift moved the direct rule from preference 16894 to 20510 since the last apply; Tunnel Director's rules have to move with it, so this apply runs in full"
+    refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    run ip rule show
+    assert_line $'20000:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+    assert_line $'20510:\tfrom all fwmark 0x200/0x200 lookup main'
+    assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2001'
+    refute_line --regexp '^16[0-9]{3}:'
+
+    # 2. direct_mark changed on a Tunnel-Director-only router again.
+    run_cli stop xray
+    assert_success
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_failure
+    forced_cfg '.advanced.tunnel_director.pref_base = 20000 | .advanced.tunnel_director.direct_mark = "0x400" | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run bash -c '
+        script=$1
+        source "$script" --source-only apply vpn-only
+        _load_modules
+        acquire_lock() { :; }
+        _ensure_ipsets() { echo "UNEXPECTED_ENSURE_IPSETS $*" >&2; return 99; }
+        cmd_apply
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_success
+    assert_output --partial "direct_mark or a mark mask changed the direct mark from 0x200 to 0x400 since the last apply; Tunnel Director's rules have to move with it, so this apply runs in full"
+    refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    run ip rule show
+    assert_line $'20510:\tfrom all fwmark 0x400/0x400 lookup main'
+    run iptables -t mangle -S TUN_DIR
+    assert_line --partial "--set-xmark 0x400/0x400"
+    refute_line --partial "--set-xmark 0x200/0x200"
 }
 
 @test "vpn-director: ensure-routes repairs VPD_VPN_ONLY_FORCED and Rule 4b drift while TUN_DIR_STOPPED_FILE is set without starting Tunnel Director" {

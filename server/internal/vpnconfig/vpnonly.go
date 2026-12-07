@@ -282,6 +282,16 @@ func lookupCaseInsensitive[V any](m map[string]V, canonicalKey string) (V, bool)
 	return bestVal, found
 }
 
+// FindVPNOnlyRuntimeRoute finds the live route of service id in routes (the
+// "routes" of `vpn-director.sh status vpn-only --json`), folding the key ASCII
+// only as lib/config.sh does: the exact lowercase key wins, else the
+// lexicographically smallest ASCII-case variant in byte order, so every caller
+// picks the same entry whatever order the map ranges in. ReconcileVPNOnlyService
+// looks routes up the same way.
+func FindVPNOnlyRuntimeRoute(routes map[string]VPNOnlyRouteRuntimeStatus, id string) (VPNOnlyRouteRuntimeStatus, bool) {
+	return lookupCaseInsensitive(routes, id)
+}
+
 // ValidateVPNOnlyTunnel checks that tunnel is a valid forced-tunnel target ID:
 // non-empty, not case-insensitive "xray" or "main", not "." or "..", and
 // containing only ASCII [A-Za-z0-9_.-] characters.

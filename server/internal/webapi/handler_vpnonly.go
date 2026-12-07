@@ -14,21 +14,21 @@ import (
 // combining static catalog metadata, vpn-director.json state, and live kernel
 // enforcement status.
 type vpnOnlyServiceItem struct {
-	ID            string   `json:"id"`
-	Name          string   `json:"name"`
-	Description   string   `json:"description"`
-	ASN           string   `json:"asn"`
-	CIDRs         []string `json:"cidrs"`
-	Configured    bool     `json:"configured"`
-	Active        bool     `json:"active"`
-	Mode          string   `json:"mode"`
-	Tunnel        string   `json:"tunnel"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Description     string   `json:"description"`
+	ASN             string   `json:"asn"`
+	CIDRs           []string `json:"cidrs"`
+	Configured      bool     `json:"configured"`
+	Active          bool     `json:"active"`
+	Mode            string   `json:"mode"`
+	Tunnel          string   `json:"tunnel"`
 	RuntimeMode     string   `json:"runtime_mode"`
 	RuntimeTunnel   string   `json:"runtime_tunnel"`
 	ConfirmedTunnel string   `json:"confirmed_tunnel"`
 	RouteState      string   `json:"route_state"`
-	RouteIface    string   `json:"route_iface"`
-	RouteError    string   `json:"route_error"`
+	RouteIface      string   `json:"route_iface"`
+	RouteError      string   `json:"route_error"`
 }
 
 // vpnOnlyResponse is the JSON payload returned by GET /api/vpn-only.
@@ -99,21 +99,21 @@ func handleGetVPNOnly(deps *Deps) http.HandlerFunc {
 		for _, spec := range catalog {
 			view := vpnconfig.ReconcileVPNOnlyService(cfg, spec, status, resp.RuntimeKnown)
 			resp.Services = append(resp.Services, vpnOnlyServiceItem{
-				ID:            spec.ID,
-				Name:          spec.Name,
-				Description:   spec.Description,
-				ASN:           spec.ASN,
-				CIDRs:         spec.CIDRs,
-				Configured:    view.Configured,
-				Active:        view.Active,
-				Mode:          view.Mode,
-				Tunnel:        view.Tunnel,
+				ID:              spec.ID,
+				Name:            spec.Name,
+				Description:     spec.Description,
+				ASN:             spec.ASN,
+				CIDRs:           spec.CIDRs,
+				Configured:      view.Configured,
+				Active:          view.Active,
+				Mode:            view.Mode,
+				Tunnel:          view.Tunnel,
 				RuntimeMode:     view.RuntimeMode,
 				RuntimeTunnel:   view.RuntimeTunnel,
 				ConfirmedTunnel: view.ConfirmedTunnel,
 				RouteState:      view.RouteState,
-				RouteIface:    view.RouteIface,
-				RouteError:    view.RouteError,
+				RouteIface:      view.RouteIface,
+				RouteError:      view.RouteError,
 			})
 		}
 
@@ -262,18 +262,6 @@ type restoreVPNOnlyRequest struct {
 	Tunnel  string `json:"tunnel,omitempty"`
 }
 
-func findRuntimeVPNOnlyRoute(routes map[string]vpnconfig.VPNOnlyRouteRuntimeStatus, serviceID string) (vpnconfig.VPNOnlyRouteRuntimeStatus, bool) {
-	if rt, ok := routes[serviceID]; ok {
-		return rt, true
-	}
-	for k, rt := range routes {
-		if strings.EqualFold(k, serviceID) {
-			return rt, true
-		}
-	}
-	return vpnconfig.VPNOnlyRouteRuntimeStatus{}, false
-}
-
 // handleRestoreVPNOnly restores a service's live kernel forced tunnel back into
 // vpn-director.json (Case 3 recovery when a legacy daemon stripped vpn_only.routes).
 // It validates the target against a fresh VPNOnlyStatus() query on the server rather
@@ -322,7 +310,7 @@ func handleRestoreVPNOnly(deps *Deps) http.HandlerFunc {
 			return
 		}
 
-		rt, found := findRuntimeVPNOnlyRoute(status.Routes, spec.ID)
+		rt, found := vpnconfig.FindVPNOnlyRuntimeRoute(status.Routes, spec.ID)
 		confirmed := rt.RestorableTunnel()
 		if !found || confirmed == "" {
 			jsonError(w, http.StatusConflict, "no confirmed active forced tunnel to restore")

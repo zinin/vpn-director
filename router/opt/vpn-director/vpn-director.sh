@@ -709,7 +709,7 @@ cmd_apply() {
 
         if ! _tunnel_director_stopped &&
            [[ $had_forced_routes -eq 1 || -n $forced_cidrs ]]; then
-            local escalate=0 other="${XRAY_CHAIN:-}" mark_in_place=""
+            local escalate=0 other="${XRAY_CHAIN:-}" mark_in_place="" td_chain="${TUN_DIR_CHAIN:-TUN_DIR}"
             if guard_fuse_blown; then
                 log -l WARN "The firmware flushed the ip rules (the fuse's anchor at pref $GUARD_ANCHOR_PREF is gone); this apply runs in full"
                 escalate=1
@@ -718,6 +718,12 @@ cmd_apply() {
                 escalate=1
             elif [[ -n $other ]] && mark_in_place=$(guard_direct_mark_moved "$other"); then
                 log -l WARN "direct_mark or a mark mask changed the direct mark from $mark_in_place to $(guard_direct_mark_hex) since the last apply; Xray's rules have to move with it, so this apply runs in full"
+                escalate=1
+            elif guard_layout_moved "$td_chain"; then
+                log -l WARN "pref_base, mark_mask or mark_shift moved the direct rule from preference $(_guard_record direct) to $(guard_direct_pref) since the last apply; Tunnel Director's rules have to move with it, so this apply runs in full"
+                escalate=1
+            elif mark_in_place=$(guard_direct_mark_moved "$td_chain"); then
+                log -l WARN "direct_mark or a mark mask changed the direct mark from $mark_in_place to $(guard_direct_mark_hex) since the last apply; Tunnel Director's rules have to move with it, so this apply runs in full"
                 escalate=1
             fi
 
@@ -1323,7 +1329,8 @@ _routes_cron_wanted() {
 #
 # When VPD_STOPPED_FILE is absent, also checks the fuse (guard_fuse_check), and when
 # TUN_DIR_STOPPED_FILE is absent checks lost tunnel routes (vpd_routes_missing) and forced-tunnel
-# service route drift (vpnonly_routes_needs_repair, repairing via "COMPONENT=tunnel cmd_apply").
+# service route drift (vpnonly_routes_needs_repair, repairing via the offline
+# "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply").
 # A minute with nothing drifted takes no lock and runs no jq or config.sh.
 ###################################################################################################
 cmd_ensure_routes() {
@@ -1406,7 +1413,7 @@ cmd_ensure_routes() {
         _load_vpnonly_minimal
         if vpnonly_routes_needs_repair; then
             vpnonly_routes_broken=1
-            log "VPN-only forced routes drifted; applying Tunnel Director"
+            log "VPN-only forced routes drifted; reapplying VPN-only routes offline"
         fi
     fi
 

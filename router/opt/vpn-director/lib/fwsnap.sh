@@ -245,13 +245,13 @@ _fwsnap_put() {
 # -------------------------------------------------------------------------------------------------
 # _fwsnap_save_nat <ifaces> - write or remove nat.rules from live nat POSTROUTING for <ifaces>.
 _fwsnap_save_nat() {
-    local ifaces="$1" listing nat=""
-    if [[ -n $ifaces ]]; then
+    local iface_list="$1" listing nat=""
+    if [[ -n $iface_list ]]; then
         if ! listing="$(iptables -t nat -S POSTROUTING 2>/dev/null)"; then
             rm -f "$FWSNAP_DIR/nat.rules" 2>/dev/null || true
             log -l WARN "Firewall snapshot: cannot list nat POSTROUTING; the nat snapshot of an earlier apply removed, so a rebuild of nat restores nothing until an apply writes one"
         else
-            nat="$(_fwsnap_nat "$listing" "$ifaces")"
+            nat="$(_fwsnap_nat "$listing" "$iface_list")"
             _fwsnap_put nat.rules "$nat"
         fi
     else

@@ -2187,13 +2187,13 @@ _vpnonly_collect_route_statuses() {
 
 # _vpnonly_words_to_json_array <space_separated_words> - render words as a compact JSON array.
 _vpnonly_words_to_json_array() {
-    local words="${1:-}"
+    local raw_words="${1:-}"
     local -a arr=()
-    if [[ -z $words ]]; then
+    if [[ -z $raw_words ]]; then
         printf '[]\n'
         return 0
     fi
-    read -ra arr <<< "$words" || true
+    read -ra arr <<< "$raw_words" || true
     if (( ${#arr[@]} == 0 )); then
         printf '[]\n'
         return 0
@@ -3016,7 +3016,7 @@ vpnonly_status_json() {
         l1_live=1
         l1_ok=1
         l1_json="true"
-        chain_out="$(iptables -t filter -S "$VPN_ONLY_CHAIN" 2>/dev/null)" || chain_out=""
+        chain_out="$_VPNONLY_LAST_CHAIN_OUT"
     fi
 
     if (( l1_ok == 1 )) && vpnonly_active; then

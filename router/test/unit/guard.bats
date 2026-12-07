@@ -2059,6 +2059,93 @@ EOF
     assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.lines")" $'16383: from all to 153.61.0.0/16 lookup 2001\n16383: from all to 153.61.0.0/16 prohibit'
 }
 
+# svcroute_owned_at_both_prefs - owned service routes at both preferences, every one in
+# svcroute.lines, as a sync interrupted between its adds and its clear leaves them: 16382 sends
+# 153.61.0.0/16 to table 2000, 16383 160.79.104.0/21 to 2001. A sync of 153.61.0.0/16 into 2001
+# then is at neither preference and extends neither, and is written anew at 16383 (its two rules
+# against 16382's two), whose own rules have to go first.
+svcroute_owned_at_both_prefs() {
+    guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'
+    ip rule add pref 16383 from all to 160.79.104.0/21 lookup 2001
+    ip rule add pref 16383 from all to 160.79.104.0/21 prohibit
+    printf '%s\n' \
+        '16382: from all to 153.61.0.0/16 lookup 2000' \
+        '16382: from all to 153.61.0.0/16 prohibit' \
+        '16383: from all to 160.79.104.0/21 lookup 2001' \
+        '16383: from all to 160.79.104.0/21 prohibit' > "$GUARD_STATE_DIR/svcroute.lines"
+}
+
+# A rule of ours at the preference written anew that does not go would stay ahead of the new rules
+# there. Nothing goes in at 16383 and nothing at 16382 is touched: those rules keep routing. The
+# record names what is still there - the rules at 16382 and the one at 16383 that did not go, not
+# the one that did - and the preferences stay recorded.
+@test "guard_sync_svcroute: writing anew adds nothing and leaves the other pref when a stale rule at the target pref does not go" {
+    load_guard
+    svcroute_owned_at_both_prefs
+    ip() {
+        if [[ ${1:-} == rule && ( ${2:-} == add || ${2:-} == del ) ]]; then
+            echo "ip $*" >> "$BATS_TEST_TMPDIR/order.log"
+        fi
+        if [[ ${1:-} == rule && ${2:-} == del && ${4:-} == 16383 && " $* " == *" prohibit "* ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2001\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    assert_output --partial "ERROR"
+    assert_output --partial "Guard (svcroute) failed to clear stale ip rules at pref 16383; service routes not changed"
+
+    unset -f ip
+    run cat "$BATS_TEST_TMPDIR/order.log"
+    assert_output $'ip rule del pref 16383 from all to 160.79.104.0/21 lookup 2001\nip rule del pref 16383 from all to 160.79.104.0/21 prohibit'
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 prohibit'
+    assert_line $'16383:\tfrom all to 160.79.104.0/21 prohibit'
+    refute_line --partial 'to 153.61.0.0/16 lookup 2001'
+    refute_line $'16383:\tfrom all to 153.61.0.0/16 prohibit'
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382 16383"
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.lines")" $'16382: from all to 153.61.0.0/16 lookup 2000\n16382: from all to 153.61.0.0/16 prohibit\n16383: from all to 160.79.104.0/21 prohibit'
+}
+
+# Written anew at 16383 once its own rules went, then an add there refused: the rules added go
+# again, and the rules at 16382 keep routing. The rules the clear took from 16383 are gone, so the
+# record no longer names them; it still names those at 16382.
+@test "guard_sync_svcroute: an add refused after writing anew rolls back and drops the cleared target pref lines from svcroute.lines" {
+    load_guard
+    svcroute_owned_at_both_prefs
+    ip() {
+        if [[ ${1:-} == rule && ( ${2:-} == add || ${2:-} == del ) ]]; then
+            echo "ip $*" >> "$BATS_TEST_TMPDIR/order.log"
+        fi
+        if [[ ${1:-} == rule && ${2:-} == add && ${4:-} == 16383 && " $* " == *" prohibit "* ]]; then
+            return 2
+        fi
+        command ip "$@"
+    }
+
+    run guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2001\nfrom all to 153.61.0.0/16 prohibit'
+    assert_failure 1
+    assert_output --partial "Guard (svcroute) not installed at pref 16383"
+
+    unset -f ip
+    run cat "$BATS_TEST_TMPDIR/order.log"
+    assert_line --index 0 'ip rule del pref 16383 from all to 160.79.104.0/21 lookup 2001'
+    assert_line --index 1 'ip rule del pref 16383 from all to 160.79.104.0/21 prohibit'
+    assert_line --index 2 'ip rule add pref 16383 from all to 153.61.0.0/16 lookup 2001'
+    assert_line --index 3 'ip rule add pref 16383 from all to 153.61.0.0/16 prohibit'
+    assert_line --index 4 'ip rule del pref 16383 from all to 153.61.0.0/16 lookup 2001'
+    assert_equal "${#lines[@]}" 5
+    run ip rule show
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 lookup 2000'
+    assert_line $'16382:\tfrom all to 153.61.0.0/16 prohibit'
+    refute_line --partial '16383:'
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute")" "16382 16383"
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.lines")" $'16382: from all to 153.61.0.0/16 lookup 2000\n16382: from all to 153.61.0.0/16 prohibit'
+}
+
 @test "guard_sync_svcroute: empty list clears rules and drops svcroute state files" {
     load_guard
     guard_sync_svcroute $'from all to 153.61.0.0/16 lookup 2000\nfrom all to 153.61.0.0/16 prohibit'

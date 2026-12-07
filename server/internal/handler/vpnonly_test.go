@@ -2160,6 +2160,84 @@ func TestVPNOnlyHandler_HandleTunnelSelect_PlatformCalledOnceOnFailureAndFallbac
 	})
 }
 
+// On Merlin a platform answer without a firmware tunnel is an answer: rt_tables was read and holds
+// no eligible tunnel (an unreadable one is an error). A stale tunnel button then names a tunnel
+// that is gone, as handleTunnelCommand and the Web UI say. KeeneticOS lists no firmware tunnel
+// while RCI is silent, so there the same answer is still no answer.
+func TestVPNOnlyHandler_HandleTunnelSelect_EmptyFirmwareListByPlatform(t *testing.T) {
+	cases := []struct {
+		name        string
+		data        string
+		platform    vpnconfig.PlatformInfo
+		wantContain string
+		wantAbsent  string
+	}{
+		{
+			name:        "merlin tun",
+			data:        "vpnonly:tun:anthropic:ovpnc9",
+			platform:    vpnconfig.PlatformInfo{Platform: "merlin", Tunnels: nil},
+			wantContain: "Tunnel ovpnc9 is no longer available",
+			wantAbsent:  "Platform info unavailable",
+		},
+		{
+			name:        "merlin tunyes",
+			data:        "vpnonly:tunyes:anthropic:ovpnc9",
+			platform:    vpnconfig.PlatformInfo{Platform: "merlin", Tunnels: nil},
+			wantContain: "Tunnel ovpnc9 is no longer available",
+			wantAbsent:  "Platform info unavailable",
+		},
+		{
+			name: "keenetic tun",
+			data: "vpnonly:tun:anthropic:OpenVPN0",
+			platform: vpnconfig.PlatformInfo{
+				Platform: "keenetic",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "awg1", Iface: "awg1", Type: "interface", Connected: true}},
+			},
+			wantContain: "Platform info unavailable; try again",
+			wantAbsent:  "no longer available",
+		},
+		{
+			name: "keenetic tunyes",
+			data: "vpnonly:tunyes:anthropic:OpenVPN0",
+			platform: vpnconfig.PlatformInfo{
+				Platform: "keenetic",
+				Tunnels:  []vpnconfig.PlatformTunnel{{ID: "awg1", Iface: "awg1", Type: "interface", Connected: true}},
+			},
+			wantContain: "Platform info unavailable; try again",
+			wantAbsent:  "no longer available",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &vpnOnlyTestSender{}
+			cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{}}
+			vpn := &vpnOnlyTestDirector{platform: tc.platform}
+			h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+			h.HandleCallback(&tgbotapi.CallbackQuery{
+				ID:      "stale-" + tc.name,
+				Data:    tc.data,
+				Message: &tgbotapi.Message{MessageID: 30, Chat: &tgbotapi.Chat{ID: 730}},
+			})
+
+			if cfg.updateCalls != 0 || cfg.savedConfig != nil || vpn.applyVPNOnlyCalls != 0 {
+				t.Fatalf("must not save or apply for %q", tc.data)
+			}
+			if len(sender.editTexts) != 1 {
+				t.Fatalf("expected 1 menu edit, got %d", len(sender.editTexts))
+			}
+			assertValidMarkdownV2(t, sender.editTexts[0])
+			if !strings.Contains(sender.editTexts[0], tc.wantContain) {
+				t.Errorf("expected %q, got:\n%s", tc.wantContain, sender.editTexts[0])
+			}
+			if strings.Contains(sender.editTexts[0], tc.wantAbsent) {
+				t.Errorf("did not expect %q, got:\n%s", tc.wantAbsent, sender.editTexts[0])
+			}
+		})
+	}
+}
+
 func TestVPNOnlyHandler_HandleCallback_LegacySetOnPreservesCase3NilRoutes(t *testing.T) {
 	sender := &vpnOnlyTestSender{}
 	cfg := &vpnOnlyTestConfig{

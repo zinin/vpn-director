@@ -313,7 +313,7 @@ func (h *VPNOnlyHandler) handleTunnelSelect(chatID int64, msgID int, spec vpncon
 				info, perr,
 			)
 			return
-		} else if !info.HasFirmwareTunnels() {
+		} else if info.Platform != platform.Merlin && !info.HasFirmwareTunnels() {
 			text, kb := buildServiceMenuWithPlatform(cfg, spec, "Platform info unavailable; try again.", info, perr)
 			h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 			return
@@ -323,7 +323,7 @@ func (h *VPNOnlyHandler) handleTunnelSelect(chatID int64, msgID int, spec vpncon
 			return
 		}
 	} else if !configured {
-		if perr != nil || (!info.HasTunnel(tunnel) && !info.HasFirmwareTunnels()) {
+		if perr != nil || (info.Platform != platform.Merlin && !info.HasTunnel(tunnel) && !info.HasFirmwareTunnels()) {
 			text, kb := buildServiceMenuWithPlatform(cfg, spec, "Platform info unavailable; try again.", info, perr)
 			h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 			return
@@ -413,7 +413,7 @@ func (h *VPNOnlyHandler) handleRestoreTunnel(chatID int64, msgID int, spec vpnco
 		return
 	}
 
-	rt, ok := findRuntimeRoute(status.Routes, spec.ID)
+	rt, ok := vpnconfig.FindVPNOnlyRuntimeRoute(status.Routes, spec.ID)
 	confirmed := rt.RestorableTunnel()
 	if !ok || confirmed == "" {
 		cfg, err := h.deps.Config.LoadVPNConfig()
@@ -757,45 +757,6 @@ func findPlatformTunnel(info vpnconfig.PlatformInfo, id string) (vpnconfig.Platf
 		}
 	}
 	return vpnconfig.PlatformTunnel{}, false
-}
-
-func asciiLower(s string) string {
-	b := []byte(s)
-	changed := false
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
-			changed = true
-		}
-	}
-	if !changed {
-		return s
-	}
-	return string(b)
-}
-
-func findRuntimeRoute(routes map[string]vpnconfig.VPNOnlyRouteRuntimeStatus, canonicalID string) (vpnconfig.VPNOnlyRouteRuntimeStatus, bool) {
-	if len(routes) == 0 {
-		return vpnconfig.VPNOnlyRouteRuntimeStatus{}, false
-	}
-	key := asciiLower(canonicalID)
-	if rt, ok := routes[key]; ok {
-		return rt, true
-	}
-	bestKey := ""
-	var bestVal vpnconfig.VPNOnlyRouteRuntimeStatus
-	found := false
-	for k, v := range routes {
-		if asciiLower(k) != key {
-			continue
-		}
-		if !found || k < bestKey {
-			bestKey = k
-			bestVal = v
-			found = true
-		}
-	}
-	return bestVal, found
 }
 
 func parseVPNOnlyLegacyAction(action string) (enabled bool, ok bool) {
