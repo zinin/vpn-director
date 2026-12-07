@@ -1349,7 +1349,9 @@ _routes_cron_wanted() {
 # When VPD_STOPPED_FILE is absent, also checks the fuse (guard_fuse_check), and when
 # TUN_DIR_STOPPED_FILE is absent checks lost tunnel routes (vpd_routes_missing) and forced-tunnel
 # service route drift (vpnonly_routes_needs_repair, repairing via the offline
-# "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply").
+# "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply"). That repair runs in a subshell of its own: a
+# failure of it does not keep the lost tunnel routes from coming back, and the run returns its
+# status after them.
 # A minute with nothing drifted takes no lock and runs no jq or config.sh.
 ###################################################################################################
 cmd_ensure_routes() {
@@ -1457,14 +1459,22 @@ cmd_ensure_routes() {
         # Full apply also enforces VPN-only before boot wait and country ipsets.
         UNLESS_STOPPED=1 COMPONENT=all cmd_apply
     else
+        local vpnonly_rc=0
         if [[ $vpnonly_broken -eq 1 || $vpnonly_routes_broken -eq 1 ]]; then
             if [[ $vpnonly_broken -eq 1 ]]; then
                 log "VPN-only direct block drifted; reapplying"
             fi
             # Offline path (no country ipset downloads): repairs VPN-only filter, Rule 4b,
-            # and svcroute without blocking on another tunnel's country list.
-            # Bare command (no ||): preserve errexit inside cmd_apply's offline vpn-only path.
-            COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply
+            # and svcroute without blocking on another tunnel's country list. A subshell with
+            # errexit on, run as a plain command (shell-conventions.md, "errexit is off inside a
+            # function on the left of || or &&"): errexit stays in force inside cmd_apply, and a
+            # failure that repeats every minute - a foreign rule at the svcroute preferences, a
+            # lost svcroute.lines, Rule 4b refused - ends the subshell alone, so the route
+            # another tunnel lost still comes back below. The run returns its status after that.
+            set +e
+            ( set -e; COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply )
+            vpnonly_rc=$?
+            set -e
             if [[ -n $missing ]]; then
                 missing="$(vpd_routes_missing)" || missing=""
             fi
@@ -1478,6 +1488,7 @@ cmd_ensure_routes() {
                 UNLESS_STOPPED=1 COMPONENT=tunnel cmd_apply
             fi
         fi
+        return "$vpnonly_rc"
     fi
 }
 

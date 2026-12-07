@@ -4508,6 +4508,41 @@ EOF
     assert_line --partial 'dev tun11'
 }
 
+# An offline VPN-only repair that fails every minute must not keep the minute check from putting
+# back the route another tunnel lost. Here svcroute.lines is lost, so guard_sync_svcroute takes the
+# live service routes for foreign ones and refuses ("Lost svcroute.lines", packet-flow.md), while
+# wgc1 came back UP with its table emptied: the repair fails on its own, apply tunnel still runs,
+# and the run reports the repair's failure after it.
+@test "vpn-director: ensure-routes puts back a lost tunnel route while the offline VPN-only repair keeps failing" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    ipset create -exist ru hash:net family inet
+    ipset add ru 198.51.100.0/24
+    run_cli apply
+    assert_success
+    run ip route show table 2000
+    assert_line --partial 'default dev wgc1'
+
+    rm -f "$GUARD_STATE_DIR/svcroute.lines"
+    ip route flush table 2000
+
+    run bash -c '
+        script=$1
+        source "$script" --source-only ensure-routes
+        _load_common
+        acquire_lock() { :; }
+        _ensure_ipsets() { :; }
+        cmd_ensure_routes
+    ' -- "$SCRIPTS_DIR/vpn-director.sh"
+    assert_failure 1
+    assert_output --partial "VPN-only forced routes drifted; reapplying VPN-only routes offline"
+    assert_output --partial "VPN-only apply incomplete: failed to apply forced service routes (svcroute)"
+    assert_output --partial "Tunnel interface back without its route: wgc1; applying Tunnel Director"
+    run ip route show table 2000
+    assert_line --partial 'default dev wgc1'
+}
+
 @test "vpn-director: stop -> apply tunnel -> pref_base change -> apply vpn-only moves Tunnel Director without restarting stopped Xray" {
     forced_env_init
     forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
