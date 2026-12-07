@@ -5378,6 +5378,53 @@ tun11_and_tun12_addressed() {
     assert_output --partial "Rules are applied and up-to-date"
 }
 
+# A tunnel id is a name, and a name can be digits alone: the interfaces "01" and "1" are two
+# tunnels. awk compares two numeric strings as numbers, and the service forced through "1" took the
+# slot of "01", which carries clients: its route went into their table, and they followed it.
+@test "tunnel_apply_svcroute_only: gives a tunnel named 1 a slot of its own beside one named 01" {
+    load_tunnel_with_vpnonly '{"01":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' ''
+    use_stateful_iptables
+    export TUN_DIR_INTERFACES="01 1"
+    ip_links "01 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420" "1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    run cat "$TUN_DIR_TABLES"
+    assert_output '0 01'
+
+    VPN_ONLY_ROUTES='anthropic=1'
+    run tunnel_apply_svcroute_only
+    assert_success
+    run cat "$TUN_DIR_TABLES"
+    assert_line '0 01'
+    assert_line --regexp '^[1-9][0-9]* 1$'
+    run ip route show table 2000
+    assert_line --partial 'default dev 01'
+    run guard_list_svcroute
+    assert_line --partial 'from all to 153.61.0.0/16 lookup'
+    refute_line --partial 'lookup 2000'
+}
+
+# The same in a full apply's rebuild: each tunnel keeps the slot the last apply gave it, by its own
+# name, not by the number its name reads as.
+@test "tunnel_apply: keeps the slots of tunnels named 01 and 1 apart across a rebuild" {
+    load_tunnel_with_vpnonly '{"01":{"clients":["192.168.1.50"],"exclude":[]},"1":{"clients":["192.168.1.51"],"exclude":[]}}' '' ''
+    use_stateful_iptables
+    export TUN_DIR_INTERFACES="01 1"
+    ip_links "01 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420" "1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    run cat "$TUN_DIR_TABLES"
+    assert_output $'0 01\n1 1'
+
+    TUN_DIR_FORCE_REBUILD=1 tunnel_apply > /dev/null
+    run cat "$TUN_DIR_TABLES"
+    assert_output $'0 01\n1 1'
+    run ip route show table 2000
+    assert_line --partial 'default dev 01'
+    run ip route show table 2001
+    assert_line --partial 'default dev 1'
+}
+
 @test "tunnel_apply: evicts previously allocated route-only VPN-only slot to give a newly added client tunnel priority on a 1-slot mask" {
     load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=ovpnc1'
     use_stateful_iptables

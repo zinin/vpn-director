@@ -456,7 +456,8 @@ Default: bits 16-23 (8 bits = 255 tunnels max)
 A tunnel's slot `idx` gives its mark (`(idx + 1) << mark_shift`), its ip rule preferences
 (`pref_base + idx`, and `pref_base + field_max + idx` for the block rule) and its table
 (`2000 + idx`, on either platform and for an interface tunnel). `_tunnel_collect_applied` reads the
-previous layout from `TUN_DIR_TABLES`: a tunnel in it keeps its idx, and a tunnel new to the layout
+previous layout from `TUN_DIR_TABLES`: a tunnel in it keeps its idx - found by its id as a string
+(`_tunnel_slot_idx`: awk would compare the interfaces `01` and `1` as one number) - and a tunnel new to the layout
 takes the lowest idx that neither the previous nor the new layout holds, so an apply never reuses a
 slot it frees. The chain keeps the JSON order (the failover clients first), so the first match still
 wins between overlapping CIDRs. The slots used to follow the JSON order, and a tunnel that gained

@@ -490,7 +490,7 @@ _tunnel_failover_rule_present() {
     local idx table
     [[ -n ${XRAY_FAILOVER_TUNNEL:-} ]] || return 0
     [[ -f $TUN_DIR_TABLES ]] || return 1
-    idx=$(awk -v id="$XRAY_FAILOVER_TUNNEL" '$2 == id { print $1; exit }' "$TUN_DIR_TABLES")
+    idx=$(_tunnel_slot_idx "$XRAY_FAILOVER_TUNNEL" "$TUN_DIR_TABLES")
     [[ -n $idx ]] || return 1
     table=$(vpd_tunnel_table "$XRAY_FAILOVER_TUNNEL" "$idx") || return 1
     _tunnel_rule_listed $((TUN_DIR_PREF_BASE + idx)) "$(_tunnel_mark_hex "$idx")" "$table"
@@ -558,6 +558,13 @@ _tunnel_failover_needed() {
     local c
     c="$(_tunnel_clients_of "$XRAY_FAILOVER_TUNNEL")"
     [[ -n $c ]]
+}
+
+# _tunnel_slot_idx <tunnel> <file> - the idx a slot record ("<idx> <id>" per line) gives <tunnel>,
+# its first line; nothing when it names none. Ids compare as strings: awk compares two numeric
+# strings as numbers, and the interfaces "01" and "1" are two tunnels, each with a slot of its own.
+_tunnel_slot_idx() {
+    awk -v id="$1" '($2 "") == (id "") { print $1; exit }' "$2" 2>/dev/null
 }
 
 # _tunnel_collect_applied <prev> - print "idx tunnel" for every tunnel that gets a
@@ -662,7 +669,7 @@ _tunnel_collect_applied() {
             skipped_unknown=1
         fi
         seen_tunnels+="$tunnel "
-        idx=$(awk -v id="$tunnel" '$2 == id { print $1; exit }' "$prev" 2>/dev/null)
+        idx=$(_tunnel_slot_idx "$tunnel" "$prev")
         [[ $idx =~ ^[0-9]+$ ]] || idx=""
         if [[ -z $idx ]]; then
             idx=0
@@ -711,7 +718,7 @@ _tunnel_collect_applied() {
                     log -l WARN "Tunnel '$tunnel' is not a tunnel this platform knows; forced VPN-only routes targeting it are refused"
                 fi
             fi
-            idx=$(awk -v id="$tunnel" '$2 == id { print $1; exit }' "$prev" 2>/dev/null)
+            idx=$(_tunnel_slot_idx "$tunnel" "$prev")
             [[ $idx =~ ^[0-9]+$ ]] || idx=""
             if (( pass2_kept >= pass2_max_slots )); then
                 log -l WARN "Too many tunnels (max $_tunnel_mark_field_max); skipping '$tunnel'"
@@ -946,7 +953,7 @@ _tunnel_build_chain() {
     local fo_have fo_still fo_skip fo_c
 
     if [[ -n ${XRAY_FAILOVER_TUNNEL:-} && -n ${XRAY_FAILOVER_CLIENTS:-} ]]; then
-        fo_idx=$(awk -v id="$XRAY_FAILOVER_TUNNEL" '$2 == id { print $1; exit }' "$slots_tmp")
+        fo_idx=$(_tunnel_slot_idx "$XRAY_FAILOVER_TUNNEL" "$slots_tmp")
         if [[ -n $fo_idx ]]; then
             fo_mark=$(_tunnel_mark_hex "$fo_idx")
             fo_on_tunnel="$(_tunnel_clients_of "$XRAY_FAILOVER_TUNNEL")"
@@ -1050,7 +1057,7 @@ _tunnel_guard_lines() {
     fi
 
     if [[ -n ${XRAY_FAILOVER_TUNNEL:-} && -n ${XRAY_FAILOVER_CLIENTS:-} ]]; then
-        fo_idx=$(awk -v id="$XRAY_FAILOVER_TUNNEL" '$2 == id { print $1; exit }' "$slots")
+        fo_idx=$(_tunnel_slot_idx "$XRAY_FAILOVER_TUNNEL" "$slots")
     fi
     if [[ -n $fo_idx ]]; then
         fo_on_tunnel=$(_tunnel_clients_of "$XRAY_FAILOVER_TUNNEL")
@@ -1193,7 +1200,7 @@ _tunnel_svcroute_resolve_table() {
     local tunnel="$1" slots="$2" fw_inv_unavail="$3" idx table
     _tunnel_svcroute_target_valid "$tunnel" || return 1
     [[ -f $slots ]] || return 1
-    idx="$(awk -v id="$tunnel" '$2 == id { print $1; exit }' "$slots")"
+    idx="$(_tunnel_slot_idx "$tunnel" "$slots")"
     [[ $idx =~ ^[0-9]+$ ]] || return 1
     if _tunnel_table_allowed "$tunnel"; then
         ! _tunnel_routeless "$tunnel" "$idx" || return 1
@@ -2068,7 +2075,7 @@ tunnel_apply_svcroute_only() {
                     log -l WARN "Tunnel '$tunnel' is not a tunnel this platform knows; forced VPN-only routes targeting it are refused"
                 fi
             fi
-            idx=$(awk -v id="$tunnel" '$2 == id { print $1; exit }' "$prev_tmp" 2>/dev/null)
+            idx=$(_tunnel_slot_idx "$tunnel" "$prev_tmp")
             [[ $idx =~ ^[0-9]+$ ]] || idx=""
             if [[ -z $idx ]]; then
                 idx=0
@@ -2423,7 +2430,7 @@ tunnel_apply() {
             fi
             _tunnel_not_carried_non_rfc1918
             if _tunnel_failover_needed; then
-                if ! awk -v id="$XRAY_FAILOVER_TUNNEL" '$2 == id { found = 1 } END { exit !found }' "$TUN_DIR_TABLES" \
+                if [[ -z $(_tunnel_slot_idx "$XRAY_FAILOVER_TUNNEL" "$TUN_DIR_TABLES") ]] \
                     || [[ $route_rc -ne 0 ]] \
                     || [[ $jumps_rc -ne 0 ]] \
                     || [[ $direct_rc -ne 0 ]] \
