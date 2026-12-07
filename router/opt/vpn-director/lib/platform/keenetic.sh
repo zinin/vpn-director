@@ -127,6 +127,12 @@ platform_tunnels_inventory() {
     _keenetic_tunnels_query
 }
 
+# platform_tunnels keeps rc 0 while RCI does not answer (spec 13): main alone, every configured
+# tunnel skipped with a WARN, and the interfaces of tunnel_director.interfaces listed all the same.
+platform_tunnels_strict() {
+    return 1
+}
+
 # Every OpenVPN and WireGuard interface RCI lists is one Tunnel Director may
 # route through: its tables are Tunnel Director's own (KEENETIC_TABLE_BASE +
 # idx), and no firmware rule reads them. There is never a reason to give.

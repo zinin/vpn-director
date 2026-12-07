@@ -99,7 +99,11 @@ If Merlin cannot read `rt_tables`, `platform_tunnels` returns an error while sti
 for local routing callers. The `platform` CLI propagates that error instead of reporting an empty
 tunnel list: the failover watch treats a successful empty Merlin list as no remaining exits, but a
 failed lookup is no answer. A readable table with no eligible tunnels still produces a successful
-empty list.
+empty list. KeeneticOS keeps `platform_tunnels` at rc 0 while RCI does not answer (spec 13):
+`platform` then lists no firmware tunnel but every interface of `tunnel_director.interfaces`, which
+the failover watch reads so. `vpd_tunnels` takes that status from `platform_tunnels_strict`, and
+`vpd_tunnels_inventory`, which `tunnel.sh` and `vpnonly.sh` use to tell an outage from an empty
+list, fails on both platforms - both from one inventory query.
 
 The configuration can still name such a client, and `TUN_DIR_TABLES` can still hold one whose mode
 was switched after it was applied, which the up-to-date branch ensures like any tunnel on record.

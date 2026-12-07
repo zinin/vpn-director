@@ -53,6 +53,12 @@ _iftunnel_warn() {
     fi
 }
 
+# _iftunnel_platform_strict - does platform_tunnels fail where its inventory did? A platform that
+# does not say is taken at the contract's word: it does.
+_iftunnel_platform_strict() {
+    ! declare -F platform_tunnels_strict >/dev/null 2>&1 || platform_tunnels_strict
+}
+
 # iftunnel_name_ok <name> - would the kernel take <name> as an interface name: 1-15 characters of
 # A-Za-z0-9_.-, not "." or "..". The rule iftunnel_init checks the list by.
 iftunnel_name_ok() {
@@ -92,7 +98,12 @@ iftunnel_init() {
     _iftunnel_inventory_rc=0
     if declare -F platform_tunnels_inventory >/dev/null 2>&1; then
         _iftunnel_platform_list="$(platform_tunnels_inventory 2>/dev/null)" || _iftunnel_inventory_rc=$?
-        _iftunnel_platform_rc=$_iftunnel_inventory_rc
+        # vpd_tunnels answers as platform_tunnels does from the same answer: KeeneticOS keeps rc 0
+        # for an inventory RCI did not give (spec 13), and the failover watch reads the interfaces
+        # from it then.
+        if (( _iftunnel_inventory_rc != 0 )) && _iftunnel_platform_strict; then
+            _iftunnel_platform_rc=$_iftunnel_inventory_rc
+        fi
     else
         _iftunnel_platform_list="$(platform_tunnels 2>/dev/null)" || _iftunnel_platform_rc=$?
         _iftunnel_inventory_rc=$_iftunnel_platform_rc
@@ -473,7 +484,9 @@ iftunnel_status() {
 ###################################################################################################
 
 # vpd_tunnels - the platform's tunnels without main, the interfaces, main last. rc 1 when the
-# platform's inventory failed, as platform_tunnels' own: cmd_platform refuses an incomplete list.
+# platform's inventory failed where platform_tunnels' own does (platform_tunnels_strict:
+# Asuswrt-Merlin; KeeneticOS keeps rc 0 while RCI does not answer, spec 13): cmd_platform refuses
+# an incomplete list. vpd_tunnels_inventory fails on every platform.
 # The platform's answer and its status are the ones iftunnel_init kept when it checked a
 # non-empty list: one RCI round-trip a run on KeeneticOS, and the check and the list read the
 # same answer. A process with an empty list asks the platform here, as before.

@@ -933,6 +933,21 @@ FP=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     echo "$output" | jq -e '[.tunnels[].id] == ["wgc1","wgc2","ovpnc2"]' >/dev/null
 }
 
+# While RCI does not answer, KeeneticOS lists no firmware tunnel and keeps rc 0 (spec 13); the
+# interfaces of tunnel_director.interfaces are listed whatever the firmware says, so an interface
+# tunnel stays a fallback the failover watch can see through the outage.
+@test "vpn-director: platform on Keenetic without RCI still lists the interface tunnels" {
+    export VPD_CONFIG_FILE="$BATS_TEST_TMPDIR/vpn-director.json"
+    jq '.tunnel_director.interfaces = ["awg1"]' "$TEST_ROOT/fixtures/vpn-director.json" > "$VPD_CONFIG_FILE"
+    ip_links "awg1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+    VPD_PLATFORM=keenetic BATS_RCI_DOWN=1 PATH="$TEST_ROOT/mocks/keenetic:$PATH" \
+        run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" platform
+    assert_success
+    [ "${#lines[@]}" -eq 1 ]
+    echo "$output" | jq -e '[.tunnels[].id] == ["awg1"]' >/dev/null
+    echo "$output" | jq -e '.tunnels[0].iface == "awg1" and .tunnels[0].connected == true' >/dev/null
+}
+
 @test "vpn-director: platform refuses an incomplete Merlin tunnel inventory" {
     RT_TABLES_FILE="$BATS_TEST_TMPDIR/absent" \
         run --separate-stderr "$SCRIPTS_DIR/vpn-director.sh" platform
