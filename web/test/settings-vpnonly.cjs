@@ -1154,6 +1154,52 @@ async function test(name, fn) {
     assert.equal(targetAfter.value, 'off')
   })
 
+  await test('disables selecting Force via while a subsequent Refresh /api/platform request is in flight', async () => {
+    const http = makeHTTP()
+    http.set('/api/platform', defaultPlatform) // ovpnc1 is initially connected: true
+    http.set('/api/vpn-only', anthropicOff)
+    const page = instantiateSettings(http)
+    await page.mount()
+
+    // Initial load settled: ovpnc1 is selectable.
+    let opt1 = selectOptions(findPolicySelect(page)).find(o => o.value === 'tunnel:ovpnc1')
+    assert.ok(opt1 && !opt1.disabled)
+
+    // Hold the subsequent /api/platform refresh (simulating ovpnc1 going down since initial load).
+    http.hold('/api/platform')
+    const refreshPromise = page.x.refreshVPNOnly()
+    await flush()
+
+    // While /api/platform refresh is in flight, Force via ovpnc1 MUST be disabled and onPolicyChange MUST NOT POST.
+    opt1 = selectOptions(findPolicySelect(page)).find(o => o.value === 'tunnel:ovpnc1')
+    assert.ok(opt1 && opt1.disabled, 'Force via ovpnc1 must be disabled while Refresh /api/platform is in flight')
+
+    const midTarget = { value: 'tunnel:ovpnc1' }
+    await findPolicySelect(page).props.onChange({ target: midTarget })
+    assert.equal(http.requests.filter(r => r.method === 'POST').length, 0)
+    assert.equal(midTarget.value, 'off')
+
+    // Now /api/platform resolves with ovpnc1 disconnected -> unlocks and prompts down-tunnel confirmation.
+    const platReq = http.pending('/api/platform', 'GET')[0]
+    assert.ok(platReq)
+    http.answer(platReq, {
+      ...defaultPlatform,
+      tunnels: defaultPlatform.tunnels.map(t => t.id === 'ovpnc1' ? { ...t, connected: false } : t),
+    })
+    await refreshPromise
+    await flush()
+
+    opt1 = selectOptions(findPolicySelect(page)).find(o => o.value === 'tunnel:ovpnc1')
+    assert.ok(opt1 && !opt1.disabled)
+    page.setConfirm(false)
+    const afterTarget = { value: 'tunnel:ovpnc1' }
+    await findPolicySelect(page).props.onChange({ target: afterTarget })
+    assert.equal(page.confirms.length, 1)
+    assert.match(page.confirms[0], /ovpnc1 is down/)
+    assert.equal(http.requests.filter(r => r.method === 'POST').length, 0)
+    assert.equal(afterTarget.value, 'off')
+  })
+
   console.log(`RESULT ${passes} PASS / ${failures} FAIL`)
   if (failures > 0) process.exit(1)
 })()

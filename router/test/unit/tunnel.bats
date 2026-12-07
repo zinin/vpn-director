@@ -4178,6 +4178,7 @@ tun11_and_tun12_addressed() {
     load_tunnel_with_vpnonly '{"OpenVPN0":{"clients":[],"gateway":"10.73.149.1"}}' 'anthropic' 'anthropic=OpenVPN0'
     use_stateful_iptables
     platform_tunnels() { printf '%s\n' OpenVPN0 main; }
+    platform_tunnels_inventory() { printf '%s\n' OpenVPN0 main; }
 
     : > /tmp/bats_ip_calls.log
     run tunnel_apply
@@ -5052,11 +5053,12 @@ tun11_and_tun12_addressed() {
     load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=OpenVPN0'
     use_stateful_iptables
 
-    # Simulate Keenetic with silent RCI: platform_tunnels lists only main,
+    # Simulate Keenetic with silent RCI: platform_tunnels_inventory fails with only main,
     # vpd_tunnel_unlisted_reason fails (not Merlin out-of-policy),
     # vpd_tunnel_iface returns convention name ovpn_br0, vpd_tunnel_table returns 2000+idx.
     platform_name() { printf 'keenetic\n'; }
     platform_tunnels() { printf 'main\n'; }
+    platform_tunnels_inventory() { printf 'main\n'; return 1; }
     platform_tunnel_unlisted_reason() { return 1; }
     platform_tunnel_iface() {
         [[ $1 == OpenVPN0 ]] && { printf 'ovpn_br0\n'; return 0; }
@@ -5364,4 +5366,24 @@ tun11_and_tun12_addressed() {
     del_line="$(grep -n 'ip rule del pref 16382 from all to 153.61.0.0/16 lookup 2000' /tmp/bats_ip_calls.log | head -n 1 | cut -d: -f1)"
     flush_line="$(grep -n 'ip route flush table 2000' /tmp/bats_ip_calls.log | head -n 1 | cut -d: -f1)"
     [[ -n $del_line && -n $flush_line && $del_line -lt $flush_line ]]
+}
+
+@test "tunnel_apply: Keenetic authoritative empty RCI fails closed for Wireguard0 in svcroute even when nwg0 is UP" {
+    export VPD_PLATFORM=keenetic
+    load_tunnel_with_vpnonly '{}' 'anthropic' 'anthropic=Wireguard0'
+    use_stateful_iptables
+    ip_links "nwg0 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+    _rci_get() {
+        case "${1:-}" in
+            show/interface) printf '{}\n'; return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+
+    tunnel_apply > /dev/null
+    run cat "$GUARD_STATE_DIR/svcroute.tables"
+    assert_output 'anthropic Wireguard0 -'
+    run guard_list_svcroute
+    refute_line --partial 'lookup 2000'
+    assert_line --partial 'from all to 153.61.0.0/16 prohibit'
 }

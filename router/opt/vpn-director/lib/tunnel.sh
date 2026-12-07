@@ -155,7 +155,7 @@ _tunnel_init() {
     iftunnel_init
     local tables_list
     _tunnel_vpd_rc=0
-    tables_list="$(vpd_tunnels)" || _tunnel_vpd_rc=$?
+    tables_list="$(vpd_tunnels_inventory)" || _tunnel_vpd_rc=$?
 
     # Single-line, space-separated (for matching)
     _tunnel_valid_tables="$(printf '%s\n' "$tables_list" | xargs)"
@@ -169,19 +169,11 @@ _tunnel_init() {
     _tunnel_initialized=1
 }
 
-# _tunnel_fw_inventory_unavailable - returns 0 iff firmware tunnel inventory is degraded or
-# unavailable (vpd_tunnels returned non-zero rc, e.g. unreadable Merlin rt_tables, OR a non-Merlin
-# platform such as KeeneticOS returned zero firmware tunnels due to silent RCI). An authoritative
-# empty Merlin rt_tables (vpd_tunnels rc 0 with 0 firmware tunnels) returns 1.
+# _tunnel_fw_inventory_unavailable - returns 0 iff firmware tunnel inventory could not be read
+# (vpd_tunnels_inventory returned non-zero rc: unreadable Merlin rt_tables or silent/invalid
+# Keenetic RCI). An authoritative empty list on either platform (rc 0) returns 1.
 _tunnel_fw_inventory_unavailable() {
-    (( ${_tunnel_vpd_rc:-0} != 0 )) && return 0
-    local tid
-    for tid in $_tunnel_valid_tables; do
-        if [[ $tid != main ]] && ! iftunnel_is "$tid"; then
-            return 1
-        fi
-    done
-    [[ $(platform_name 2>/dev/null || true) != "merlin" ]]
+    (( ${_tunnel_vpd_rc:-0} != 0 ))
 }
 
 # -------------------------------------------------------------------------------------------------

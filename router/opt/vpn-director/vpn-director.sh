@@ -709,30 +709,40 @@ cmd_apply() {
 
         if ! _tunnel_director_stopped &&
            [[ $had_forced_routes -eq 1 || -n $forced_cidrs ]]; then
-            local escalate=0 other="${XRAY_CHAIN:-}" mark_in_place="" td_chain="${TUN_DIR_CHAIN:-TUN_DIR}"
-            if guard_fuse_blown; then
+            local escalate="" other="${XRAY_CHAIN:-}" mark_in_place="" td_chain="${TUN_DIR_CHAIN:-TUN_DIR}"
+            if [[ ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]] && guard_fuse_blown; then
                 log -l WARN "The firmware flushed the ip rules (the fuse's anchor at pref $GUARD_ANCHOR_PREF is gone); this apply runs in full"
-                escalate=1
+                escalate="all"
             elif [[ -n $other ]] && guard_layout_moved "$other"; then
                 log -l WARN "pref_base, mark_mask or mark_shift moved the direct rule from preference $(_guard_record direct) to $(guard_direct_pref) since the last apply; Xray's rules have to move with it, so this apply runs in full"
-                escalate=1
+                escalate="all"
             elif [[ -n $other ]] && mark_in_place=$(guard_direct_mark_moved "$other"); then
                 log -l WARN "direct_mark or a mark mask changed the direct mark from $mark_in_place to $(guard_direct_mark_hex) since the last apply; Xray's rules have to move with it, so this apply runs in full"
-                escalate=1
+                escalate="all"
             elif guard_layout_moved "$td_chain"; then
-                log -l WARN "pref_base, mark_mask or mark_shift moved the direct rule from preference $(_guard_record direct) to $(guard_direct_pref) since the last apply; Tunnel Director's rules have to move with it, so this apply runs in full"
-                escalate=1
+                log -l WARN "pref_base, mark_mask or mark_shift moved the direct rule from preference $(_guard_record direct) to $(guard_direct_pref) since the last apply; Tunnel Director's rules have to move with it, so this apply rebuilds Tunnel Director"
+                escalate="tunnel"
             elif mark_in_place=$(guard_direct_mark_moved "$td_chain"); then
-                log -l WARN "direct_mark or a mark mask changed the direct mark from $mark_in_place to $(guard_direct_mark_hex) since the last apply; Tunnel Director's rules have to move with it, so this apply runs in full"
-                escalate=1
+                log -l WARN "direct_mark or a mark mask changed the direct mark from $mark_in_place to $(guard_direct_mark_hex) since the last apply; Tunnel Director's rules have to move with it, so this apply rebuilds Tunnel Director"
+                escalate="tunnel"
             fi
 
-            if [[ $escalate -eq 1 ]]; then
+            if [[ $escalate == "all" ]]; then
                 # Bare command (no || or if !): preserve errexit on hard layout/config failures.
                 TPROXY_OFFLINE_APPLY=1 TUN_DIR_OFFLINE_APPLY=1 _apply_all_routing
                 if [[ -n $forced_cidrs ]]; then
                     _ensure_xray_forced_bypass_rule || bypass_ok=0
                 fi
+                _routes_cron_sync
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
+            elif [[ $escalate == "tunnel" ]]; then
+                # Only Tunnel Director is active (e.g. stop -> apply tunnel, stop xray, or TD-only
+                # router): rebuild Tunnel Director offline without restarting stopped Xray TPROXY.
+                if [[ -n $forced_cidrs ]]; then
+                    _ensure_xray_forced_bypass_rule || bypass_ok=0
+                fi
+                TUN_DIR_OFFLINE_APPLY=1 tunnel_apply
+                guard_fuse_settle tunnel
                 _routes_cron_sync
                 FWSNAP_SKIP_FILTER=1 fwsnap_save
             else

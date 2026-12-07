@@ -1794,8 +1794,8 @@ EOF
     isolate_stopped_markers
     disable_ipv6
 
-    # Stub vpd_tunnels and vpd_tunnel_iface via Keenetic RCI-like inventory
-    vpd_tunnels() { printf 'OpenVPN0\nWireguard0\nmain\n'; }
+    # Stub vpd_tunnels_inventory and vpd_tunnel_iface via Keenetic RCI-like inventory
+    vpd_tunnels_inventory() { printf 'OpenVPN0\nWireguard0\nmain\n'; }
     vpd_tunnel_iface() {
         case "$1" in
             OpenVPN0)   printf 'ovpn_br0\n' ;;
@@ -1881,7 +1881,7 @@ EOF
     disable_ipv6
 
     # Simulate ovpnc1 out of VPN Director policy mode (even if it were the only tunnel!)
-    vpd_tunnels() { printf 'main\n'; }
+    vpd_tunnels_inventory() { printf 'main\n'; }
     vpd_tunnel_unlisted_reason() {
         [[ $1 == "ovpnc1" ]] || return 1
         printf 'OpenVPN client 1 is not in VPN Director mode ("Redirect Internet traffic through tunnel" is "No")\n'
@@ -1914,13 +1914,13 @@ EOF
     assert_success
 }
 
-@test "vpnonly_apply: Keenetic RCI silence (vpd_tunnels prints only main) keeps -o nwg0 via vpd_tunnel_iface" {
+@test "vpnonly_apply: Keenetic RCI silence (vpd_tunnels_inventory fails with only main) keeps -o nwg0 via vpd_tunnel_iface" {
     export VPD_PLATFORM=keenetic
     setup_vpnonly_stateful
     isolate_stopped_markers
     disable_ipv6
 
-    vpd_tunnels() { printf 'main\n'; }
+    vpd_tunnels_inventory() { printf 'main\n'; return 1; }
     vpd_tunnel_unlisted_reason() { return 1; }
     vpd_tunnel_retired() { return 1; }
     vpd_tunnel_iface() {
@@ -4224,4 +4224,123 @@ EOF
     ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP> 1500"
     run vpnonly_routes_needs_repair
     assert_failure
+}
+
+@test "_vpnonly_live_xray_chains and vpnonly_apply: detect prior custom Xray chain even when chain, clients_ipset, and bypass_ipset all change" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    # Old custom Xray chain hooked into mangle PREROUTING with custom ipsets and standard TPROXY mark/port,
+    # missing Rule 4b, alongside an unrelated third-party CLASH_TPROXY chain.
+    iptables -t mangle -N MY_OLD_XRAY
+    iptables -t mangle -A MY_OLD_XRAY -m set ! --match-set OLD_CLIENTS src -j RETURN
+    iptables -t mangle -A MY_OLD_XRAY -m set --match-set OLD_BYPASS dst -j RETURN
+    iptables -t mangle -A MY_OLD_XRAY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -I PREROUTING 1 -i br0 -j MY_OLD_XRAY
+
+    iptables -t mangle -N CLASH_TPROXY
+    iptables -t mangle -A CLASH_TPROXY -m set ! --match-set CLASH_LAN src -j RETURN
+    iptables -t mangle -A CLASH_TPROXY -p tcp -j TPROXY --on-port 7893 --tproxy-mark 0x1/0x1
+    iptables -t mangle -I PREROUTING 2 -i br0 -j CLASH_TPROXY
+
+    # Config simultaneously renamed chain, clients_ipset, and bypass_ipset before apply vpn-only.
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_CHAIN="MY_NEW_XRAY"
+    XRAY_CLIENTS_IPSET="NEW_CLIENTS"
+    XRAY_BYPASS_IPSET="NEW_BYPASS"
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+
+    run _vpnonly_live_xray_chains MY_NEW_XRAY
+    assert_success
+    assert_line "MY_OLD_XRAY"
+    refute_line "CLASH_TPROXY"
+
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX XRAY_CHAIN XRAY_CLIENTS_IPSET XRAY_BYPASS_IPSET
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.bypass_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+}
+
+@test "vpnonly_apply: Keenetic authoritative empty RCI fails closed for Wireguard0 even when nwg0 is UP, while RCI down keeps convention" {
+    export VPD_PLATFORM=keenetic
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    ip_links "nwg0 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    # Authoritative empty RCI response ({}, rc 0) -> Wireguard0 is NOT listed -> fail closed (no -o nwg0).
+    _rci_get() {
+        case "${1:-}" in
+            show/interface) printf '{}\n'; return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=Wireguard0"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic="
+    run iptables -t filter -S VPD_VPN_ONLY
+    refute_line --partial "-o nwg0 -j RETURN"
+    assert_line --partial "-d 153.61.0.0/16 -j REJECT"
+
+    # Actual RCI outage (_rci_get fails, rc 1) -> convention nwg0 still tolerated.
+    _rci_get() { return 1; }
+    run vpnonly_apply
+    assert_success
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic=nwg0"
+    run iptables -t filter -S VPD_VPN_ONLY
+    assert_line --partial "-d 153.61.0.0/16 -o nwg0 -j RETURN"
+}
+
+@test "vpnonly_routes_needs_repair: flags forced service with table - and empty ROUTE_IFACES once its tunnel becomes listed, without churning while unlisted" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    export TUN_DIR_TABLES="$BATS_TEST_TMPDIR/tun_dir_tables"
+    ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500"
+
+    # 1. Initial apply while ovpnc1 is NOT in VPN Director mode (rgw=0): ROUTE_IFACES is empty and svcroute table is "-".
+    nvram() {
+        [[ $* == "get vpn_client1_rgw" ]] && { printf '0\n'; return 0; }
+        command nvram "$@"
+    }
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 - 0
+    printf '%s\n' '0 ovpnc1' > "$TUN_DIR_TABLES"
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic="
+
+    # While ovpnc1 is STILL unlisted (rgw=0), ensure-routes must NOT churn (rc 1).
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 2. Operator switches ovpnc1 to VPN Director mode (rgw=2), without full apply rewriting ROUTE_IFACES:
+    #    ensure-routes MUST detect that ovpnc1 is now listed and return 0 (needs repair).
+    nvram() {
+        [[ $* == "get vpn_client1_rgw" ]] && { printf '2\n'; return 0; }
+        command nvram "$@"
+    }
+    run vpnonly_routes_needs_repair
+    assert_success
 }

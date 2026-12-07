@@ -43,6 +43,8 @@ _iftunnel_rejected=""
 _iftunnel_platform_asked=0
 _iftunnel_platform_list=""
 _iftunnel_platform_rc=0
+_iftunnel_inventory_asked=0
+_iftunnel_inventory_rc=0
 
 # _iftunnel_warn <message> - a WARN where log exists; configure.sh has no common.sh.
 _iftunnel_warn() {
@@ -81,13 +83,22 @@ iftunnel_init() {
     _iftunnel_valid=""
     _iftunnel_rejected=""
     _iftunnel_platform_asked=0
+    _iftunnel_inventory_asked=0
     [[ -n $raw ]] || return 0
 
-    # Asked once per list, and kept with its status for vpd_tunnels. A platform that cannot
-    # answer rejects nothing on its count.
+    # Asked once per list, and kept with its status for vpd_tunnels / vpd_tunnels_inventory.
+    # A platform that cannot answer rejects nothing on its count.
     _iftunnel_platform_rc=0
-    _iftunnel_platform_list="$(platform_tunnels 2>/dev/null)" || _iftunnel_platform_rc=$?
+    _iftunnel_inventory_rc=0
+    if declare -F platform_tunnels_inventory >/dev/null 2>&1; then
+        _iftunnel_platform_list="$(platform_tunnels_inventory 2>/dev/null)" || _iftunnel_inventory_rc=$?
+        _iftunnel_platform_rc=$_iftunnel_inventory_rc
+    else
+        _iftunnel_platform_list="$(platform_tunnels 2>/dev/null)" || _iftunnel_platform_rc=$?
+        _iftunnel_inventory_rc=$_iftunnel_platform_rc
+    fi
     _iftunnel_platform_asked=1
+    _iftunnel_inventory_asked=1
     platform_ids=" $(printf '%s\n' "$_iftunnel_platform_list" | xargs || true) "
     lan=" $(platform_lan_ifaces 2>/dev/null | xargs || true) "
     wan="$(platform_wan_if 2>/dev/null)" || wan=""
@@ -472,6 +483,29 @@ vpd_tunnels() {
     if [[ $_iftunnel_platform_asked -eq 1 ]]; then
         list="$_iftunnel_platform_list"
         rc="$_iftunnel_platform_rc"
+    else
+        list="$(platform_tunnels)" || rc=$?
+    fi
+    while IFS= read -r id; do
+        [[ -n $id && $id != main ]] || continue
+        printf '%s\n' "$id"
+    done <<< "$list"
+    iftunnel_list
+    printf '%s\n' main
+    return "$rc"
+}
+
+# vpd_tunnels_inventory - same output as vpd_tunnels, but returns 1 whenever the platform's
+# firmware tunnel inventory failed (Merlin unreadable rt_tables, Keenetic silent/invalid RCI)
+# and 0 on an authoritative list (including empty). Reuses iftunnel_init's cached query.
+vpd_tunnels_inventory() {
+    local list rc=0 id
+    iftunnel_init
+    if [[ $_iftunnel_inventory_asked -eq 1 ]]; then
+        list="$_iftunnel_platform_list"
+        rc="$_iftunnel_inventory_rc"
+    elif declare -F platform_tunnels_inventory >/dev/null 2>&1; then
+        list="$(platform_tunnels_inventory)" || rc=$?
     else
         list="$(platform_tunnels)" || rc=$?
     fi

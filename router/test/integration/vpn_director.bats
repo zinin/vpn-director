@@ -3884,19 +3884,18 @@ EOF
         cmd_apply
     ' -- "$SCRIPTS_DIR/vpn-director.sh"
     assert_success
-    assert_output --partial "pref_base, mark_mask or mark_shift moved the direct rule from preference 16894 to 20510 since the last apply; Tunnel Director's rules have to move with it, so this apply runs in full"
+    assert_output --partial "pref_base, mark_mask or mark_shift moved the direct rule from preference 16894 to 20510 since the last apply; Tunnel Director's rules have to move with it, so this apply rebuilds Tunnel Director"
     refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    # Stopped Xray must remain stopped (not restarted by TD-only layout escalation).
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_failure
     run ip rule show
     assert_line $'20000:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
     assert_line $'20510:\tfrom all fwmark 0x200/0x200 lookup main'
     assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2001'
     refute_line --regexp '^16[0-9]{3}:'
 
-    # 2. direct_mark changed on a Tunnel-Director-only router again.
-    run_cli stop xray
-    assert_success
-    run iptables -t mangle -S XRAY_TPROXY
-    assert_failure
+    # 2. direct_mark changed on the same Tunnel-Director-only router (Xray is still stopped).
     forced_cfg '.advanced.tunnel_director.pref_base = 20000 | .advanced.tunnel_director.direct_mark = "0x400" | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
     run bash -c '
         script=$1
@@ -3907,8 +3906,10 @@ EOF
         cmd_apply
     ' -- "$SCRIPTS_DIR/vpn-director.sh"
     assert_success
-    assert_output --partial "direct_mark or a mark mask changed the direct mark from 0x200 to 0x400 since the last apply; Tunnel Director's rules have to move with it, so this apply runs in full"
+    assert_output --partial "direct_mark or a mark mask changed the direct mark from 0x200 to 0x400 since the last apply; Tunnel Director's rules have to move with it, so this apply rebuilds Tunnel Director"
     refute_output --partial "UNEXPECTED_ENSURE_IPSETS"
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_failure
     run ip rule show
     assert_line $'20510:\tfrom all fwmark 0x400/0x400 lookup main'
     run iptables -t mangle -S TUN_DIR
@@ -4505,4 +4506,36 @@ EOF
     run ip route show table 2001
     assert_line --partial 'default'
     assert_line --partial 'dev tun11'
+}
+
+@test "vpn-director: stop -> apply tunnel -> pref_base change -> apply vpn-only moves Tunnel Director without restarting stopped Xray" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+
+    run_cli apply
+    assert_success
+    run_cli stop
+    assert_success
+    [ -f "$VPD_STOPPED_FILE" ]
+    run_cli apply tunnel
+    assert_success
+    [ -f "$VPD_STOPPED_FILE" ]
+    [ -f "$TUN_DIR_STARTED_FILE" ]
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_failure
+
+    # Move pref_base while Xray is stopped and only Tunnel Director is running.
+    forced_cfg '.advanced.tunnel_director.pref_base = 20000 | .vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+
+    # Global stop marker stays, Xray stays stopped (not re-enabled!), and TD/svcroute moved to 20000/19998.
+    [ -f "$VPD_STOPPED_FILE" ]
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_failure
+    run ip rule show
+    assert_line $'20000:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+    assert_line $'20510:\tfrom all fwmark 0x200/0x200 lookup main'
+    assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2001'
+    refute_line --regexp '^16[0-9]{3}:'
 }

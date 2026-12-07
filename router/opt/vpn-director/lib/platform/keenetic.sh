@@ -95,16 +95,36 @@ platform_email_supported() {
 # Clear of the firmware's tables (42+ for connection policies, 4096, 16386).
 KEENETIC_TABLE_BASE=2000
 
+# _keenetic_tunnels_query - query NDM RCI once for OpenVPN/WireGuard tunnels, printing
+# "main" last. Returns 1 when RCI did not answer or returned invalid JSON, and 0 on an
+# authoritative answer (including zero VPN interfaces).
+_keenetic_tunnels_query() {
+    local json ids
+    json="$(_rci_get show/interface)" || {
+        printf '%s\n' main
+        return 1
+    }
+    ids="$(printf '%s' "$json" | jq -r '
+        to_entries[] | select(.value.type == "OpenVPN" or .value.type == "Wireguard") | .key' 2>/dev/null)" || {
+        printf '%s\n' main
+        return 1
+    }
+    [[ -z $ids ]] || printf '%s\n' "$ids"
+    printf '%s\n' main
+    return 0
+}
+
 # Ids are NDM interface ids (OpenVPN0, Wireguard1) - the keys of "show
 # interface" - and main is always last, as on Merlin. NDM not answering means
-# only main (spec 13): every configured tunnel is then skipped with a WARN.
+# only main with rc 0 (spec 13): every configured tunnel is then skipped with a WARN.
 platform_tunnels() {
-    local json
-    if json="$(_rci_get show/interface)"; then
-        printf '%s' "$json" | jq -r '
-            to_entries[] | select(.value.type == "OpenVPN" or .value.type == "Wireguard") | .key' 2>/dev/null || true
-    fi
-    printf '%s\n' main
+    _keenetic_tunnels_query || true
+}
+
+# Same output as platform_tunnels, but propagates rc 1 when RCI could not be read so
+# callers can distinguish an authoritative empty Keenetic inventory from an RCI outage.
+platform_tunnels_inventory() {
+    _keenetic_tunnels_query
 }
 
 # Every OpenVPN and WireGuard interface RCI lists is one Tunnel Director may

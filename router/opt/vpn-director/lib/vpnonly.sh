@@ -611,14 +611,11 @@ _vpnonly_iface_safe() {
     return 0
 }
 
-# _vpnonly_fw_inventory_unavailable <vpd_rc> <has_fw_tunnels> - returns 0 iff firmware tunnel
-# inventory is degraded or unavailable (vpd_tunnels returned non-zero rc, e.g. unreadable Merlin
-# rt_tables, OR a non-Merlin platform like KeeneticOS returned zero firmware tunnels due to silent
-# RCI). An authoritative empty Merlin rt_tables (vpd_rc == 0, has_fw_tunnels == 0) returns 1.
+# _vpnonly_fw_inventory_unavailable <vpd_rc> - returns 0 iff firmware tunnel inventory failed
+# (vpd_tunnels_inventory returned non-zero rc: unreadable Merlin rt_tables or silent/invalid
+# Keenetic RCI). An authoritative empty list on either platform (rc 0) returns 1.
 _vpnonly_fw_inventory_unavailable() {
-    local vpd_rc="${1:-0}" has_fw="${2:-0}"
-    (( vpd_rc != 0 )) && return 0
-    (( has_fw == 0 )) && [[ $(platform_name 2>/dev/null || true) != "merlin" ]]
+    (( ${1:-0} != 0 ))
 }
 
 # _vpnonly_resolve_target_iface <svc> <tunnel> <vpd_set> <fw_inv_unavail> <lan_list> <wan_if> [fw_vpn_patterns] [quiet]
@@ -1392,24 +1389,56 @@ _vpnonly_tunnel_director_stopped() {
     return 1
 }
 
+# _vpnonly_tproxy_rule_matches <tgt_out> <port> <mark> - returns 0 iff any -j TPROXY rule in
+# <tgt_out> matches VPN Director's configured (or default 12345 / 0x100/0x100) TPROXY port+mark.
+_vpnonly_tproxy_rule_matches() {
+    local tgt_out="$1" port="$2" mark="$3" tline
+    while IFS= read -r tline; do
+        [[ "$tline " == *" -j TPROXY "* ]] || continue
+        if [[ -n $port && -n $mark ]] &&
+           [[ "$tline " == *" --on-port ${port} "* && "$tline " == *" --tproxy-mark ${mark} "* ]]; then
+            return 0
+        fi
+        if [[ "$tline " == *" --on-port 12345 "* && "$tline " == *" --tproxy-mark 0x100/0x100 "* ]]; then
+            return 0
+        fi
+    done <<< "$tgt_out"
+    return 1
+}
+
 # _vpnonly_live_xray_chains [chain] - print active mangle chains owned by VPN Director Xray (one
 # per line):
 #   1. <chain> when it exists or mangle PREROUTING jumps to it,
 #   2. <chain>_NEW when mangle PREROUTING jumps to it,
 #   3. any prior Xray chain recorded in vpn_only.state (XRAY_CHAIN / XRAY_CHAIN_NEW) still jumped
 #      to from mangle PREROUTING,
-#   4. any other user chain jumped to from mangle PREROUTING that carries both -j TPROXY AND a
-#      VPN Director Xray ipset signature (XRAY_CLIENTS_IPSET / XRAY_CLIENTS, XRAY_BYPASS_IPSET /
-#      TPROXY_BYPASS, or VPD_VPN_ONLY_FORCED), so a renamed VPN Director Xray chain is caught even
-#      on first apply without touching unrelated third-party TPROXY chains.
+#   4. any other user chain jumped to from mangle PREROUTING that carries -j TPROXY AND matches
+#      VPN Director ownership (previously snapshotted in mangle.rules, carries a VPN Director
+#      ipset signature, or uses VPN Director's TPROXY port+mark), so a renamed chain is caught
+#      even if chain, clients_ipset, and bypass_ipset all changed together while unrelated
+#      third-party TPROXY chains stay untouched.
 # Returns 1 (fail-closed) when mangle PREROUTING cannot be inspected.
 _vpnonly_live_xray_chains() {
     local chain="${1:-}" shadow="" state_chain="" state_shadow="" prerouting="" line tgt tgt_out seen=" "
     local clients_set="${XRAY_CLIENTS_IPSET:-XRAY_CLIENTS}"
     local bypass_set="${XRAY_BYPASS_IPSET:-TPROXY_BYPASS}"
     local forced_set="${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
+    local tproxy_port="${XRAY_TPROXY_PORT:-12345}"
+    local fwmark_raw="${XRAY_FWMARK:-0x100}" fwmask_raw="${XRAY_FWMARK_MASK:-0x100}" tproxy_mark=""
+    local snap_chains=" " snap_file="${FWSNAP_DIR:-/tmp/vpn-director/fwsnap}/mangle.rules" sline sc
     local -a targets=() words=()
     local j t
+    if [[ $fwmark_raw =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ && $fwmask_raw =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]]; then
+        tproxy_mark="$(printf '0x%x/0x%x' "$((fwmark_raw))" "$((fwmask_raw))")"
+    fi
+    if [[ -f $snap_file && ! -L $snap_file && -O $snap_file ]]; then
+        while IFS= read -r sline; do
+            [[ $sline == "-A "* && "$sline " == *" -j TPROXY "* ]] || continue
+            sc="${sline#-A }"
+            sc="${sc%% *}"
+            [[ -z $sc || $snap_chains == *" $sc "* ]] || snap_chains+="$sc "
+        done < "$snap_file"
+    fi
     [[ -n $chain ]] && shadow="${chain}_NEW"
     state_chain="$(_vpnonly_state_get XRAY_CHAIN 2>/dev/null || true)"
     [[ -n $state_chain ]] && state_shadow="${state_chain}_NEW"
@@ -1452,11 +1481,13 @@ _vpnonly_live_xray_chains() {
         esac
         if tgt_out="$(iptables -t mangle -S "$tgt" 2>/dev/null)"; then
             if [[ $tgt_out$'\n' == *" -j TPROXY "* || $tgt_out$'\n' == *" -j TPROXY"$'\n'* ]]; then
-                if [[ $tgt_out$'\n' == *" -m set ! --match-set ${clients_set} src -j RETURN"$'\n'* ||
+                if [[ $snap_chains == *" $tgt "* ||
+                      $tgt_out$'\n' == *" -m set ! --match-set ${clients_set} src -j RETURN"$'\n'* ||
                       $tgt_out$'\n' == *" -m set ! --match-set XRAY_CLIENTS src -j RETURN"$'\n'* ||
                       $tgt_out$'\n' == *" -m set --match-set ${bypass_set} dst -j RETURN"$'\n'* ||
                       $tgt_out$'\n' == *" -m set --match-set TPROXY_BYPASS dst -j RETURN"$'\n'* ||
-                      $tgt_out$'\n' == *" -m set --match-set ${forced_set} dst -j RETURN"$'\n'* ]]; then
+                      $tgt_out$'\n' == *" -m set --match-set ${forced_set} dst -j RETURN"$'\n'* ]] ||
+                   _vpnonly_tproxy_rule_matches "$tgt_out" "$tproxy_port" "$tproxy_mark"; then
                     seen+="$tgt "
                     targets+=("$tgt")
                 fi
@@ -2387,11 +2418,23 @@ vpnonly_apply() {
     local route_max
     route_max="$(_vpnonly_route_max "$route_max_raw")"
 
-    local xray_chain_val="${XRAY_CHAIN:-}"
+    local xray_chain_val="${XRAY_CHAIN:-}" prev_xray_chain=""
+    prev_xray_chain="$(_vpnonly_state_get XRAY_CHAIN 2>/dev/null || true)"
     if (( _VPNONLY_RES_RECOVERED == 1 )) && [[ -z $xray_chain_val ]]; then
-        xray_chain_val="$(_vpnonly_state_get XRAY_CHAIN || true)"
+        xray_chain_val="$prev_xray_chain"
     fi
     xray_chain_val="${xray_chain_val:-XRAY_TPROXY}"
+    if [[ -n $prev_xray_chain && $prev_xray_chain != "$xray_chain_val" ]]; then
+        local pre_out=""
+        if pre_out="$(iptables -t mangle -S PREROUTING 2>/dev/null)"; then
+            if [[ $'\n'$pre_out$'\n' == *" -j ${prev_xray_chain}"$'\n'* ||
+                  $'\n'$pre_out$'\n' == *" -j ${prev_xray_chain}_NEW"$'\n'* ]] &&
+               [[ $'\n'$pre_out$'\n' != *" -j ${xray_chain_val}"$'\n'* &&
+                  $'\n'$pre_out$'\n' != *" -j ${xray_chain_val}_NEW"$'\n'* ]]; then
+                xray_chain_val="$prev_xray_chain"
+            fi
+        fi
+    fi
 
     if [[ $(platform_ipv6_enabled 2>/dev/null || printf '0') == "1" ]]; then
         log -l WARN "Router IPv6 is enabled; VPN-only direct block protects IPv4 only"
@@ -2408,23 +2451,15 @@ vpnonly_apply() {
     [[ -z $_VPNONLY_RES_WARN ]] || err_msgs+=("$_VPNONLY_RES_WARN")
 
     if (( ${#_VPNONLY_RES_ROUTES[@]} > 0 )); then
-        local if_raw vpd_raw tid if_set=" " vpd_set=" " has_fw_tunnels=0 vpd_rc=0 fw_inv_unavail=0
+        local vpd_raw tid vpd_set=" " vpd_rc=0 fw_inv_unavail=0
         local lan_raw lan_list wan_if fw_vpn_patterns
-        if_raw="$(iftunnel_list 2>/dev/null || true)"
-        while IFS= read -r tid; do
-            [[ -n $tid ]] || continue
-            if_set+="$tid "
-        done <<< "$if_raw"
 
-        vpd_raw="$(vpd_tunnels 2>/dev/null)" || vpd_rc=$?
+        vpd_raw="$(vpd_tunnels_inventory 2>/dev/null)" || vpd_rc=$?
         while IFS= read -r tid; do
             [[ -n $tid ]] || continue
             vpd_set+="$tid "
-            if [[ $tid != main && $if_set != *" $tid "* ]]; then
-                has_fw_tunnels=1
-            fi
         done <<< "$vpd_raw"
-        _vpnonly_fw_inventory_unavailable "$vpd_rc" "$has_fw_tunnels" && fw_inv_unavail=1
+        _vpnonly_fw_inventory_unavailable "$vpd_rc" && fw_inv_unavail=1
 
         lan_raw="$(platform_lan_ifaces 2>/dev/null || true)"
         lan_list=" ${lan_raw//$'\n'/ } "
@@ -2561,23 +2596,15 @@ vpnonly_filter_ifaces_stale() {
     (
         _iftunnel_checked_once=0
         iftunnel_init
-        local if_raw vpd_raw tid if_set=" " vpd_set=" " has_fw_tunnels=0 vpd_rc=0 fw_inv_unavail=0
+        local vpd_raw tid vpd_set=" " vpd_rc=0 fw_inv_unavail=0
         local lan_raw lan_list wan_if fw_vpn_patterns
-        if_raw="$(iftunnel_list 2>/dev/null || true)"
-        while IFS= read -r tid; do
-            [[ -n $tid ]] || continue
-            if_set+="$tid "
-        done <<< "$if_raw"
 
-        vpd_raw="$(vpd_tunnels 2>/dev/null)" || vpd_rc=$?
+        vpd_raw="$(vpd_tunnels_inventory 2>/dev/null)" || vpd_rc=$?
         while IFS= read -r tid; do
             [[ -n $tid ]] || continue
             vpd_set+="$tid "
-            if [[ $tid != main && $if_set != *" $tid "* ]]; then
-                has_fw_tunnels=1
-            fi
         done <<< "$vpd_raw"
-        _vpnonly_fw_inventory_unavailable "$vpd_rc" "$has_fw_tunnels" && fw_inv_unavail=1
+        _vpnonly_fw_inventory_unavailable "$vpd_rc" && fw_inv_unavail=1
 
         lan_raw="$(platform_lan_ifaces 2>/dev/null || true)"
         lan_list=" ${lan_raw//$'\n'/ } "
@@ -2907,6 +2934,7 @@ vpnonly_routes_needs_repair() {
         return 0
     fi
     local routes_str route_ifaces_str tables_content tok svc tun rec_tun rec_tbl rec_iface r_svc _r_rest
+    local inv_checked=0 inv_set=" " inv_lan=" " inv_wan="" inv_fw_pat=""
     local -a route_toks=()
     routes_str="$(_vpnonly_state_get ROUTES || true)"
     route_ifaces_str="$(_vpnonly_state_get ROUTE_IFACES || true)"
@@ -2952,22 +2980,59 @@ vpnonly_routes_needs_repair() {
                 done
             fi
         fi
-        if [[ -n $tun && $rec_tbl == "-" && -n $rec_iface ]] && _vpnonly_iface_is_up "$rec_iface"; then
-            # Recorded with table "-" (prohibit-only: its tunnel was not listed when routing last
-            # ran) while its ROUTE_IFACES interface is UP: a full apply that rewrote ROUTE_IFACES
-            # can still end before routing (another tunnel's missing country list). A slot of the
-            # tunnel whose table holds no default route is then repaired like a recorded table
-            # whose interface is UP; no slot (slot-starved) or a default in place repairs nothing.
-            local td_tables="${TUN_DIR_TABLES:-/tmp/tunnel_director/tun_dir_tables}" s_idx s_id s_tbl
+        if [[ -n $tun && $rec_tbl == "-" ]] && _vpnonly_tunnel_id_valid "$tun"; then
+            local td_tables="${TUN_DIR_TABLES:-/tmp/tunnel_director/tun_dir_tables}" s_idx s_id s_tbl slot_found=0
             if [[ -f $td_tables && ! -L $td_tables ]]; then
                 while read -r s_idx s_id _; do
                     [[ $s_id == "$rec_tun" && $s_idx =~ ^[0-9]+$ ]] || continue
+                    slot_found=1
+                    break
+                done < "$td_tables"
+            fi
+            if [[ -n $rec_iface ]]; then
+                # Recorded with table "-" (prohibit-only) while its ROUTE_IFACES interface is UP:
+                # a slot whose table holds no default route is repaired offline; no slot
+                # (slot-starved), a default in place (prefix-capped), or interface down stays quiet.
+                if (( slot_found == 1 )) && _vpnonly_iface_is_up "$rec_iface"; then
                     if s_tbl="$(vpd_tunnel_slot_table "$rec_tun" "$s_idx" 2>/dev/null)" &&
                        ! _vpnonly_table_has_default "$s_tbl"; then
                         return 0
                     fi
-                    break
-                done < "$td_tables"
+                fi
+            elif (( slot_found == 1 )); then
+                # Recorded with table "-" AND empty ROUTE_IFACES (tunnel was unlisted on prior
+                # apply): lazily re-check live tunnel inventory so if the tunnel has since appeared
+                # and resolves to a safe interface, ensure-routes repairs via offline apply vpn-only
+                # without waiting for a manual apply.
+                if (( inv_checked == 0 )); then
+                    inv_checked=1
+                    inv_set=" $(
+                        if [[ -z ${TUN_DIR_INTERFACES:-} && -f ${VPD_CONFIG_FILE:-/opt/vpn-director/vpn-director.json} ]]; then
+                            TUN_DIR_INTERFACES="$(iftunnel_read_config "${VPD_CONFIG_FILE:-/opt/vpn-director/vpn-director.json}" 2>/dev/null || true)"
+                        fi
+                        _iftunnel_checked_once=0
+                        iftunnel_init
+                        vpd_tunnels_inventory 2>/dev/null | grep -vxF main | tr '\n' ' ' || true
+                    ) "
+                    inv_lan=" $(platform_lan_ifaces 2>/dev/null | tr '\n' ' ') "
+                    inv_wan="$(platform_wan_if 2>/dev/null || true)"
+                    inv_fw_pat="$(platform_vpn_iface_patterns 2>/dev/null || true)"
+                fi
+                if [[ $inv_set == *" $tun "* ]]; then
+                    if (
+                        if [[ -z ${TUN_DIR_INTERFACES:-} && -f ${VPD_CONFIG_FILE:-/opt/vpn-director/vpn-director.json} ]]; then
+                            TUN_DIR_INTERFACES="$(iftunnel_read_config "${VPD_CONFIG_FILE:-/opt/vpn-director/vpn-director.json}" 2>/dev/null || true)"
+                        fi
+                        _iftunnel_checked_once=0
+                        iftunnel_init
+                        cand_safe_pat=""
+                        iftunnel_is "$tun" || cand_safe_pat="$inv_fw_pat"
+                        cand_iface="$(vpd_tunnel_iface "$tun" 2>/dev/null)" &&
+                            _vpnonly_iface_safe "$cand_iface" "$inv_lan" "$inv_wan" "$cand_safe_pat"
+                    ); then
+                        return 0
+                    fi
+                fi
             fi
         fi
     done

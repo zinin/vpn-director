@@ -34,6 +34,7 @@ const vpnOnlyError = ref('')
 const showReconnectHint = ref(false)
 const platformTunnels = ref<PlatformTunnel[]>([])
 const platformLoaded = ref(false)
+const platformLoading = ref(false)
 const platformError = ref('')
 const pendingPolicy = ref<{ id: string; value: string } | null>(null)
 let unmounted = false
@@ -114,7 +115,7 @@ function shownPolicyValue(svc: VPNOnlyServiceItem): string {
 }
 
 function servicePolicyOptions(svc: VPNOnlyServiceItem): VPNOnlyPolicyOption[] {
-  const awaitingPlatform = !platformLoaded.value && !platformError.value
+  const awaitingPlatform = platformLoading.value || (!platformLoaded.value && !platformError.value)
   const opts: VPNOnlyPolicyOption[] = [
     { value: 'off', label: 'Off' },
     { value: 'block', label: 'Block direct WAN (any VPN)' },
@@ -262,6 +263,7 @@ function confirmUnlistedTunnel(svc: VPNOnlyServiceItem, tunnel: string): boolean
 async function loadPlatform() {
   if (unmounted) return
   const request = ++platformRequest
+  platformLoading.value = true
   try {
     const resp = await api.getPlatform()
     if (unmounted || request !== platformRequest) return
@@ -273,6 +275,10 @@ async function loadPlatform() {
     platformTunnels.value = []
     platformError.value = e.response?.data?.error || e.message
     platformLoaded.value = false
+  } finally {
+    if (!unmounted && request === platformRequest) {
+      platformLoading.value = false
+    }
   }
 }
 
@@ -389,7 +395,7 @@ async function onPolicyChange(svc: VPNOnlyServiceItem, event: Event) {
       select.value = prevValue
       return
     }
-    if (!platformLoaded.value && !platformError.value) {
+    if (platformLoading.value || (!platformLoaded.value && !platformError.value)) {
       select.value = prevValue
       return
     }
@@ -688,10 +694,10 @@ onUnmounted(() => {
       <div class="card-title vpnonly-title">VPN-Only Services</div>
       <button
         class="btn btn-blue vpnonly-refresh"
-        :disabled="vpnOnlyLoading || !!vpnOnlyBusy"
+        :disabled="vpnOnlyLoading || platformLoading || !!vpnOnlyBusy"
         @click="refreshVPNOnly()"
       >
-        {{ vpnOnlyLoading ? '...' : '⟳ Refresh' }}
+        {{ vpnOnlyLoading || platformLoading ? '...' : '⟳ Refresh' }}
       </button>
     </div>
 
