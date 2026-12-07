@@ -4172,3 +4172,56 @@ EOF
     run vpnonly_routes_needs_repair
     assert_failure
 }
+
+# A forced service whose last svcroute sync recorded table "-" (prohibit-only rules: Merlin's ovpnc1
+# outside "VPN Director (policy rules)" mode) while its tunnel is listed and UP now: the hook's full
+# apply rewrote ROUTE_IFACES (tun11), then ended on another tunnel's missing country list before
+# routing. Once the tunnel holds a slot whose table has no default route, the offline apply vpn-only
+# installs it. A slot-starved service (no slot), a slot table with its default route (a prefix-capped
+# service, its route in place) and a tunnel that is down call for nothing.
+@test "vpnonly_routes_needs_repair: flags a service recorded with table - whose UP tunnel holds a slot without a default route" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    export TUN_DIR_TABLES="$BATS_TEST_TMPDIR/tun_dir_tables"
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 - 0
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    assert_equal "$(_vpnonly_state_get ROUTES)" "anthropic=ovpnc1"
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic=tun11"
+    [ -n "$(_vpnonly_state_get FORCED_CIDRS)" ]
+    assert_equal "$(cat "$GUARD_STATE_DIR/svcroute.tables")" "anthropic ovpnc1 -"
+    run _vpnonly_forced_bypass_needs_repair
+    assert_failure
+    ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500"
+
+    # 1. tun11 UP, ovpnc1 in slot 1 (table 2001) with no default route -> needs repair (rc 0).
+    printf '%s\n' '0 wgc1' '1 ovpnc1' > "$TUN_DIR_TABLES"
+    run vpnonly_routes_needs_repair
+    assert_success
+
+    # 2. No slot for ovpnc1 (slot-starved) -> nothing to repair here (rc 1).
+    printf '%s\n' '0 wgc1' > "$TUN_DIR_TABLES"
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 3. The slot's table holds its default route -> nothing to repair here (rc 1).
+    printf '%s\n' '0 wgc1' '1 ovpnc1' > "$TUN_DIR_TABLES"
+    ip -4 route replace default via 10.8.0.1 dev tun11 table 2001
+    run vpnonly_routes_needs_repair
+    assert_failure
+    ip route flush table 2001
+
+    # 4. tun11 down -> nothing to repair here (rc 1).
+    ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP> 1500"
+    run vpnonly_routes_needs_repair
+    assert_failure
+}

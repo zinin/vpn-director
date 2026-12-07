@@ -2871,8 +2871,11 @@ vpnonly_needs_repair() {
 #   2. any CIDR in FORCED_CIDRS is missing from VPD_VPN_ONLY_FORCED or any active Xray chain lacks
 #      Rule 4b before -j TPROXY,
 #   3. ROUTES in vpn_only.state disagrees with $GUARD_STATE_DIR/svcroute.tables (e.g. tunnel switch
-#      rolled back in guard_sync_svcroute), OR
-#   4. $GUARD_STATE_DIR/svcroute.lines is missing/untrusted, the ordered sequence of live svcroute
+#      rolled back in guard_sync_svcroute),
+#   4. a forced service recorded with table "-" in svcroute.tables (prohibit-only rules: its tunnel
+#      was not listed) has its ROUTE_IFACES interface UP while its tunnel holds a slot in
+#      TUN_DIR_TABLES whose table (vpd_tunnel_slot_table) has no default route, OR
+#   5. $GUARD_STATE_DIR/svcroute.lines is missing/untrusted, the ordered sequence of live svcroute
 #      rules at active_pref differs from svcroute.lines, or stale svcroute prefs linger.
 # Returns 1 when healthy, inactive, or Tunnel Director is stopped.
 # -------------------------------------------------------------------------------------------------
@@ -2947,6 +2950,24 @@ vpnonly_routes_needs_repair() {
                         fi
                     done < "$rfile"
                 done
+            fi
+        fi
+        if [[ -n $tun && $rec_tbl == "-" && -n $rec_iface ]] && _vpnonly_iface_is_up "$rec_iface"; then
+            # Recorded with table "-" (prohibit-only: its tunnel was not listed when routing last
+            # ran) while its ROUTE_IFACES interface is UP: a full apply that rewrote ROUTE_IFACES
+            # can still end before routing (another tunnel's missing country list). A slot of the
+            # tunnel whose table holds no default route is then repaired like a recorded table
+            # whose interface is UP; no slot (slot-starved) or a default in place repairs nothing.
+            local td_tables="${TUN_DIR_TABLES:-/tmp/tunnel_director/tun_dir_tables}" s_idx s_id s_tbl
+            if [[ -f $td_tables && ! -L $td_tables ]]; then
+                while read -r s_idx s_id _; do
+                    [[ $s_id == "$rec_tun" && $s_idx =~ ^[0-9]+$ ]] || continue
+                    if s_tbl="$(vpd_tunnel_slot_table "$rec_tun" "$s_idx" 2>/dev/null)" &&
+                       ! _vpnonly_table_has_default "$s_tbl"; then
+                        return 0
+                    fi
+                    break
+                done < "$td_tables"
             fi
         fi
     done
