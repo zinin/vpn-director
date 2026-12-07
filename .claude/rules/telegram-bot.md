@@ -43,7 +43,7 @@ server/
 │   │   ├── subs.go           # /subs: refresh, rename, delete a subscription
 │   │   ├── update.go         # /update (self-update from GitHub)
 │   │   ├── lists.go          # The country-list question's button: update --accept
-│   │   ├── vpnonly.go        # /vpnonly command and vpnonly:set:<id>:on|off callbacks
+│   │   ├── vpnonly.go        # /vpnonly command, submenu (vpnonly:cfg/off/block/tun/tunyes/reapply/back), and legacy vpnonly:set:<id>:on|off callbacks
 │   │   ├── xray.go           # /xray (quick server switch)
 │   │   └── wizard_*.go       # /configure wizard handlers
 │   ├── logging/              # Logging
@@ -108,7 +108,7 @@ server/
 │   │   └── summary.go        # Import summaries and details
 │   ├── vpnconfig/            # VPN Director config
 │   │   ├── vpnconfig.go      # vpn-director.json, Server, the active and preferred server records
-│   │   ├── vpnonly.go        # Static VPN-only catalog (parity with lib/vpnonly-services.json), config helpers, runtime status JSON
+│   │   ├── vpnonly.go        # Static VPN-only catalog (parity with lib/vpnonly-services.json), policy/route helpers, custom MarshalJSON ("routes": {}), ReconcileVPNOnlyService, runtime status JSON
 │   │   ├── substore.go       # Subscription files: order, ids, names (twin of lib/substore.sh)
 │   │   └── subops.go         # Add, refresh, rename, delete a subscription inside a config-lock update
 │   ├── webapi/               # Web UI HTTP API — see webui.md
@@ -130,10 +130,10 @@ server/
 | `/subs` | `SubsHandler.HandleSubs` | Subscriptions with refresh, rename and delete buttons, each line saying when its list was last written (`changed 2 h ago`: a change, a manual refresh or a cleared error); a rename takes the chat's next message, ahead of the wizard and the other prompts, and any command, any button outside `/subs` or 5 minutes end it |
 | `/cancel` | `SubsHandler.HandleCancel` | Ends a rename that waits for its name |
 | `/clients` | `ClientsHandler.HandleClients` | LAN clients: pause, resume, move (🔀) and remove, and add |
-| `/vpnonly [<service> on\|off]` | `VPNOnlyHandler.HandleVPNOnly` | Show VPN-only direct-WAN block status with inline toggle buttons, or directly toggle `<service>` `on`/`off` |
+| `/vpnonly [<service> off\|on\|block\|<tunnel>]` | `VPNOnlyHandler.HandleVPNOnly` | Show VPN-only status with inline policy menu, or directly set `<service>` to `off`, `block` (`on`), or forced `<tunnel>` |
 | `/configure` | `WizardHandler.HandleConfigure` | Configuration wizard |
 | `/restart` | `StatusHandler.HandleRestart` | Restart VPN Director |
-| `/stop` | `StatusHandler.HandleStop` | Stop VPN Director (leaves active VPN-only direct-WAN block intact and appends a `/vpnonly` notice) |
+| `/stop` | `StatusHandler.HandleStop` | Stop VPN Director (stops forced-tunnel routing while leaving direct-WAN block intact and appending a `/vpnonly` notice) |
 | `/logs [bot\|vpn\|xray\|webui\|watchd\|all] [N]` | `MiscHandler.HandleLogs` | Recent logs (default: all, 20 lines) |
 | `/ip` | `MiscHandler.HandleIP` | External IP |
 | `/update` | `UpdateHandler.HandleUpdate` | Self-update to latest GitHub release |
@@ -189,12 +189,14 @@ the list.
 
 ## VPN-Only Services (`/vpnonly`)
 
-`VPNOnlyHandler` (`handler/vpnonly.go`) manages direct-WAN blocking for cataloged services (`vpnconfig.KnownVPNOnlyServices()`). The command is registered in `Bot.RegisterCommands()` (`"Block direct WAN to VPN-only services"`), listed in `/start` help (`handler/misc.go`), and clears active stateful prompts (`wizard`, `clients`, `exclude`, `subs`) in `bot/router.go`.
+`VPNOnlyHandler` (`handler/vpnonly.go`) manages per-service VPN-only policies (`off`, `block` direct WAN / any VPN, or `tunnel` forced routing) for cataloged services (`vpnconfig.KnownVPNOnlyServices()`). The command is registered in `Bot.RegisterCommands()`, listed in `/start` help (`handler/misc.go`), and clears active stateful prompts (`wizard`, `clients`, `exclude`, `subs`) in `bot/router.go`.
 
-- `/vpnonly` (no arguments) loads `vpn-director.json` and live kernel state via `deps.VPN.VPNOnlyStatus()` (`vpn-director.sh status vpn-only --json`), displaying per-service badges (`✅ Active`, `⚠️ Degraded`, `⚠️ Active (not in config)`, `⚠️ Status unknown (configured: on|off)`, `⬜ Off`), a layer summary (`Filter: ok|error|off · Main routes: N · Prefixes: M (IPv4 only)`), any enforcement error, an IPv6 warning when `ipv6_enabled` is true, and explicit-target inline buttons (`vpnonly:set:<id>:on` / `vpnonly:set:<id>:off` — idempotent on double-tap; degraded services show both `🔄 Re-apply <Name>` and `Disable <Name>`).
-- `/vpnonly <service> on|off` directly toggles a cataloged service (case-insensitive ASCII ID); unknown services or invalid syntax reply with usage and available service IDs.
-- Toggling (by command or callback) mutates config under the config lock via `vpnconfig.SetVPNOnlyService` (keeping explicit `{"services": []}` when disabling the last service), runs `deps.VPN.ApplyVPNOnly()` (`vpn-director.sh --wait apply vpn-only`, leaving `/tmp/vpn-director/stopped` untouched), refreshes live status, and updates the message — appending the reconnect hint (`Existing direct connections may persist until apps reconnect`) on enable, or `Config saved, but apply failed: ...` on apply error.
-- `/stop` (`StatusHandler.HandleStop` in `handler/status.go`) checks config and live `VPNOnlyStatus()`; when VPN-only blocking remains active after teardown, it appends `VPN-only direct block remains active; use /vpnonly to disable.`
+- `/vpnonly` (no arguments) loads `vpn-director.json` and live kernel state via `deps.VPN.VPNOnlyStatus()` (`vpn-director.sh status vpn-only --json`), reconciling each service through `vpnconfig.ReconcileVPNOnlyService` so config-vs-runtime mismatches are never displayed as green Active. Displays per-service badges (`⬜ Off`, `✅ Active (any VPN)`, `✅ Active (via <tunnel>)`, `⏸ Stopped — WAN blocked`, `⚠️ Tunnel down (<tunnel>) — blocked`, `⚠️ Degraded` + reason, `⚠️ Active (not in config)`, `⚠️ Status unknown (configured: ...)`), a layer summary (`Filter: ok|error|off · Main routes: N · Prefixes: M (IPv4 only)`), any enforcement error, and an IPv6 warning when `ipv6_enabled` is true. Per-service buttons: `⚙️ <Name>` (`vpnonly:cfg:<id>`), plus `🔁 Restore via <confirmed tunnel>` (`vpnonly:restore:<id>:<token>`, the token a 16-hex SHA-256 digest of the kernel-confirmed tunnel (`RestorableTunnel()`, from `confirmed_tunnel`) so it stays within Telegram's 64-byte callback limit while rejecting stale buttons if the confirmed tunnel changed) + `🛡 Switch to block` (`vpnonly:block:<id>`) when config is `block` yet kernel enforces `runtime_mode == "tunnel"` (e.g. Case 3 recovery), `🔄 Re-apply <Name>` (`vpnonly:reapply:<id>`, apply-only) on other degraded/mismatched states with a valid target, or `Disable <Name>` (`vpnonly:off:<id>`) when active outside config. Tapping `vpnonly:restore:<id>:<token>` queries live `VPNOnlyStatus()`, verifies the kernel-confirmed tunnel (`rt.RestorableTunnel()`) is valid and still matches `<token>`, and persists it via `SetVPNOnlyPolicy(..., "tunnel", rt.RestorableTunnel())` + `ApplyVPNOnly()`.
+- Service submenu (`vpnonly:cfg:<id>`) shows the current policy and buttons for `⬜ Off` (`vpnonly:off:<id>`), `🛡 Block direct WAN (any VPN)` (`vpnonly:block:<id>`), each tunnel from `deps.VPN.Platform()` plus any configured unlisted tunnels marked `(unknown)` (excluding `xray`/`main`, marking disconnected ones `(down)`, callback `vpnonly:tun:<id>:<tunnel>`, omitting tunnels whose `vpnonly:tunyes:<id>:<tunnel>` callback would exceed Telegram's 64-byte limit with a CLI hint), and `« Back` (`vpnonly:back`). Selecting a `(down)` or `(unknown)` tunnel asks for confirmation (`vpnonly:tunyes:<id>:<tunnel>` / Cancel → `vpnonly:cfg:<id>`), and so does a configured tunnel while `Platform()` fails at the tap: whether it is up, or listed at all, cannot be checked.
+- `/vpnonly <service> off|on|block|<tunnel>` sets policy directly (ASCII case-insensitive service ID; `on` and `block` both set block-only mode; `<tunnel>` rejects `xray`/`main`, validates syntax and platform/config availability, and appends a notice if the tunnel is down or unlisted).
+- Mutations update config under the config lock via `vpnconfig.SetVPNOnlyPolicy` (writing explicit `"routes": {}` when clearing forced routes), run `deps.VPN.ApplyVPNOnly()` (`vpn-director.sh --wait apply vpn-only`, leaving stopped markers intact), refresh live status, and append the reconnect hint on enable/force or `Config saved, but apply failed: ...` on apply error.
+- Legacy callbacks `vpnonly:set:<id>:on|off` from older chat messages remain supported via `vpnconfig.SetVPNOnlyService`, where `on` **preserves an existing forced tunnel** (and keeps `Routes == nil` / omits `"routes"` whenever `cfg.VPNOnly == nil` or `cfg.VPNOnly.Routes == nil` so shell Case 1/Case 3 recovery preserves any active forced route from `vpn_only.state`) instead of downgrading it to `block`.
+- `/stop` (`StatusHandler.HandleStop` in `handler/status.go`) verifies live kernel enforcement via `VPNOnlyStatus()` after teardown rather than trusting config alone: confirms forced-tunnel / direct-WAN protection only when `layer1_ok` is true (and no route is `degraded`), reports degraded protection when `layer1_ok` is false or a route is degraded, warns when policy is configured in JSON yet inactive in the kernel (e.g. after `stop vpn-only`), and reports unverified status when `VPNOnlyStatus()` errors.
 
 ## Server switch (`/xray`)
 

@@ -20,6 +20,7 @@ import type {
   UpdateCheckResponse,
   UpdateStartResponse,
   UpdateStatusResponse,
+  VPNOnlyMode,
   VPNOnlyResponse,
   VersionResponse,
   WatchResponse,
@@ -147,8 +148,19 @@ export default {
   // VPN-only services
   getVPNOnly: () =>
     api.get<VPNOnlyResponse>('/api/vpn-only'),
-  setVPNOnly: (service: string, enabled: boolean) =>
-    api.post<OkResponse>('/api/vpn-only', { service, enabled }),
+  setVPNOnly: (service: string, mode: VPNOnlyMode, tunnel?: string) =>
+    api.post<OkResponse>('/api/vpn-only', {
+      service,
+      mode,
+      ...(mode === 'tunnel' ? { tunnel } : {}),
+    }),
+  reapplyVPNOnly: () =>
+    api.post<OkResponse>('/api/vpn-only/reapply'),
+  restoreVPNOnly: (service: string, tunnel?: string) =>
+    api.post<OkResponse>('/api/vpn-only/restore', {
+      service,
+      ...(tunnel ? { tunnel } : {}),
+    }),
 
   // Logs & Config
   // /api/logs answers with two different shapes, so it gets two methods: one

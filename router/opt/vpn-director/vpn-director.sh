@@ -219,11 +219,16 @@ _load_modules() {
 }
 
 # _load_vpnonly_minimal - load only the libraries needed for config-independent VPN-only
-# operations (stop vpn-only, status vpn-only, ensure-routes), skipping config.sh and jq.
+# operations (stop vpn-only, status vpn-only, ensure-routes), skipping config.sh, ipset.sh, and jq.
 _load_vpnonly_minimal() {
     [[ ${_MODULES_LOADED:-0} -eq 1 || ${_VPNONLY_LOADED:-0} -eq 1 ]] && return 0
     _load_common
     . "$SCRIPT_DIR/lib/firewall.sh"
+    if [[ ! -f "$SCRIPT_DIR/lib/guard.sh" ]]; then
+        log -l ERROR "Guard library not found: $SCRIPT_DIR/lib/guard.sh - re-run install.sh to reinstall it"
+        return 1
+    fi
+    . "$SCRIPT_DIR/lib/guard.sh"
     if [[ ! -f "$SCRIPT_DIR/lib/fwsnap.sh" ]]; then
         log -l ERROR "Firewall snapshot library not found: $SCRIPT_DIR/lib/fwsnap.sh - re-run install.sh to reinstall it"
         return 1
@@ -237,28 +242,200 @@ _load_vpnonly_minimal() {
     _VPNONLY_LOADED=1
 }
 
+# Marker written by "stop tunnel" so ensure-routes and "apply vpn-only" keep Tunnel Director
+# stopped until a full apply/restart/update (including firmware hooks) or apply/restart tunnel
+# brings it back (cleared by full stop as well).
+TUN_DIR_STOPPED_FILE="${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}"
+# Marker written by "apply tunnel" / "restart tunnel" when VPD_STOPPED_FILE is already in place
+# (explicitly starting Tunnel Director after a full stop without clearing the global stopped
+# marker that pauses watchd automation). Cleared by full apply/update and by stop / stop tunnel.
+TUN_DIR_STARTED_FILE="${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
+
+# _write_safe_marker <path> <label> - write "1" to <path> only inside owned non-symlink directories
+# (refusing /, /tmp, and symlinked target paths).
+_write_safe_marker() {
+    local path="$1" label="${2:-marker}" dir parent=""
+    dir="$(dirname "$path")"
+    if [[ $dir == */* ]]; then
+        parent="${dir%/*}"
+    fi
+    if [[ $dir == / || $dir == /tmp ]] ||
+       ! { { [[ -z $parent || $parent == / || $parent == /tmp ]] || ensure_owned_dir "$parent"; } && ensure_owned_dir "$dir"; }; then
+        log -l WARN "Refusing to write $label in untrusted directory '$dir'"
+        return 1
+    fi
+    if [[ -L $path ]]; then
+        log -l WARN "Refusing to write $label through symlink '$path'"
+        return 1
+    fi
+    if ! printf '1\n' > "$path" 2>/dev/null; then
+        log -l ERROR "Failed to write $label '$path'"
+        return 1
+    fi
+    return 0
+}
+
+# _tunnel_director_stopped - returns 0 when Tunnel Director is stopped: either TUN_DIR_STOPPED_FILE
+# is present, or VPD_STOPPED_FILE is present without an explicit TUN_DIR_STARTED_FILE marker.
+_tunnel_director_stopped() {
+    local vpd_stopped="${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}"
+    local tun_stopped="${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}"
+    local tun_started="${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
+    [[ -e $tun_stopped ]] && return 0
+    if [[ -e $vpd_stopped ]] && ! [[ -f $tun_started && ! -L $tun_started && -O $tun_started ]]; then
+        return 0
+    fi
+    return 1
+}
+
 # _vpnonly_state_active - matches vpnonly_active without requiring vpnonly.sh to be loaded.
 _vpnonly_state_active() {
     local state="${VPN_ONLY_STATE_FILE:-/tmp/vpn-director/vpn_only.state}"
     [[ -f $state && ! -L $state && -O $state && -s $state ]]
 }
 
+# _ensure_xray_forced_bypass_in_chain <chain> <bypass_set> <forced_set> - ensure mangle <chain>
+# carries Rule 4b (-m set --match-set <forced_set> dst -j RETURN) before any -j TPROXY rule.
+# Sets _XRAY_CHAIN_MODIFIED=1 iff a rule was inserted/appended. Returns 1 on failure.
+_ensure_xray_forced_bypass_in_chain() {
+    local chain="$1" bypass_set="$2" forced_set="$3"
+    local listing line idx=0 bypass_pos=0 fallback_pos=0 insert_pos=1 seen_tproxy=0
+
+    _XRAY_CHAIN_MODIFIED=0
+    listing="$(iptables -t mangle -S "$chain" 2>/dev/null)" || {
+        log -l ERROR "Cannot inspect mangle chain $chain for $forced_set bypass rule"
+        return 1
+    }
+
+    while IFS= read -r line; do
+        [[ $line == "-A $chain "* ]] || continue
+        idx=$((idx + 1))
+        if [[ $line == *" -j TPROXY "* || $line == *" -j TPROXY" ]]; then
+            seen_tproxy=1
+        fi
+        if (( seen_tproxy == 0 )) &&
+           _vpnonly_is_forced_bypass_rule "$chain" "$line" "$forced_set"; then
+            return 0
+        fi
+        if (( seen_tproxy == 0 && bypass_pos == 0 )) &&
+           [[ $line == *" -m set --match-set ${bypass_set} dst "* &&
+              $line != *" ! --match-set ${bypass_set} "* &&
+              $line == *" -j RETURN" ]]; then
+            bypass_pos=$idx
+        fi
+        if (( fallback_pos == 0 )) &&
+           [[ $line == *"-d 127.0.0.0/8 -j RETURN" || $line == *" -j TPROXY "* || $line == *" -j TPROXY" ]]; then
+            fallback_pos=$idx
+        fi
+    done <<< "$listing"
+
+    if ! ipset create -exist "$forced_set" hash:net family inet 2>/dev/null; then
+        log -l ERROR "Cannot ensure ipset $forced_set for $chain bypass rule"
+        return 1
+    fi
+
+    if (( bypass_pos > 0 )); then
+        insert_pos=$((bypass_pos + 1))
+    elif (( fallback_pos > 0 )); then
+        insert_pos=$fallback_pos
+    else
+        insert_pos=1
+    fi
+
+    if (( insert_pos > idx )); then
+        if ! iptables -t mangle -A "$chain" \
+            -m set --match-set "$forced_set" dst -j RETURN 2>/dev/null; then
+            log -l ERROR "Failed to append $forced_set bypass rule to mangle $chain"
+            return 1
+        fi
+        _XRAY_CHAIN_MODIFIED=1
+        log "Appended $forced_set bypass rule to mangle $chain"
+    else
+        if ! iptables -t mangle -I "$chain" "$insert_pos" \
+            -m set --match-set "$forced_set" dst -j RETURN 2>/dev/null; then
+            log -l ERROR "Failed to insert $forced_set bypass rule into mangle $chain at position $insert_pos"
+            return 1
+        fi
+        _XRAY_CHAIN_MODIFIED=1
+        log "Inserted $forced_set bypass rule into mangle $chain at position $insert_pos"
+    fi
+    return 0
+}
+
+# _ensure_xray_forced_bypass_rule - ensure every active live mangle Xray chain (XRAY_CHAIN,
+# PREROUTING-referenced XRAY_CHAIN_NEW after an interrupted swap_fw_chain rename, and any other
+# PREROUTING-referenced chain carrying -j TPROXY such as a prior chain after advanced.xray.chain
+# changed in config) has Rule 4b (-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN) right after
+# TPROXY_BYPASS, without calling tproxy_apply or resolve_ip (zero DNS). Sets
+# _XRAY_FORCED_BYPASS_MODIFIED=1 if any chain changed and _XRAY_FORCED_BYPASS_MAIN_MODIFIED=1 if the
+# primary chain changed.
+_ensure_xray_forced_bypass_rule() {
+    local chain="${XRAY_CHAIN:-XRAY_TPROXY}"
+    local bypass_set="${XRAY_BYPASS_IPSET:-TPROXY_BYPASS}"
+    local forced_set="${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
+    local targets_raw="" rc=0 target
+
+    _XRAY_FORCED_BYPASS_MODIFIED=0
+    _XRAY_FORCED_BYPASS_MAIN_MODIFIED=0
+
+    if ! targets_raw="$(_vpnonly_live_xray_chains "$chain")"; then
+        log -l ERROR "Cannot inspect mangle PREROUTING to locate active Xray chains"
+        return 1
+    fi
+    [[ -n $targets_raw ]] || return 0
+
+    while IFS= read -r target; do
+        [[ -n $target ]] || continue
+        if _ensure_xray_forced_bypass_in_chain "$target" "$bypass_set" "$forced_set"; then
+            if (( _XRAY_CHAIN_MODIFIED == 1 )); then
+                _XRAY_FORCED_BYPASS_MODIFIED=1
+                [[ $target == "$chain" ]] && _XRAY_FORCED_BYPASS_MAIN_MODIFIED=1
+            fi
+        else
+            rc=1
+        fi
+    done <<< "$targets_raw"
+    return "$rc"
+}
+
 # _apply_vpnonly_soft - apply VPN-only direct block with soft failure for full apply/restart/update
-# and tunnel apply. Zero network calls, so full apply/update run this before _ipset_boot_wait and
-# before country ipset downloads/checks. Syncs the route-check cron immediately when active so
-# self-healing is scheduled even if country ipsets later abort the run.
+# and tunnel apply. Zero network calls, so full apply/update/tunnel run this (plus Rule 4b repair
+# on active Xray chains) before _ipset_boot_wait and before country ipset downloads/checks. Syncs
+# the route-check cron immediately when active so self-healing is scheduled even if country ipsets
+# later abort the run.
 # Runs vpnonly_apply in a subshell so iftunnel_init does not freeze the parent shell's
 # platform_tunnels cache before _ipset_boot_wait and tunnel_apply.
 _apply_vpnonly_soft() {
     _VPNONLY_APPLY_FAILED=0
+    _XRAY_FORCED_BYPASS_FAILED=0
     if ( vpnonly_apply ); then
         fwsnap_save_filter
     else
         _VPNONLY_APPLY_FAILED=1
         log -l WARN "VPN-only direct block apply failed; continuing with remaining components"
     fi
+    if [[ -n $(vpnonly_forced_cidrs 2>/dev/null || _vpnonly_state_get FORCED_CIDRS 2>/dev/null || true) ]]; then
+        if _ensure_xray_forced_bypass_rule; then
+            if [[ ${_XRAY_FORCED_BYPASS_MAIN_MODIFIED:-0} -eq 1 &&
+                  ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
+            fi
+        else
+            _XRAY_FORCED_BYPASS_FAILED=1
+            log -l ERROR "Failed to ensure ${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED} bypass rule in live Xray chain"
+        fi
+    fi
     if _vpnonly_state_active; then
         _routes_cron_sync
+    fi
+}
+
+# _reconcile_vpnonly_after_routing - re-check forced-route egress interfaces (and any failed Rule 4b
+# insertion) after boot wait and routing apply so an early fail-closed filter upgrades to strict
+# -o <iface> -j RETURN once the interface is ready and Rule 4b failure is re-verified.
+_reconcile_vpnonly_after_routing() {
+    if [[ ${_VPNONLY_APPLY_FAILED:-0} -eq 1 || ${_XRAY_FORCED_BYPASS_FAILED:-0} -eq 1 ]] || vpnonly_filter_ifaces_stale; then
+        _apply_vpnonly_soft
     fi
 }
 
@@ -332,6 +509,68 @@ _apply_all_routing() {
     # An anchor an earlier commit left would lead them on through rules this apply could not check.
     guard_fuse_withdraw
     rm -f "$XRAY_TPROXY_READY" "$TUN_DIR_FAILOVER_READY"
+    return 0
+}
+
+###################################################################################################
+# _recover_xray_fuse_while_tunnel_stopped <vpnonly_broken> - restore Xray and the fuse alone
+# -------------------------------------------------------------------------------------------------
+# Called under the vpn-director lock by cmd_ensure_routes when the fuse is blown while
+# TUN_DIR_STOPPED_FILE is in place: restores Xray (and VPN-only direct block if drifted) and
+# commits Xray's fuse anchor without calling tunnel_apply or removing TUN_DIR_STOPPED_FILE.
+###################################################################################################
+_recover_xray_fuse_while_tunnel_stopped() {
+    local vpnonly_broken="${1:-0}"
+    _load_modules
+    if UNLESS_STOPPED=1 _skip_when_stopped apply; then
+        return 0
+    fi
+
+    _VPNONLY_APPLY_FAILED=0
+    _XRAY_FORCED_BYPASS_FAILED=0
+    if [[ $vpnonly_broken -eq 1 ]]; then
+        _apply_vpnonly_soft
+    fi
+
+    local required_ipsets
+    required_ipsets=$(tproxy_get_required_ipsets)
+    if [[ -n $required_ipsets ]]; then
+        # shellcheck disable=SC2086
+        _ensure_ipsets $required_ipsets
+    fi
+
+    local attempt rc committed=0
+    for attempt in 1 2 3; do
+        tproxy_apply
+        _prune_keeping "$(tunnel_clients)"
+        rc=0
+        guard_fuse_commit || rc=$?
+        if [[ $rc -ne 2 ]]; then
+            committed=1
+            break
+        fi
+        if [[ $attempt -lt 3 ]]; then
+            log -l WARN "The ip rules changed under the apply; applying Xray routing again (attempt $((attempt + 1)) of 3)"
+        fi
+    done
+    if [[ $committed -eq 0 ]]; then
+        log -l ERROR "The fuse's anchor did not go in after 3 attempts; protected clients are refused until an apply puts it in"
+        guard_fuse_withdraw
+        rm -f "$XRAY_TPROXY_READY"
+    fi
+
+    if [[ ${_XRAY_FORCED_BYPASS_FAILED:-0} -eq 1 ]]; then
+        if _ensure_xray_forced_bypass_rule; then
+            _XRAY_FORCED_BYPASS_FAILED=0
+        fi
+    fi
+    _routes_cron_sync
+    if [[ $vpnonly_broken -eq 1 ]]; then
+        FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
+    else
+        FWSNAP_SKIP_FILTER=1 fwsnap_save
+    fi
+    [[ ${_XRAY_FORCED_BYPASS_FAILED:-0} -eq 0 ]] || return 1
     return 0
 }
 
@@ -413,6 +652,7 @@ cmd_apply() {
                 log "DRY-RUN: tunnel ipsets needed: $(tunnel_get_required_ipsets)"
                 log "DRY-RUN: tproxy ipsets needed: $(tproxy_get_required_ipsets)"
                 log "DRY-RUN: vpn-only services: ${VPN_ONLY_SERVICES:-none}"
+                log "DRY-RUN: vpn-only routes: ${VPN_ONLY_ROUTES:-none}"
                 ;;
             tunnel)
                 log "DRY-RUN: would apply tunnel"
@@ -425,6 +665,7 @@ cmd_apply() {
             vpn-only)
                 log "DRY-RUN: would apply vpn-only"
                 log "DRY-RUN: vpn-only services: ${VPN_ONLY_SERVICES:-none}"
+                log "DRY-RUN: vpn-only routes: ${VPN_ONLY_ROUTES:-none}"
                 ;;
             *)
                 echo "Unknown component: $COMPONENT" >&2
@@ -434,17 +675,134 @@ cmd_apply() {
         return 0
     fi
 
-    # vpn-only is independent of stop, boot wait, and fuse/layout escalation: it uses only the
-    # static catalog (zero network calls), never clears VPD_STOPPED_FILE, never touches mangle/nat
-    # snapshots, and propagates rc 1 on Layer 1 runtime failure.
+    # vpn-only uses only the static catalog (zero network calls), skips boot wait, and never clears
+    # VPD_STOPPED_FILE or TUN_DIR_STOPPED_FILE. Layer 1 + VPD_VPN_ONLY_FORCED + Layer 2 + filter.rules
+    # always update first; when neither stopped marker exists and forced routes are or were active,
+    # also ensures Rule 4b in live XRAY_TPROXY (zero DNS) and reconciles Tunnel Director slots and
+    # svcroute ip rules offline (TUN_DIR_OFFLINE_APPLY=1). When TUN_DIR_STOPPED_FILE exists but
+    # XRAY_TPROXY is still live with forced CIDRs active, still inserts Rule 4b in-place (refreshing
+    # mangle.rules if modified) without starting Tunnel Director.
     if [[ $COMPONENT == "vpn-only" ]]; then
-        local vpnonly_rc=0
+        local had_forced_routes=0 vpnonly_rc=0 forced_cidrs="" forced_cidrs_rc=0 bypass_ok=1
+        local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
+        # Capture BEFORE vpnonly_apply: explicit disable runs vpnonly_stop and removes both.
+        if [[ -f $gdir/svcroute || -f $gdir/svcroute.lines || -f $gdir/svcroute.tables ]] ||
+           [[ -n $(_vpnonly_state_get FORCED_CIDRS 2>/dev/null || true) ]] ||
+           [[ -n $(_vpnonly_ipset_members "$VPN_ONLY_FORCED_IPSET" 2>/dev/null || true) ]]; then
+            had_forced_routes=1
+        fi
+
         vpnonly_apply || vpnonly_rc=$?
         if [[ $vpnonly_rc -eq 0 ]]; then
             fwsnap_save_filter
         fi
         _routes_cron_sync
-        return "$vpnonly_rc"
+
+        if [[ $vpnonly_rc -ne 0 ]]; then
+            return "$vpnonly_rc"
+        fi
+
+        forced_cidrs="$(vpnonly_forced_cidrs)" || forced_cidrs_rc=$?
+        if [[ $forced_cidrs_rc -ne 0 ]]; then
+            return 1
+        fi
+
+        if ! _tunnel_director_stopped &&
+           [[ $had_forced_routes -eq 1 || -n $forced_cidrs ]]; then
+            local escalate="" other="${XRAY_CHAIN:-}" mark_in_place="" td_chain="${TUN_DIR_CHAIN:-TUN_DIR}"
+            if [[ ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]] && guard_fuse_blown; then
+                log -l WARN "The firmware flushed the ip rules (the fuse's anchor at pref $GUARD_ANCHOR_PREF is gone); this apply runs in full"
+                escalate="all"
+            elif [[ -n $other ]] && guard_layout_moved "$other"; then
+                log -l WARN "pref_base, mark_mask or mark_shift moved the direct rule from preference $(_guard_record direct) to $(guard_direct_pref) since the last apply; Xray's rules have to move with it, so this apply runs in full"
+                escalate="all"
+            elif [[ -n $other ]] && mark_in_place=$(guard_direct_mark_moved "$other"); then
+                log -l WARN "direct_mark or a mark mask changed the direct mark from $mark_in_place to $(guard_direct_mark_hex) since the last apply; Xray's rules have to move with it, so this apply runs in full"
+                escalate="all"
+            elif guard_layout_moved "$td_chain"; then
+                log -l WARN "pref_base, mark_mask or mark_shift moved the direct rule from preference $(_guard_record direct) to $(guard_direct_pref) since the last apply; Tunnel Director's rules have to move with it, so this apply rebuilds Tunnel Director"
+                escalate="tunnel"
+            elif mark_in_place=$(guard_direct_mark_moved "$td_chain"); then
+                log -l WARN "direct_mark or a mark mask changed the direct mark from $mark_in_place to $(guard_direct_mark_hex) since the last apply; Tunnel Director's rules have to move with it, so this apply rebuilds Tunnel Director"
+                escalate="tunnel"
+            fi
+
+            if [[ $escalate == "all" ]]; then
+                # Bare command (no || or if !): preserve errexit on hard layout/config failures.
+                TPROXY_OFFLINE_APPLY=1 TUN_DIR_OFFLINE_APPLY=1 _apply_all_routing
+                if [[ -n $forced_cidrs ]]; then
+                    _ensure_xray_forced_bypass_rule || bypass_ok=0
+                fi
+                _routes_cron_sync
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
+            elif [[ $escalate == "tunnel" ]]; then
+                # Only Tunnel Director is active (e.g. stop -> apply tunnel, stop xray, or TD-only
+                # router): rebuild Tunnel Director offline without restarting stopped Xray TPROXY.
+                if [[ -n $forced_cidrs ]]; then
+                    _ensure_xray_forced_bypass_rule || bypass_ok=0
+                fi
+                TUN_DIR_OFFLINE_APPLY=1 tunnel_apply
+                guard_fuse_settle tunnel
+                _routes_cron_sync
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
+            else
+                if [[ -n $forced_cidrs ]]; then
+                    _ensure_xray_forced_bypass_rule || bypass_ok=0
+                fi
+                # Update only forced VPN-only slots and svcroute rules without rebuilding the
+                # live TUN_DIR client chain (preserving client exclusions when country lists are
+                # not yet downloaded). Bare command preserves errexit on hard layout failures.
+                tunnel_apply_svcroute_only
+                _routes_cron_sync
+                # Refresh NAT (and mangle TCPMSS/Rule 4b) snapshots after route-only slot changes
+                # regardless of whether Rule 4b modified XRAY_TPROXY. If an interrupted _NEW swap
+                # has no primary chain yet, update nat.rules alone so mangle.rules stays intact.
+                local tun_chain="${TUN_DIR_CHAIN:-TUN_DIR}" mangle_swap_pending=0
+                if { fw_chain_exists mangle "${tun_chain}_NEW" && ! fw_chain_exists mangle "$tun_chain"; } ||
+                   { [[ -n $other ]] && fw_chain_exists mangle "${other}_NEW" && ! fw_chain_exists mangle "$other"; }; then
+                    mangle_swap_pending=1
+                fi
+                if [[ $mangle_swap_pending -eq 1 ]]; then
+                    fwsnap_save_nat
+                else
+                    FWSNAP_SKIP_FILTER=1 fwsnap_save
+                fi
+            fi
+            # A kept mangle.rules (an interrupted swap's, an earlier version's) must not restore an
+            # Xray chain without Rule 4b while forced routes are active: it goes instead.
+            if [[ -n $forced_cidrs ]]; then
+                fwsnap_drop_mangle_without_forced_bypass "${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
+            fi
+
+            if [[ ${TUNNEL_SVCROUTE_OK:-1} -ne 1 || $bypass_ok -ne 1 ]]; then
+                local -a fail_parts=()
+                [[ $bypass_ok -ne 1 ]] && fail_parts+=("Xray forced-bypass rule (Rule 4b)")
+                [[ ${TUNNEL_SVCROUTE_OK:-1} -ne 1 ]] && fail_parts+=("forced service routes (svcroute)")
+                local fail_msg="" fsep="" fp
+                for fp in "${fail_parts[@]}"; do
+                    fail_msg+="${fsep}${fp}"
+                    fsep=", "
+                done
+                log -l ERROR "VPN-only apply incomplete: failed to apply ${fail_msg}"
+                return 1
+            fi
+        elif [[ -n $forced_cidrs ]]; then
+            _ensure_xray_forced_bypass_rule || bypass_ok=0
+            if [[ $bypass_ok -eq 1 && ${_XRAY_FORCED_BYPASS_MAIN_MODIFIED:-0} -eq 1 &&
+                  ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
+            fi
+            # Unless the snapshot was just written from a primary chain that holds Rule 4b, the kept
+            # mangle.rules may restore an Xray chain without it (Rule 4b failed, was in place
+            # already, or VPN Director is stopped): such a file goes, before any return.
+            fwsnap_drop_mangle_without_forced_bypass "${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
+            if [[ $bypass_ok -ne 1 ]]; then
+                log -l ERROR "VPN-only apply incomplete: failed to apply Xray forced-bypass rule (Rule 4b)"
+                return 1
+            fi
+        fi
+
+        return 0
     fi
 
     if _skip_when_stopped apply; then
@@ -459,13 +817,19 @@ cmd_apply() {
     # failover apply.
     local vpnonly_applied=0
     _VPNONLY_APPLY_FAILED=0
+    _XRAY_FORCED_BYPASS_FAILED=0
     case "$COMPONENT" in
         ""|all)
-            rm -f "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}"
+            rm -f "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}" \
+                  "${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}" \
+                  "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
             # Static catalog (zero network calls): enforce direct-WAN block ahead of boot wait
             # and ahead of country ipset downloads/checks.
             _apply_vpnonly_soft
             vpnonly_applied=1
+            ;;
+        tunnel)
+            rm -f "${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}"
             ;;
     esac
 
@@ -519,6 +883,8 @@ cmd_apply() {
     # apply stays.
     case "$COMPONENT" in
         ""|all)
+            rm -f "${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}" \
+                  "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
             if [[ $vpnonly_applied -eq 0 ]]; then
                 _apply_vpnonly_soft
             fi
@@ -562,24 +928,47 @@ cmd_apply() {
                     _apply_all_routing
                 fi
             fi
+            _reconcile_vpnonly_after_routing
             _routes_cron_sync
             FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
+            if [[ ${_XRAY_FORCED_BYPASS_FAILED:-0} -ne 0 ]]; then
+                log -l ERROR "Apply incomplete: failed to apply Xray forced-bypass rule (Rule 4b)"
+                return 1
+            fi
             ;;
         tunnel)
+            local vpnonly_relevant=0 started_marker_ok=1
+            if vpnonly_active || [[ -n ${VPN_ONLY_SERVICES:-} || -n ${VPN_ONLY_ROUTES:-} ]]; then
+                vpnonly_relevant=1
+                _apply_vpnonly_soft
+            fi
             required_ipsets=$(tunnel_get_required_ipsets)
             if [[ -n $required_ipsets ]]; then
                 # shellcheck disable=SC2086
                 _ensure_ipsets $required_ipsets
             fi
             tunnel_apply
+            # If the global stop marker is still in place (explicit "apply tunnel" after "stop"),
+            # record that Tunnel Director itself is explicitly running so "apply vpn-only", status,
+            # and ensure-routes reconcile svcroute without clearing watchd's stopped marker.
+            if [[ -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+                if ! _write_safe_marker "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}" "tunnel started marker"; then
+                    started_marker_ok=0
+                fi
+            fi
+            if [[ $vpnonly_relevant -eq 1 ]]; then
+                _reconcile_vpnonly_after_routing
+            fi
             # With the anchor in place, the pairs follow the clients and the records the rules;
             # without it nothing goes in (guard_fuse_settle).
             guard_fuse_settle tunnel
-            if vpnonly_active || [[ -n ${VPN_ONLY_SERVICES:-} ]]; then
-                _apply_vpnonly_soft
-            fi
             _routes_cron_sync
             FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
+            if [[ ${_XRAY_FORCED_BYPASS_FAILED:-0} -ne 0 ]]; then
+                log -l ERROR "Apply tunnel incomplete: failed to apply Xray forced-bypass rule (Rule 4b)"
+                return 1
+            fi
+            [[ $started_marker_ok -eq 1 ]] || return 1
             ;;
         xray|tproxy)
             required_ipsets=$(tproxy_get_required_ipsets)
@@ -615,13 +1004,18 @@ cmd_stop() {
     # stop vpn-only must work even when vpn-director.json is missing or corrupt: skip config.sh
     # and load only the libraries needed for teardown and route-check cron cleanup.
     if [[ $COMPONENT == "vpn-only" ]]; then
+        local stop_rc=0
         _load_vpnonly_minimal
-        vpnonly_stop
+        vpnonly_stop || stop_rc=$?
         _routes_cron_sync
-        return 0
+        return "$stop_rc"
     fi
 
     _load_modules
+
+    local vpd_stopped="${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}"
+    local tun_stopped="${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}"
+    local tun_started="${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
 
     # The marker first. The watch checks it under the config lock before every
     # write it makes, and a marker written after the teardown left that whole
@@ -631,8 +1025,16 @@ cmd_stop() {
         ""|all)
             # 0755 whatever the caller's umask: this is also watchd's runtime
             # directory, and watchd refuses one group or others can write to.
-            mkdir -p -m 755 "$(dirname "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}")"
-            printf '1\n' > "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}"
+            mkdir -p -m 755 "$(dirname "$vpd_stopped")"
+            printf '1\n' > "$vpd_stopped"
+            rm -f "$tun_stopped" "$tun_started"
+            ;;
+        tunnel)
+            if ! _write_safe_marker "$tun_stopped" "tunnel stopped marker"; then
+                log -l ERROR "Cannot write $tun_stopped; Tunnel Director not stopped"
+                return 1
+            fi
+            rm -f "$tun_started"
             ;;
     esac
     # Then the snapshot of the rules goes, whichever component stops, before any teardown: the
@@ -643,6 +1045,7 @@ cmd_stop() {
     # rebuild after it brings the other component's chain back at once, where its clients would sit
     # on their guards until the hook's apply. An unknown component stops nothing and keeps the
     # snapshot.
+    local stop_rc=0
     case "$COMPONENT" in
         ""|all)
             fwsnap_remove
@@ -650,15 +1053,19 @@ cmd_stop() {
             # whose anchor went first would refuse its client for the rest of the teardown.
             guard_fuse_clear
             tproxy_stop
-            tunnel_stop
+            tunnel_stop || stop_rc=$?
             if vpnonly_active; then
                 log "VPN-only direct block remains active (use 'vpn-director.sh stop vpn-only' to disable it)"
             fi
+            return "$stop_rc"
             ;;
         tunnel)
             fwsnap_remove
-            tunnel_stop
-            FWSNAP_SKIP_FILTER=1 fwsnap_save
+            tunnel_stop || stop_rc=$?
+            if (( stop_rc == 0 )); then
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
+            fi
+            return "$stop_rc"
             ;;
         xray|tproxy)
             fwsnap_remove
@@ -756,7 +1163,9 @@ cmd_update() {
         export IPSET_ACCEPT="${ACCEPT_LISTS[*]}"
     fi
 
-    rm -f "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}"
+    rm -f "${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}" \
+          "${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}" \
+          "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
 
     # Static catalog (zero network calls): enforce direct-WAN block ahead of boot wait and
     # ahead of country list downloads / IPSET_MISSING abort.
@@ -796,6 +1205,7 @@ cmd_update() {
     # Make before break, for the reason spelled out in cmd_apply, the fuse's commit, and the
     # snapshot of the rules last, as there.
     _apply_all_routing
+    _reconcile_vpnonly_after_routing
     _routes_cron_sync
     FWSNAP_SKIP_FILTER="${_VPNONLY_APPLY_FAILED:-0}" fwsnap_save
 
@@ -803,6 +1213,9 @@ cmd_update() {
     local rc=0
     _update_report || rc=$?
     _update_accept_report || return 3
+    if (( rc == 0 && ${_XRAY_FORCED_BYPASS_FAILED:-0} != 0 )); then
+        rc=1
+    fi
     return "$rc"
 }
 
@@ -925,18 +1338,28 @@ _routes_cron_wanted() {
 ###################################################################################################
 # cmd_ensure_routes - the minute check: VPN-only drift, the fuse, and lost tunnel routes
 # -------------------------------------------------------------------------------------------------
-# VPN-only services survive full stop, so VPN-only drift is checked BEFORE returning on
-# VPD_STOPPED_FILE: first try the fast POSIX fwsnap-restore.sh filter (no lock, no jq, no config),
-# and only if Layer 1 or Layer 2 is still drifted acquire the lock, re-check, and run
-# "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply" without removing VPD_STOPPED_FILE.
+# VPN-only services survive full stop and stop tunnel, so always-on protection drift
+# (vpnonly_needs_repair: Layer 1, Layer 2, VPD_VPN_ONLY_FORCED membership, and Rule 4b in live
+# XRAY_TPROXY) is checked BEFORE returning on VPD_STOPPED_FILE: first try the fast POSIX
+# fwsnap-restore.sh filter (no lock, no jq, no config), and only if protection is still drifted
+# acquire the lock, re-check, and run "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply" without
+# removing VPD_STOPPED_FILE or TUN_DIR_STOPPED_FILE (never reinstalling svcroute rules while
+# stopped).
 #
-# When not stopped, also checks the fuse (guard_fuse_check) and missing tunnel routes
-# (vpd_routes_missing). A minute with nothing missing takes no lock and runs no jq or config.sh.
+# When VPD_STOPPED_FILE is absent, also checks the fuse (guard_fuse_check), and when
+# TUN_DIR_STOPPED_FILE is absent checks lost tunnel routes (vpd_routes_missing) and forced-tunnel
+# service route drift (vpnonly_routes_needs_repair, repairing via the offline
+# "COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply"). That repair runs in a subshell of its own: a
+# failure of it does not keep the lost tunnel routes from coming back, and the run returns its
+# status after them.
+# A minute with nothing drifted takes no lock and runs no jq or config.sh.
 ###################################################################################################
 cmd_ensure_routes() {
     _load_common
 
-    local vpnonly_broken=0
+    local vpd_stopped="${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped}"
+    local tun_stopped="${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}"
+    local vpnonly_broken=0 vpnonly_routes_broken=0
     if _vpnonly_state_active; then
         _load_vpnonly_minimal
         if vpnonly_needs_repair; then
@@ -950,7 +1373,7 @@ cmd_ensure_routes() {
         fi
     fi
 
-    if [[ -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+    if [[ -e $vpd_stopped ]] && _tunnel_director_stopped; then
         [[ $vpnonly_broken -eq 1 ]] || return 0
         acquire_lock "vpn-director"
         vpnonly_needs_repair || return 0
@@ -960,17 +1383,31 @@ cmd_ensure_routes() {
     fi
 
     # The fuse's check needs guard.sh, which reads no config at all: firewall.sh and guard.sh alone.
-    if [[ ! -f "$SCRIPT_DIR/lib/guard.sh" ]]; then
-        log -l ERROR "Guard library not found: $SCRIPT_DIR/lib/guard.sh - re-run install.sh to reinstall it"
-        return 1
+    if [[ ${_MODULES_LOADED:-0} -eq 0 && ${_VPNONLY_LOADED:-0} -eq 0 ]]; then
+        if [[ ! -f "$SCRIPT_DIR/lib/guard.sh" ]]; then
+            log -l ERROR "Guard library not found: $SCRIPT_DIR/lib/guard.sh - re-run install.sh to reinstall it"
+            return 1
+        fi
+        . "$SCRIPT_DIR/lib/firewall.sh"
+        . "$SCRIPT_DIR/lib/guard.sh"
     fi
-    . "$SCRIPT_DIR/lib/firewall.sh"
-    . "$SCRIPT_DIR/lib/guard.sh"
-    local missing fuse=0
+
+    if ! _tunnel_director_stopped && _vpnonly_state_active; then
+        _load_vpnonly_minimal
+        if vpnonly_routes_needs_repair; then
+            vpnonly_routes_broken=1
+        fi
+    fi
+
+    local missing="" fuse=0
     # A look without the lock and without a change first: a quiet minute takes no lock.
-    guard_fuse_check --look || fuse=1
-    missing="$(vpd_routes_missing)" || missing=""
-    [[ $vpnonly_broken -eq 1 || $fuse -eq 1 || -n $missing ]] || return 0
+    if [[ ! -e $vpd_stopped ]]; then
+        guard_fuse_check --look || fuse=1
+    fi
+    if ! _tunnel_director_stopped; then
+        missing="$(vpd_routes_missing)" || missing=""
+    fi
+    [[ $vpnonly_broken -eq 1 || $vpnonly_routes_broken -eq 1 || $fuse -eq 1 || -n $missing ]] || return 0
     # Something to do. A command that holds the lock may be moving the very rules the fuse's records
     # name - a stop, an apply between its guard sync and its commit - and the look may have caught it
     # half-way: the work waits for a minute in which the lock is free (acquire_lock exits 0 while
@@ -985,36 +1422,73 @@ cmd_ensure_routes() {
         fi
     fi
 
-    if [[ -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+    if [[ -e $vpd_stopped ]] && _tunnel_director_stopped; then
         [[ $vpnonly_broken -eq 1 ]] || return 0
         log "VPN-only direct block drifted; reapplying"
         COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply
         return 0
     fi
 
+    vpnonly_routes_broken=0
+    if ! _tunnel_director_stopped && _vpnonly_state_active; then
+        _load_vpnonly_minimal
+        if vpnonly_routes_needs_repair; then
+            vpnonly_routes_broken=1
+            log "VPN-only forced routes drifted; reapplying VPN-only routes offline"
+        fi
+    fi
+
     fuse=0
-    if ! guard_fuse_check; then
+    if [[ ! -e $vpd_stopped ]] && ! guard_fuse_check; then
         fuse=1
         log "The fuse's anchor is gone (a firmware flush?); applying"
     fi
-    missing="$(vpd_routes_missing)" || missing=""
+    missing=""
+    if ! _tunnel_director_stopped; then
+        missing="$(vpd_routes_missing)" || missing=""
+    fi
     if [[ -n $missing ]]; then
         log "Tunnel interface back without its route: ${missing//$'\n'/ }; applying Tunnel Director"
     fi
-    [[ $vpnonly_broken -eq 1 || $fuse -eq 1 || -n $missing ]] || return 0
-    if [[ $fuse -eq 1 ]]; then
+    [[ $vpnonly_broken -eq 1 || $vpnonly_routes_broken -eq 1 || $fuse -eq 1 || -n $missing ]] || return 0
+    if [[ $fuse -eq 1 && -e $tun_stopped ]]; then
+        log "Tunnel Director is stopped; restoring Xray and the fuse without starting Tunnel Director"
+        _recover_xray_fuse_while_tunnel_stopped "$vpnonly_broken"
+    elif [[ $fuse -eq 1 ]]; then
         # The fuse comes back with a full apply alone: only its commit puts the anchor in.
         # Full apply also enforces VPN-only before boot wait and country ipsets.
         UNLESS_STOPPED=1 COMPONENT=all cmd_apply
-    elif [[ -n $missing ]]; then
-        if [[ $vpnonly_broken -eq 1 ]]; then
-            log "VPN-only direct block drifted; reapplying"
-            COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply || true
+    else
+        local vpnonly_rc=0
+        if [[ $vpnonly_broken -eq 1 || $vpnonly_routes_broken -eq 1 ]]; then
+            if [[ $vpnonly_broken -eq 1 ]]; then
+                log "VPN-only direct block drifted; reapplying"
+            fi
+            # Offline path (no country ipset downloads): repairs VPN-only filter, Rule 4b,
+            # and svcroute without blocking on another tunnel's country list. A subshell with
+            # errexit on, run as a plain command (shell-conventions.md, "errexit is off inside a
+            # function on the left of || or &&"): errexit stays in force inside cmd_apply, and a
+            # failure that repeats every minute - a foreign rule at the svcroute preferences, a
+            # lost svcroute.lines, Rule 4b refused - ends the subshell alone, so the route
+            # another tunnel lost still comes back below. The run returns its status after that.
+            set +e
+            ( set -e; COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply )
+            vpnonly_rc=$?
+            set -e
+            if [[ -n $missing ]]; then
+                missing="$(vpd_routes_missing)" || missing=""
+            fi
         fi
-        UNLESS_STOPPED=1 COMPONENT=tunnel cmd_apply
-    elif [[ $vpnonly_broken -eq 1 ]]; then
-        log "VPN-only direct block drifted; reapplying"
-        COMPONENT=vpn-only UNLESS_STOPPED=0 cmd_apply
+        if [[ -n $missing ]]; then
+            if [[ -e $vpd_stopped ]]; then
+                # Tunnel Director was explicitly started after a full stop (TUN_DIR_STARTED_FILE):
+                # repair Tunnel Director without removing VPD_STOPPED_FILE or starting Xray.
+                UNLESS_STOPPED=0 COMPONENT=tunnel cmd_apply
+            else
+                UNLESS_STOPPED=1 COMPONENT=tunnel cmd_apply
+            fi
+        fi
+        return "$vpnonly_rc"
     fi
 }
 

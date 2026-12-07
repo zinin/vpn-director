@@ -156,6 +156,18 @@ with_mock() {
     assert_output "main"
 }
 
+@test "platform_tunnels_inventory: distinguishes authoritative empty RCI from silent RCI failure" {
+    load_platform
+    BATS_RCI_DOWN=1 run platform_tunnels_inventory
+    assert_failure 1
+    assert_output "main"
+
+    _rci_get() { printf '{}\n'; }
+    run platform_tunnels_inventory
+    assert_success
+    assert_output "main"
+}
+
 # Every OpenVPN and WireGuard interface RCI lists is one Tunnel Director may
 # route through, and its tables are Tunnel Director's own: nothing to explain.
 @test "platform_tunnel_unlisted_reason: Keenetic has no reason to give" {

@@ -2,8 +2,10 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import api from '../api'
 import type {
+  PlatformTunnel,
   VersionResponse,
   UpdateCheckResponse,
+  VPNOnlyMode,
   VPNOnlyResponse,
   VPNOnlyServiceItem,
 } from '../types'
@@ -30,12 +32,50 @@ const vpnOnlyLoading = ref(false)
 const vpnOnlyBusy = ref('')
 const vpnOnlyError = ref('')
 const showReconnectHint = ref(false)
+const platformTunnels = ref<PlatformTunnel[]>([])
+const platformLoaded = ref(false)
+const platformLoading = ref(false)
+const platformError = ref('')
+const pendingPolicy = ref<{ id: string; value: string } | null>(null)
 let unmounted = false
 let vpnOnlyRequest = 0
+let platformRequest = 0
+
+interface VPNOnlyPolicyOption {
+  value: string
+  label: string
+  disabled?: boolean
+}
+
+function isForbiddenTunnel(tunnel: string): boolean {
+  const lower = tunnel.toLowerCase()
+  return lower === 'xray' || lower === 'main'
+}
+
+function isValidTunnelTarget(tunnel: string): boolean {
+  if (!tunnel || tunnel === '.' || tunnel === '..' || isForbiddenTunnel(tunnel)) return false
+  return /^[A-Za-z0-9_.-]+$/.test(tunnel)
+}
 
 const vpnOnlyServices = computed(() => vpnOnly.value?.services ?? [])
+const eligiblePlatformTunnels = computed<PlatformTunnel[]>(() => {
+  const seen = new Set<string>()
+  const out: PlatformTunnel[] = []
+  for (const t of platformTunnels.value) {
+    if (!isValidTunnelTarget(t.id) || seen.has(t.id)) continue
+    seen.add(t.id)
+    out.push(t)
+  }
+  return out
+})
 const vpnOnlyAnyActiveOrConfigured = computed(() =>
-  vpnOnlyServices.value.some((s) => s.configured || s.active),
+  vpnOnlyServices.value.some(
+    (s) =>
+      s.configured ||
+      s.active ||
+      s.mode !== 'off' ||
+      (!!s.runtime_mode && s.runtime_mode !== 'off'),
+  ),
 )
 const vpnOnlyFilterState = computed<'ok' | 'error' | 'off'>(() => {
   const data = vpnOnly.value
@@ -52,18 +92,194 @@ const vpnOnlyFilterState = computed<'ok' | 'error' | 'off'>(() => {
   return 'off'
 })
 
+function encodePolicyValue(mode: VPNOnlyMode, tunnel?: string): string {
+  if (mode === 'tunnel') return `tunnel:${tunnel ?? ''}`
+  return mode
+}
+
+function decodePolicyValue(value: string): { mode: VPNOnlyMode; tunnel?: string } {
+  if (value === 'block') return { mode: 'block' }
+  if (value.startsWith('tunnel:')) {
+    return { mode: 'tunnel', tunnel: value.slice('tunnel:'.length) }
+  }
+  return { mode: 'off' }
+}
+
+function currentPolicyValue(svc: VPNOnlyServiceItem): string {
+  return encodePolicyValue(svc.mode, svc.tunnel)
+}
+
+function shownPolicyValue(svc: VPNOnlyServiceItem): string {
+  const p = pendingPolicy.value
+  return p !== null && p.id === svc.id ? p.value : currentPolicyValue(svc)
+}
+
+function servicePolicyOptions(svc: VPNOnlyServiceItem): VPNOnlyPolicyOption[] {
+  const awaitingPlatform = platformLoading.value || (!platformLoaded.value && !platformError.value)
+  const opts: VPNOnlyPolicyOption[] = [
+    { value: 'off', label: 'Off' },
+    { value: 'block', label: 'Block direct WAN (any VPN)' },
+  ]
+  for (const t of eligiblePlatformTunnels.value) {
+    const desc = t.description ? ` — ${t.description}` : ''
+    const down = t.connected ? '' : ' (down)'
+    opts.push({
+      value: `tunnel:${t.id}`,
+      label: `Force via ${t.id}${desc}${down}`,
+      disabled: awaitingPlatform && !(svc.mode === 'tunnel' && svc.tunnel === t.id),
+    })
+  }
+
+  const ensureTunnelOption = (tunnel: string) => {
+    const val = `tunnel:${tunnel}`
+    if (opts.some((o) => o.value === val)) return
+    if (!isValidTunnelTarget(tunnel)) {
+      opts.push({
+        value: val,
+        label: tunnel ? `Force via ${tunnel} (invalid)` : 'Force via (invalid)',
+        disabled: true,
+      })
+      return
+    }
+    const suffix = platformLoaded.value && !platformError.value ? ' (unknown)' : ''
+    opts.push({
+      value: val,
+      label: `Force via ${tunnel}${suffix}`,
+      disabled: awaitingPlatform && !(svc.mode === 'tunnel' && svc.tunnel === tunnel),
+    })
+  }
+
+  for (const t of vpnOnly.value?.configured_tunnels ?? []) {
+    if (isValidTunnelTarget(t)) {
+      ensureTunnelOption(t)
+    }
+  }
+  if (svc.mode === 'tunnel') {
+    ensureTunnelOption(svc.tunnel)
+  }
+  const p = pendingPolicy.value
+  if (p !== null && p.id === svc.id && p.value.startsWith('tunnel:')) {
+    ensureTunnelOption(p.value.slice('tunnel:'.length))
+  }
+  return opts
+}
+
+function configuredPolicyLabel(svc: VPNOnlyServiceItem): string {
+  if (svc.mode === 'block') return 'block direct WAN (any VPN)'
+  if (svc.mode === 'tunnel') {
+    return isValidTunnelTarget(svc.tunnel)
+      ? `force via ${svc.tunnel}`
+      : svc.tunnel
+        ? `force via ${svc.tunnel} (invalid)`
+        : 'force via (invalid)'
+  }
+  return 'off'
+}
+
 function vpnOnlyBadge(svc: VPNOnlyServiceItem): { label: string; cls: string } {
   const data = vpnOnly.value
   if (!data || !data.runtime_known) {
     return { label: 'Status unknown', cls: 'badge badge-warn' }
   }
-  if (svc.active) {
-    return { label: 'Active', cls: 'badge badge-green' }
-  }
-  if (svc.configured) {
+  if (svc.mode === 'tunnel') {
+    if (svc.active && isValidTunnelTarget(svc.tunnel)) {
+      if (svc.route_state === 'active') {
+        return { label: `Active · via ${svc.tunnel}`, cls: 'badge badge-green' }
+      }
+      if (svc.route_state === 'stopped') {
+        return { label: 'Stopped · WAN blocked', cls: 'badge badge-warn' }
+      }
+      if (svc.route_state === 'tunnel_down') {
+        return { label: `${svc.tunnel} down · Blocked`, cls: 'badge badge-red' }
+      }
+    }
     return { label: 'Degraded', cls: 'badge badge-red' }
   }
+  if (svc.mode === 'block') {
+    if (svc.active && svc.route_state !== 'degraded') {
+      return { label: 'Active · Any VPN', cls: 'badge badge-green' }
+    }
+    return { label: 'Degraded', cls: 'badge badge-red' }
+  }
+  if (svc.active || (svc.runtime_mode && svc.runtime_mode !== 'off')) {
+    return { label: 'Active (not in config)', cls: 'badge badge-warn' }
+  }
   return { label: 'Off', cls: 'badge badge-grey' }
+}
+
+function vpnOnlyShowBlockTunnelRecovery(svc: VPNOnlyServiceItem): boolean {
+  return !!vpnOnly.value?.runtime_known && svc.mode === 'block' && svc.runtime_mode === 'tunnel'
+}
+
+function vpnOnlyConfirmedTunnel(svc: VPNOnlyServiceItem): string {
+  const t = svc.confirmed_tunnel ?? ''
+  return isValidTunnelTarget(t) ? t : ''
+}
+
+function vpnOnlyShowReapply(svc: VPNOnlyServiceItem): boolean {
+  const data = vpnOnly.value
+  if (!data || !data.runtime_known) return false
+  if (vpnOnlyShowBlockTunnelRecovery(svc)) return false
+  if (svc.mode === 'tunnel') {
+    if (!isValidTunnelTarget(svc.tunnel)) return false
+    return !svc.active || svc.route_state === 'degraded' || svc.route_state === ''
+  }
+  if (svc.mode === 'block') {
+    return !svc.active || svc.route_state === 'degraded'
+  }
+  return false
+}
+
+function vpnOnlyShowDisable(svc: VPNOnlyServiceItem): boolean {
+  const data = vpnOnly.value
+  if (!data || !data.runtime_known) return false
+  return svc.mode === 'off' && (svc.active || (!!svc.runtime_mode && svc.runtime_mode !== 'off'))
+}
+
+function isTunnelDown(tunnel: string): boolean {
+  return eligiblePlatformTunnels.value.some((t) => t.id === tunnel && !t.connected)
+}
+
+function isTunnelUnlisted(tunnel: string): boolean {
+  return (
+    platformLoaded.value &&
+    !platformError.value &&
+    !eligiblePlatformTunnels.value.some((t) => t.id === tunnel)
+  )
+}
+
+function confirmDownTunnel(svc: VPNOnlyServiceItem, tunnel: string): boolean {
+  return confirm(
+    `${tunnel} is down: until it comes up, traffic to ${svc.name} will be blocked (fail-closed, never via WAN or other VPNs). Force via ${tunnel} anyway?`,
+  )
+}
+
+function confirmUnlistedTunnel(svc: VPNOnlyServiceItem, tunnel: string): boolean {
+  return confirm(
+    `${tunnel} is not on the router's tunnel list: until it is available, traffic to ${svc.name} will be blocked (fail-closed, never via WAN or other VPNs). Force via ${tunnel} anyway?`,
+  )
+}
+
+async function loadPlatform() {
+  if (unmounted) return
+  const request = ++platformRequest
+  platformLoading.value = true
+  try {
+    const resp = await api.getPlatform()
+    if (unmounted || request !== platformRequest) return
+    platformTunnels.value = resp.data.tunnels ?? []
+    platformError.value = ''
+    platformLoaded.value = true
+  } catch (e: any) {
+    if (unmounted || request !== platformRequest) return
+    platformTunnels.value = []
+    platformError.value = e.response?.data?.error || e.message
+    platformLoaded.value = false
+  } finally {
+    if (!unmounted && request === platformRequest) {
+      platformLoading.value = false
+    }
+  }
 }
 
 async function loadVPNOnly(clearError = true) {
@@ -89,25 +305,48 @@ async function loadVPNOnly(clearError = true) {
   }
 }
 
-async function setVPNOnlyService(id: string, enabled: boolean) {
-  if (unmounted || vpnOnlyBusy.value) return
+async function refreshVPNOnly() {
+  await Promise.all([loadVPNOnly(), loadPlatform()])
+}
+
+async function applyVPNOnlyPolicy(
+  id: string,
+  mode: VPNOnlyMode,
+  tunnel: string | undefined,
+  action: 'policy' | 'reapply' | 'disable' | 'restore' | 'switch-block',
+  select?: HTMLSelectElement,
+  previousValue?: string,
+) {
+  if (unmounted || vpnOnlyBusy.value) {
+    if (select && previousValue !== undefined) {
+      select.value = previousValue
+    }
+    return
+  }
   // Fence any in-flight GET /api/vpn-only started before this mutation and
   // clear its loading flag immediately: its finally block skips clearing
   // vpnOnlyLoading once fenced, so a failed POST without saved: true would
   // otherwise leave Refresh permanently stuck on "...".
   vpnOnlyRequest++
   vpnOnlyLoading.value = false
-  vpnOnlyBusy.value = `${id}:${enabled ? 'on' : 'off'}`
+  vpnOnlyBusy.value = `${id}:${action}`
+  if (action === 'policy') {
+    pendingPolicy.value = { id, value: encodePolicyValue(mode, tunnel) }
+  }
   vpnOnlyError.value = ''
   try {
-    await api.setVPNOnly(id, enabled)
+    if (action === 'restore') {
+      await api.restoreVPNOnly(id, tunnel)
+    } else {
+      await api.setVPNOnly(id, mode, tunnel)
+    }
     if (unmounted) return
-    if (enabled) {
+    if (mode !== 'off') {
       showReconnectHint.value = true
     }
     await loadVPNOnly()
     if (unmounted) return
-    if (!enabled && !vpnOnlyAnyActiveOrConfigured.value) {
+    if (mode === 'off' && !vpnOnlyAnyActiveOrConfigured.value) {
       showReconnectHint.value = false
     }
     if (showConfig.value) {
@@ -116,18 +355,101 @@ async function setVPNOnlyService(id: string, enabled: boolean) {
   } catch (e: any) {
     if (unmounted) return
     vpnOnlyError.value = e.response?.data?.error || e.message
-    if (e.response?.data?.saved) {
+    if (e.response?.data?.saved || action === 'restore') {
       await loadVPNOnly(false)
       if (unmounted) return
+      if (select) {
+        const latest = vpnOnlyServices.value.find((s) => s.id === id)
+        select.value = latest ? currentPolicyValue(latest) : (previousValue ?? 'off')
+      }
       if (showConfig.value) {
         await loadConfig()
       }
+    } else {
+      pendingPolicy.value = null
+      if (select && previousValue !== undefined) {
+        select.value = previousValue
+      }
     }
+  } finally {
+    if (!unmounted) {
+      pendingPolicy.value = null
+      vpnOnlyBusy.value = ''
+    }
+  }
+}
+
+async function onPolicyChange(svc: VPNOnlyServiceItem, event: Event) {
+  const select = event.target as HTMLSelectElement
+  const nextValue = select.value
+  const prevValue = currentPolicyValue(svc)
+  if (unmounted || vpnOnlyBusy.value) {
+    select.value = prevValue
+    return
+  }
+  if (nextValue === prevValue) return
+
+  const { mode, tunnel } = decodePolicyValue(nextValue)
+  if (mode === 'tunnel') {
+    if (!tunnel || !isValidTunnelTarget(tunnel)) {
+      select.value = prevValue
+      return
+    }
+    if (platformLoading.value || (!platformLoaded.value && !platformError.value)) {
+      select.value = prevValue
+      return
+    }
+    if (isTunnelDown(tunnel) && !confirmDownTunnel(svc, tunnel)) {
+      select.value = prevValue
+      return
+    }
+    if (isTunnelUnlisted(tunnel) && !confirmUnlistedTunnel(svc, tunnel)) {
+      select.value = prevValue
+      return
+    }
+  }
+
+  await applyVPNOnlyPolicy(svc.id, mode, tunnel, 'policy', select, prevValue)
+}
+
+async function reapplyVPNOnlyService(svc: VPNOnlyServiceItem) {
+  if (unmounted || vpnOnlyBusy.value) return
+  vpnOnlyRequest++
+  vpnOnlyLoading.value = false
+  vpnOnlyBusy.value = `${svc.id}:reapply`
+  vpnOnlyError.value = ''
+  try {
+    await api.reapplyVPNOnly()
+    if (unmounted) return
+    showReconnectHint.value = true
+    await loadVPNOnly()
+    if (unmounted) return
+    if (showConfig.value) {
+      await loadConfig()
+    }
+  } catch (e: any) {
+    if (unmounted) return
+    vpnOnlyError.value = e.response?.data?.error || e.message
+    await loadVPNOnly(false)
   } finally {
     if (!unmounted) {
       vpnOnlyBusy.value = ''
     }
   }
+}
+
+async function restoreVPNOnlyTunnel(svc: VPNOnlyServiceItem) {
+  const target = vpnOnlyConfirmedTunnel(svc)
+  if (!target) return
+  await applyVPNOnlyPolicy(svc.id, 'tunnel', target, 'restore')
+}
+
+async function switchVPNOnlyToBlock(svc: VPNOnlyServiceItem) {
+  await applyVPNOnlyPolicy(svc.id, 'block', undefined, 'switch-block')
+}
+
+async function disableVPNOnlyService(svc: VPNOnlyServiceItem) {
+  await applyVPNOnlyPolicy(svc.id, 'off', undefined, 'disable')
 }
 
 // checking is part of the guard: during a forced check updateInfo still holds
@@ -350,7 +672,7 @@ onMounted(async () => {
     return
   }
   await Promise.all([
-    loadVPNOnly(),
+    refreshVPNOnly(),
     (async () => {
       await loadVersion()
       await loadUpdate()
@@ -362,19 +684,20 @@ onMounted(async () => {
 onUnmounted(() => {
   unmounted = true
   vpnOnlyRequest++
+  platformRequest++
 })
 </script>
 
 <template>
   <div class="card">
     <div class="vpnonly-header">
-      <div class="card-title vpnonly-title">VPN-Only Services (Block Direct WAN)</div>
+      <div class="card-title vpnonly-title">VPN-Only Services</div>
       <button
         class="btn btn-blue vpnonly-refresh"
-        :disabled="vpnOnlyLoading || !!vpnOnlyBusy"
-        @click="loadVPNOnly()"
+        :disabled="vpnOnlyLoading || platformLoading || !!vpnOnlyBusy"
+        @click="refreshVPNOnly()"
       >
-        {{ vpnOnlyLoading ? '...' : '⟳ Refresh' }}
+        {{ vpnOnlyLoading || platformLoading ? '...' : '⟳ Refresh' }}
       </button>
     </div>
 
@@ -409,7 +732,7 @@ onUnmounted(() => {
       class="vpnonly-banner vpnonly-banner-info"
       role="status"
     >
-      ℹ Existing direct connections may persist until apps reconnect.
+      ℹ Existing connections may persist until apps reconnect.
     </div>
 
     <div v-if="vpnOnly">
@@ -420,48 +743,104 @@ onUnmounted(() => {
             <span v-if="svc.asn" class="vpnonly-asn">({{ svc.asn }})</span>
             <span :class="vpnOnlyBadge(svc).cls">{{ vpnOnlyBadge(svc).label }}</span>
           </div>
-          <div class="vpnonly-row-actions">
-            <button
-              v-if="vpnOnly.runtime_known && svc.configured && !svc.active"
-              class="btn btn-yellow"
-              :disabled="!!vpnOnlyBusy"
-              @click="setVPNOnlyService(svc.id, true)"
-            >
-              {{ vpnOnlyBusy === `${svc.id}:on` ? '...' : 'Re-apply' }}
-            </button>
-            <button
-              :class="svc.configured || svc.active ? 'btn btn-red' : 'btn btn-green'"
-              :disabled="!!vpnOnlyBusy"
-              @click="setVPNOnlyService(svc.id, !(svc.configured || svc.active))"
-            >
-              {{
-                vpnOnlyBusy === `${svc.id}:${svc.configured || svc.active ? 'off' : 'on'}`
-                  ? '...'
-                  : svc.configured || svc.active
-                    ? 'Disable'
-                    : 'Enable'
-              }}
-            </button>
-          </div>
         </div>
 
         <p v-if="svc.description" class="vpnonly-meta">{{ svc.description }}</p>
 
-        <p v-if="!vpnOnly.runtime_known" class="vpnonly-meta">
-          Configured in vpn-director.json: {{ svc.configured ? 'yes' : 'no' }}
-        </p>
-
-        <p v-if="vpnOnly.runtime_known && svc.active && !svc.configured" class="vpnonly-note-warn">
-          Active in kernel, but absent from config — click Disable to disarm.
-        </p>
-
         <div v-if="(svc.cidrs ?? []).length > 0" class="vpnonly-cidrs">
           {{ (svc.cidrs ?? []).join(', ') }}
         </div>
+
+        <div class="vpnonly-policy-row">
+          <label class="vpnonly-policy-label" :for="'vpnonly-policy-' + svc.id">Policy:</label>
+          <select
+            :id="'vpnonly-policy-' + svc.id"
+            class="vpnonly-policy-select"
+            :aria-label="'Policy for ' + svc.name"
+            :value="shownPolicyValue(svc)"
+            :disabled="!!vpnOnlyBusy"
+            @change="onPolicyChange(svc, $event)"
+          >
+            <option
+              v-for="opt in servicePolicyOptions(svc)"
+              :key="opt.value"
+              :value="opt.value"
+              :disabled="opt.disabled"
+            >
+              {{ opt.label }}
+            </option>
+          </select>
+          <button
+            v-if="vpnOnlyShowReapply(svc)"
+            class="btn btn-yellow vpnonly-action-btn"
+            :disabled="!!vpnOnlyBusy"
+            @click="reapplyVPNOnlyService(svc)"
+          >
+            {{ vpnOnlyBusy === `${svc.id}:reapply` ? '...' : 'Re-apply' }}
+          </button>
+          <button
+            v-if="vpnOnlyShowBlockTunnelRecovery(svc) && vpnOnlyConfirmedTunnel(svc)"
+            class="btn btn-yellow vpnonly-action-btn"
+            :disabled="!!vpnOnlyBusy"
+            @click="restoreVPNOnlyTunnel(svc)"
+          >
+            {{ vpnOnlyBusy === `${svc.id}:restore` ? '...' : `Restore via ${vpnOnlyConfirmedTunnel(svc)}` }}
+          </button>
+          <button
+            v-if="vpnOnlyShowBlockTunnelRecovery(svc)"
+            class="btn vpnonly-action-btn"
+            :disabled="!!vpnOnlyBusy"
+            @click="switchVPNOnlyToBlock(svc)"
+          >
+            {{ vpnOnlyBusy === `${svc.id}:switch-block` ? '...' : 'Switch to block' }}
+          </button>
+          <button
+            v-if="vpnOnlyShowDisable(svc)"
+            class="btn btn-red vpnonly-action-btn"
+            :disabled="!!vpnOnlyBusy"
+            @click="disableVPNOnlyService(svc)"
+          >
+            {{ vpnOnlyBusy === `${svc.id}:disable` ? '...' : 'Disable' }}
+          </button>
+        </div>
+
+        <p v-if="!vpnOnly.runtime_known" class="vpnonly-meta">
+          Configured in vpn-director.json: {{ configuredPolicyLabel(svc) }}
+        </p>
+
+        <p v-if="vpnOnly.runtime_known && vpnOnlyShowDisable(svc)" class="vpnonly-note-warn">
+          Active in kernel, but absent from config — click Disable to disarm.
+        </p>
+
+        <p
+          v-if="vpnOnly.runtime_known && svc.mode === 'tunnel' && !isValidTunnelTarget(svc.tunnel)"
+          class="vpnonly-note-err"
+        >
+          Invalid tunnel in config — select a valid policy above.
+        </p>
+
+        <p v-if="vpnOnly.runtime_known && svc.route_error" class="vpnonly-note-err">
+          {{ svc.route_error }}
+        </p>
       </div>
 
       <p v-if="vpnOnlyServices.length === 0" class="vpnonly-meta">
         No VPN-only services in catalog.
+      </p>
+
+      <p v-if="platformError" class="vpnonly-note-warn">
+        Tunnel list unavailable ({{ platformError }}); only Off, Block direct WAN, and configured tunnels are offered.
+      </p>
+
+      <p
+        v-else-if="platformLoaded && eligiblePlatformTunnels.length === 0"
+        class="vpnonly-meta"
+      >
+        No VPN tunnels available for forced routing. On Asuswrt-Merlin, set OpenVPN "Redirect Internet traffic through tunnel" to "VPN Director (policy rules)", or configure WireGuard / tunnel_director.interfaces.
+      </p>
+
+      <p class="vpnonly-meta">
+        Forced-tunnel rules use ip rule priority pref_base - 2 / -1 (default 16382/16383); firmware policies ahead of it (Merlin non-policy OpenVPN / native VPN Director UI rules, Keenetic NDM policies) take precedence and fail closed.
       </p>
 
       <div v-if="vpnOnly.runtime_known" class="vpnonly-layers">
@@ -634,9 +1013,29 @@ onUnmounted(() => {
   font-family: monospace;
 }
 
-.vpnonly-row-actions {
+.vpnonly-policy-row {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 0.5rem;
+  margin-top: 0.55rem;
+}
+
+.vpnonly-policy-label {
+  color: #999;
+  font-size: 0.85rem;
+}
+
+.vpnonly-policy-select {
+  width: auto;
+  min-width: 240px;
+  max-width: 100%;
+  flex: 1 1 240px;
+}
+
+.vpnonly-action-btn {
+  padding: 0.4rem 0.85rem;
+  font-size: 0.85rem;
 }
 
 .vpnonly-meta {
@@ -648,6 +1047,12 @@ onUnmounted(() => {
 
 .vpnonly-note-warn {
   color: #f0a020;
+  font-size: 0.825rem;
+  margin-top: 0.35rem;
+}
+
+.vpnonly-note-err {
+  color: #ff6b6b;
   font-size: 0.825rem;
   margin-top: 0.35rem;
 }

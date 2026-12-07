@@ -105,6 +105,17 @@ platform_tunnels() {
     printf '%s\n' main
 }
 
+# Same output and exit status as platform_tunnels: Merlin already returns 1 when
+# rt_tables cannot be read and 0 on an authoritative empty list.
+platform_tunnels_inventory() {
+    platform_tunnels
+}
+
+# platform_tunnels fails where its inventory does: an rt_tables it cannot read is no list.
+platform_tunnels_strict() {
+    return 0
+}
+
 # Why an OpenVPN client rt_tables names is not listed: its redirect mode, for
 # the warning tunnel.sh logs where it would otherwise call the tunnel unknown.
 # Nothing and rc 1 for a tunnel platform_tunnels lists, a WireGuard client,

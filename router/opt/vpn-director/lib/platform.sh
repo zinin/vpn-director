@@ -23,7 +23,16 @@
 #   platform_tunnels                       the tunnels Tunnel Director may route through,
 #                                          one id per line, "main" last; on a failed
 #                                          inventory it may print only "main" for
-#                                          local callers, but returns 1
+#                                          local callers, but returns 1 (KeeneticOS keeps
+#                                          rc 0 for spec 13 compatibility)
+#   platform_tunnels_inventory             same output as platform_tunnels, but returns 1
+#                                          on every platform when firmware tunnel inventory
+#                                          could not be read and 0 on an authoritative list
+#                                          (including an empty list: "main" alone)
+#   platform_tunnels_strict                rc 0 when platform_tunnels returns 1 where its
+#                                          inventory does (Asuswrt-Merlin), rc 1 when it keeps
+#                                          rc 0 then (KeeneticOS, spec 13); prints nothing. The
+#                                          vpd_* layer answers both from one inventory query
 #   platform_tunnel_unlisted_reason <id>   why a tunnel the firmware has is not listed,
 #                                          one line for a log message; nothing and rc 1
 #                                          when there is no such reason

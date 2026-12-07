@@ -786,6 +786,8 @@ func superviseParentDeath() (result error) {
 	}
 	parent := exec.Command(self)
 	parent.Env = helperEnvironment("parent", method, root, ready)
+	parentOut := &tail{max: 20}
+	parent.Stdout, parent.Stderr = parentOut, parentOut
 	parent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	parent.WaitDelay = 2 * time.Second
 	parentDone := make(chan struct{})
@@ -835,7 +837,7 @@ func superviseParentDeath() (result error) {
 		}
 		select {
 		case <-parentDone:
-			return errors.New("launcher parent exited before its child was ready")
+			return fmt.Errorf("launcher parent exited before its child was ready: %v (%s)", parentErr, strings.TrimSpace(parentOut.String()))
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(10 * time.Millisecond):
@@ -1142,7 +1144,7 @@ func helperIsRunning(id helperIdentity, exe string) bool {
 	return err == nil && current.Started == id.Started && current.Exe == exe && current.State != "Z" && current.State != "X"
 }
 
-func readFixtureChild(ctx context.Context, root string) (helperIdentity, error) {
+func readFixtureChild(ctx context.Context, root string, run *supervisorRun) (helperIdentity, error) {
 	for {
 		data, err := os.ReadFile(filepath.Join(root, "probe-owned"))
 		var id helperIdentity
@@ -1150,8 +1152,10 @@ func readFixtureChild(ctx context.Context, root string) (helperIdentity, error) 
 			return id, nil
 		}
 		select {
+		case <-run.exited:
+			return helperIdentity{}, fmt.Errorf("supervisor exited before probe-owned: %v (%s)", run.err, strings.TrimSpace(run.out.String()))
 		case <-ctx.Done():
-			return id, ctx.Err()
+			return helperIdentity{}, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -1270,7 +1274,7 @@ func exerciseWatchdog() (result error) {
 		cancel()
 		result = errors.Join(result, reapWatchdogFixture(run, parent, child))
 	}()
-	child, err = readFixtureChild(ctx, root)
+	child, err = readFixtureChild(ctx, root, run)
 	if err != nil {
 		return err
 	}
@@ -1376,19 +1380,26 @@ type helperCleanupReport struct {
 }
 
 // This group was created by Setpgid at Start and never contains the subreaper.
+// Kill the parent first and wait for it to exit before signaling the rest of the
+// process group: a simultaneous group SIGKILL kills the child while the parent's
+// startProcess goroutine is still blocked in wait4, letting the parent reap the
+// child in do_wait before acting on its own SIGKILL (leaving Wait4 here with ECHILD).
 func cleanupParentGroup(parent *exec.Cmd, parentDone <-chan struct{}, report *helperCleanupReport) error {
 	if report.Group <= 0 || report.Group == syscall.Getpgrp() || report.Group != parent.Process.Pid {
 		return errors.New("cleanup refuses an unowned process group")
 	}
-	if err := syscall.Kill(-report.Group, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return fmt.Errorf("owned process-group termination failed: %w", err)
+	if err := syscall.Kill(parent.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("owned parent termination failed: %w", err)
 	}
-	report.GroupKilled = true
 	select {
 	case <-parentDone:
 	case <-time.After(3 * time.Second):
 		return errors.New("cleanup did not complete the parent Wait")
 	}
+	if err := syscall.Kill(-report.Group, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("owned process-group termination failed: %w", err)
+	}
+	report.GroupKilled = true
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		var status syscall.WaitStatus

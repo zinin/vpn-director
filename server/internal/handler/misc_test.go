@@ -123,7 +123,7 @@ func TestMiscHandler_HandleStart(t *testing.T) {
 	if sender.lastText == "" {
 		t.Error("expected non-empty start message")
 	}
-	wantLine := `/vpnonly \- block direct WAN to VPN\-only services`
+	wantLine := `/vpnonly \- manage VPN\-only policies \(block direct WAN or force via tunnel\)`
 	if !strings.Contains(sender.lastText, wantLine) {
 		t.Errorf("expected /start help to contain %q, got:\n%s", wantLine, sender.lastText)
 	}

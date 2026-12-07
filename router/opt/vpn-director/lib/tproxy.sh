@@ -473,6 +473,11 @@ _tproxy_setup_bypass_ipset() {
     local xray_count=0 user_count=0 ovpn_count=0
     local shadow="${XRAY_BYPASS_IPSET}_NEW"
 
+    if [[ ${TPROXY_OFFLINE_APPLY:-0} == 1 ]] && ipset list -n "$XRAY_BYPASS_IPSET" >/dev/null 2>&1; then
+        log "Offline apply: keeping existing $XRAY_BYPASS_IPSET ipset without DNS resolution"
+        return 0
+    fi
+
     if ! _tproxy_shadow_set "$XRAY_BYPASS_IPSET"; then
         log -l ERROR "Cannot prepare $shadow; $XRAY_BYPASS_IPSET keeps the entries it has"
         return 1
@@ -506,9 +511,20 @@ _tproxy_setup_bypass_ipset() {
     fi
 
     # Source 3: endpoints of the firmware's own VPN clients, so their traffic
-    # never enters the proxy (resolved on the fly)
+    # never enters the proxy (resolved on the fly, unless TPROXY_OFFLINE_APPLY=1)
     while IFS= read -r addr; do
         [[ -n $addr ]] || continue
+
+        if [[ ${TPROXY_OFFLINE_APPLY:-0} == 1 ]]; then
+            if _tproxy_validate_ipv4_cidr "$addr"; then
+                if ipset add "$shadow" "$addr" 2>/dev/null; then
+                    ovpn_count=$((ovpn_count + 1))
+                fi
+            else
+                log -l WARN "Offline apply: skipping DNS resolution for VPN endpoint $addr"
+            fi
+            continue
+        fi
 
         resolved=$(resolve_ip -a -q "$addr" 2>/dev/null) || {
             log -l WARN "Cannot resolve VPN endpoint $addr"
@@ -538,18 +554,62 @@ _tproxy_jump_pos() {
 }
 
 # -------------------------------------------------------------------------------------------------
+# _tproxy_forced_active - returns 0 iff forced VPN-only routing is active, else 1
+# -------------------------------------------------------------------------------------------------
+# Checks configured policy (vpnonly_forced_cidrs / VPN_ONLY_ROUTES), live VPD_VPN_ONLY_FORCED
+# membership, and recorded FORCED_CIDRS in VPN_ONLY_STATE_FILE (owned, non-symlink regular file).
+# -------------------------------------------------------------------------------------------------
+_tproxy_forced_active() {
+    if declare -F vpnonly_forced_cidrs >/dev/null 2>&1 &&
+       [[ -n $(vpnonly_forced_cidrs 2>/dev/null || true) ]]; then
+        return 0
+    fi
+    if [[ -n ${VPN_ONLY_ROUTES:-} ]]; then
+        return 0
+    fi
+
+    local forced_set="${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
+    local listing line in_members=0
+    if listing="$(ipset list "$forced_set" 2>/dev/null)"; then
+        while IFS= read -r line; do
+            if (( in_members == 0 )); then
+                [[ $line == "Members:" ]] && in_members=1
+                continue
+            fi
+            [[ -n ${line//[[:space:]]/} ]] && return 0
+        done <<< "$listing"
+    fi
+
+    local state_file="${VPN_ONLY_STATE_FILE:-/tmp/vpn-director/vpn_only.state}"
+    if [[ -f $state_file && ! -L $state_file && -O $state_file && -s $state_file ]]; then
+        while IFS= read -r line; do
+            if [[ $line == "FORCED_CIDRS="* ]]; then
+                local val="${line#FORCED_CIDRS=}"
+                [[ -n ${val//[[:space:]]/} ]] && return 0
+                break
+            fi
+        done < "$state_file"
+    fi
+
+    return 1
+}
+
+# -------------------------------------------------------------------------------------------------
 # _tproxy_build_chain <chain> - fill a fresh chain with the TPROXY rules (swap_fw_chain's build_fn)
 # -------------------------------------------------------------------------------------------------
 # The rules ahead of the targets are of two kinds. Rule 1 and the private ranges of rule 6 bound
 # what the targets take - without rule 1 every LAN client, without rule 6 traffic to the router
 # and the rest of the LAN - and the direct mark of rule 2 is what the direct rule sends to main:
-# without it, what the chain lets through meets the guards instead, and Xray's refuse it. A
-# failure there, or of a target itself, returns 2: the chain must not go in, and the chain
-# already in place keeps working. The others only decide what a client reaches directly instead
-# of through the proxy, or, the offload opt-out of rule 3, whether the platform may accelerate
-# it: a failure there is logged and returns 1, and the chain goes in without the rule, the ready
-# marker withheld. Keeping the chain out for those as well left every Xray client on the WAN over
-# one busy xtables lock.
+# without it, what the chain lets through meets the guards instead, and Xray's refuse it. Rule 4b
+# (VPD_VPN_ONLY_FORCED bypass) is also mandatory while forced VPN-only routing is active
+# (_tproxy_forced_active): without it, forced-service traffic would leak through Xray instead of
+# the forced tunnel. A failure in any of those, or of a target itself, returns 2: the chain must
+# not go in, and the chain already in place keeps working. The others (including rule 4b when no
+# forced VPN-only routes are active) only decide what a client reaches directly instead of through
+# the proxy, or, the offload opt-out of rule 3, whether the platform may accelerate it: a failure
+# there is logged and returns 1, and the chain goes in without the rule, the ready marker withheld.
+# Keeping the chain out for those as well left every Xray client on the WAN over one busy xtables
+# lock.
 # -------------------------------------------------------------------------------------------------
 _tproxy_build_chain() {
     local chain="$1" exclude_set resolved_set direct_mark offload_target narrow_rc=0 offload_ok=1
@@ -590,6 +650,29 @@ _tproxy_build_chain() {
     # Rule 4: Skip traffic to bypass destinations (Xray servers, user excludes, OpenVPN endpoints)
     ensure_fw_rule -q mangle "$chain" \
         -m set --match-set "$XRAY_BYPASS_IPSET" dst -j RETURN || narrow_rc=1
+
+    # Rule 4b: Skip destinations forced to a Tunnel Director tunnel by VPN-Only Services.
+    # lib/vpnonly.sh owns the set's members; -exist creates it empty when absent without altering
+    # live entries, keeping fwsnap's mangle snapshot restorable even when vpn_only is inactive.
+    # Mandatory (return 2) when forced VPN-only routing is active; soft-fails (narrow_rc=1) when none.
+    local forced_set="${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
+    if ipset create -exist "$forced_set" hash:net family inet 2>/dev/null; then
+        if ! ensure_fw_rule -q mangle "$chain" \
+            -m set --match-set "$forced_set" dst -j RETURN; then
+            if _tproxy_forced_active; then
+                log -l ERROR "Failed to add $forced_set bypass rule (Rule 4b) to mangle $chain; Rule 4b is mandatory while forced VPN-only routing is active, refusing to replace chain"
+                return 2
+            fi
+            narrow_rc=1
+        fi
+    else
+        if _tproxy_forced_active; then
+            log -l ERROR "Failed to ensure $forced_set ipset for Rule 4b; Rule 4b is mandatory while forced VPN-only routing is active, refusing to replace chain"
+            return 2
+        fi
+        log -l WARN "Failed to ensure $forced_set ipset; forced VPN-only destinations may be proxied until the next apply"
+        narrow_rc=1
+    fi
 
     # Rule 5: Skip local destinations (loopback)
     ensure_fw_rule -q mangle "$chain" \
@@ -860,7 +943,8 @@ _tproxy_teardown_iptables() {
     delete_fw_chain -q mangle "$XRAY_CHAIN"
     delete_fw_chain -q mangle "${XRAY_CHAIN}_NEW" || true
 
-    # Remove ipsets, and the shadows an interrupted apply left
+    # Remove ipsets, and the shadows an interrupted apply left.
+    # VPD_VPN_ONLY_FORCED is owned by lib/vpnonly.sh and is NEVER flushed or destroyed here.
     ipset destroy "$XRAY_CLIENTS_IPSET" 2>/dev/null || true
     ipset destroy "$XRAY_BYPASS_IPSET" 2>/dev/null || true
     ipset destroy "${XRAY_CLIENTS_IPSET}_NEW" 2>/dev/null || true

@@ -585,6 +585,28 @@ platform_calls() {
     assert_equal "$(platform_calls)" 1
 }
 
+# KeeneticOS keeps platform_tunnels at rc 0 while RCI does not answer (spec 13), and the failover
+# watch reads the interfaces, listed whatever the firmware says, from vpn-director.sh platform. The
+# strict status is vpd_tunnels_inventory's, for the callers that tell an outage from an empty
+# list - both from the one RCI request iftunnel_init made.
+@test "vpd_tunnels: KeeneticOS without RCI lists the interfaces with rc 0, vpd_tunnels_inventory fails, one request" {
+    export VPD_PLATFORM=keenetic
+    export PATH="$TEST_ROOT/mocks/keenetic:$PATH"
+    export BATS_RCI_DOWN=1
+    load_iftunnel "awg1"
+    : > /tmp/bats_curl_calls.log
+    iftunnel_init
+
+    run vpd_tunnels
+    assert_success
+    assert_output $'awg1\nmain'
+    run vpd_tunnels_inventory
+    assert_failure 1
+    assert_output $'awg1\nmain'
+    run grep -c '/rci/show/interface$' /tmp/bats_curl_calls.log
+    assert_output 1
+}
+
 # An empty list asks the platform nothing in iftunnel_init.
 @test "vpd_tunnels: with an empty list asks the platform itself, once" {
     load_iftunnel ""

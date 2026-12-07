@@ -167,6 +167,7 @@ load_tunnel_module() {
     source "$LIB_DIR/guard.sh"
     source "$LIB_DIR/ipset.sh" --source-only
     source "$LIB_DIR/firewall.sh"
+    source "$LIB_DIR/vpnonly.sh" --source-only
     source "$LIB_DIR/tunnel.sh" --source-only
 }
 
@@ -188,6 +189,7 @@ load_vpnonly_module() {
         --no-config) ;;
         *)           export VPD_CONFIG_FILE="$1"; source "$LIB_DIR/config.sh" ;;
     esac
+    source "$LIB_DIR/guard.sh"
     source "$LIB_DIR/firewall.sh"
     source "$LIB_DIR/fwsnap.sh"
     source "$LIB_DIR/vpnonly.sh" --source-only
