@@ -758,6 +758,11 @@ cmd_apply() {
                     FWSNAP_SKIP_FILTER=1 fwsnap_save
                 fi
             fi
+            # A kept mangle.rules (an interrupted swap's, an earlier version's) must not restore an
+            # Xray chain without Rule 4b while forced routes are active: it goes instead.
+            if [[ -n $forced_cidrs ]]; then
+                fwsnap_drop_mangle_without_forced_bypass "${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
+            fi
 
             if [[ ${TUNNEL_SVCROUTE_OK:-1} -ne 1 || $bypass_ok -ne 1 ]]; then
                 local -a fail_parts=()
@@ -773,13 +778,17 @@ cmd_apply() {
             fi
         elif [[ -n $forced_cidrs ]]; then
             _ensure_xray_forced_bypass_rule || bypass_ok=0
+            if [[ $bypass_ok -eq 1 && ${_XRAY_FORCED_BYPASS_MAIN_MODIFIED:-0} -eq 1 &&
+                  ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
+                FWSNAP_SKIP_FILTER=1 fwsnap_save
+            fi
+            # Unless the snapshot was just written from a primary chain that holds Rule 4b, the kept
+            # mangle.rules may restore an Xray chain without it (Rule 4b failed, was in place
+            # already, or VPN Director is stopped): such a file goes, before any return.
+            fwsnap_drop_mangle_without_forced_bypass "${VPN_ONLY_FORCED_IPSET:-VPD_VPN_ONLY_FORCED}"
             if [[ $bypass_ok -ne 1 ]]; then
                 log -l ERROR "VPN-only apply incomplete: failed to apply Xray forced-bypass rule (Rule 4b)"
                 return 1
-            fi
-            if [[ ${_XRAY_FORCED_BYPASS_MAIN_MODIFIED:-0} -eq 1 &&
-                  ! -e ${VPD_STOPPED_FILE:-/tmp/vpn-director/stopped} ]]; then
-                FWSNAP_SKIP_FILTER=1 fwsnap_save
             fi
         fi
 

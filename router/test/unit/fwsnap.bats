@@ -342,6 +342,100 @@ EOF
 }
 
 # ============================================================================
+# fwsnap_drop_mangle_without_forced_bypass
+# ============================================================================
+
+# xray_snapshot <rule>... - a mangle.rules that declares XRAY_TPROXY with <rule>s, as an earlier
+# apply left it, then its jump.
+xray_snapshot() {
+    mkdir -p "$FWSNAP_DIR"
+    {
+        printf '%s\n' '*mangle' ':XRAY_TPROXY - [0:0]'
+        printf -- '-A XRAY_TPROXY %s\n' "$@"
+        printf '%s\n' '-I PREROUTING 1 -i br0 -j XRAY_TPROXY' COMMIT
+    } > "$FWSNAP_DIR/mangle.rules"
+}
+
+# A snapshot of an Xray chain without Rule 4b - one an earlier version wrote, or one whose Rule 4b
+# soft-failed - would TPROXY an Xray client's new connections to a forced service once a rebuild
+# restored it. It goes, with a WARN; the other files of the snapshot stay, and no chain is listed.
+@test "fwsnap_drop_mangle_without_forced_bypass: removes a mangle.rules whose Xray chain would TPROXY without Rule 4b, nat.rules and filter.rules kept" {
+    load_fwsnap
+    xray_snapshot '-m set ! --match-set XRAY_CLIENTS src -j RETURN' \
+        '-j MARK --set-xmark 0x200/0x200' \
+        '-m set --match-set TPROXY_BYPASS dst -j RETURN' \
+        '-p tcp -j TPROXY --on-port 12345 --on-ip 0.0.0.0 --tproxy-mark 0x100/0x100' \
+        '-p udp -j TPROXY --on-port 12345 --on-ip 0.0.0.0 --tproxy-mark 0x100/0x100'
+    printf '%s\n' '-o awg1 -j MASQUERADE' > "$FWSNAP_DIR/nat.rules"
+    printf '%s\n' '*filter' ':VPD_VPN_ONLY - [0:0]' COMMIT > "$FWSNAP_DIR/filter.rules"
+    iptables() { echo "UNEXPECTED_IPTABLES $*"; return 99; }
+
+    run fwsnap_drop_mangle_without_forced_bypass VPD_VPN_ONLY_FORCED
+    assert_success
+    refute_output --partial "UNEXPECTED_IPTABLES"
+    assert_output --partial "WARN"
+    assert_output --partial "Firewall snapshot: mangle.rules restores XRAY_TPROXY without the forced VPN-only bypass (Rule 4b); removed, so a rebuild of mangle restores nothing until an apply writes one"
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+    assert_equal "$(cat "$FWSNAP_DIR/nat.rules")" '-o awg1 -j MASQUERADE'
+    assert_equal "$(cat "$FWSNAP_DIR/filter.rules")" $'*filter\n:VPD_VPN_ONLY - [0:0]\nCOMMIT'
+}
+
+# Rule 4b has to come ahead of the chain's first TPROXY rule: behind it, the TPROXY rule takes the
+# forced service's TCP first.
+@test "fwsnap_drop_mangle_without_forced_bypass: removes a mangle.rules whose Rule 4b comes after the first TPROXY rule" {
+    load_fwsnap
+    xray_snapshot '-m set --match-set TPROXY_BYPASS dst -j RETURN' \
+        '-p tcp -j TPROXY --on-port 12345 --on-ip 0.0.0.0 --tproxy-mark 0x100/0x100' \
+        '-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN' \
+        '-p udp -j TPROXY --on-port 12345 --on-ip 0.0.0.0 --tproxy-mark 0x100/0x100'
+
+    run fwsnap_drop_mangle_without_forced_bypass VPD_VPN_ONLY_FORCED
+    assert_success
+    assert_output --partial "mangle.rules restores XRAY_TPROXY without the forced VPN-only bypass (Rule 4b)"
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+}
+
+# A snapshot whose Xray chain returns the forced CIDRs ahead of its TPROXY rules restores what an
+# apply would put in, and one that declares TUN_DIR alone has no TPROXY rule to check: both stay as
+# they are, without a word.
+@test "fwsnap_drop_mangle_without_forced_bypass: keeps a mangle.rules with Rule 4b ahead of the TPROXY rules, and one of TUN_DIR alone" {
+    load_fwsnap
+    xray_snapshot '-m set ! --match-set XRAY_CLIENTS src -j RETURN' \
+        '-j MARK --set-xmark 0x200/0x200' \
+        '-m set --match-set TPROXY_BYPASS dst -j RETURN' \
+        '-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN' \
+        '-p tcp -j TPROXY --on-port 12345 --on-ip 0.0.0.0 --tproxy-mark 0x100/0x100' \
+        '-p udp -j TPROXY --on-port 12345 --on-ip 0.0.0.0 --tproxy-mark 0x100/0x100'
+    local want
+    want="$(cat "$FWSNAP_DIR/mangle.rules")"
+
+    run fwsnap_drop_mangle_without_forced_bypass VPD_VPN_ONLY_FORCED
+    assert_success
+    refute_output
+    assert_equal "$(cat "$FWSNAP_DIR/mangle.rules")" "$want"
+
+    printf '%s\n' '*mangle' ':TUN_DIR - [0:0]' \
+        '-A TUN_DIR -s 192.168.50.0/24 -m mark --mark 0x0/0xff0000 -j MARK --set-xmark 0x10000/0xff0000' \
+        '-I PREROUTING 1 -i br0 -m mark --mark 0x0/0xff0000 -j TUN_DIR' COMMIT > "$FWSNAP_DIR/mangle.rules"
+    want="$(cat "$FWSNAP_DIR/mangle.rules")"
+
+    run fwsnap_drop_mangle_without_forced_bypass VPD_VPN_ONLY_FORCED
+    assert_success
+    refute_output
+    assert_equal "$(cat "$FWSNAP_DIR/mangle.rules")" "$want"
+}
+
+@test "fwsnap_drop_mangle_without_forced_bypass: returns 0 without a mangle.rules and writes none" {
+    load_fwsnap
+    mkdir -p "$FWSNAP_DIR"
+
+    run fwsnap_drop_mangle_without_forced_bypass VPD_VPN_ONLY_FORCED
+    assert_success
+    refute_output
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+}
+
+# ============================================================================
 # fwsnap-restore.sh
 # ============================================================================
 

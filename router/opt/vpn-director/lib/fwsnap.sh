@@ -51,6 +51,9 @@
 #   fwsnap_save_filter   - snapshot filter VPD_VPN_ONLY alone; rc 0 always
 #   fwsnap_remove        - remove mangle.rules and nat.rules (keeps filter.rules)
 #   fwsnap_remove_filter - remove filter.rules alone
+#   fwsnap_drop_mangle_without_forced_bypass
+#                        - remove a mangle.rules that would restore an Xray chain without the
+#                          forced VPN-only bypass (Rule 4b); rc 0 always
 #
 # Internal functions (for testing):
 #   _fwsnap_ifaces - the interface tunnels the last apply recorded
@@ -318,4 +321,56 @@ fwsnap_remove() {
 # -------------------------------------------------------------------------------------------------
 fwsnap_remove_filter() {
     rm -f "$FWSNAP_DIR/filter.rules" 2>/dev/null || true
+}
+
+# -------------------------------------------------------------------------------------------------
+# fwsnap_drop_mangle_without_forced_bypass <forced_set> - remove a mangle.rules that would restore
+# an Xray chain without the forced VPN-only bypass (Rule 4b)
+# -------------------------------------------------------------------------------------------------
+# apply vpn-only runs it while forced routes are active. The mangle.rules it keeps can be older
+# than the chains: an interrupted _NEW swap leaves the one of an earlier apply (fwsnap_save_nat
+# refreshes nat.rules alone), and with Tunnel Director stopped only a Rule 4b put into the primary
+# Xray chain writes a new one. Such a file can declare an Xray chain without Rule 4b - an earlier
+# version's, or one whose Rule 4b soft-failed - and restored after a firmware rebuild
+# (fwsnap-restore.sh mangle) that chain would TPROXY an Xray client's new connections to a forced
+# service through Xray instead of the forced tunnel, until the hook's apply put Rule 4b back. So
+# every chain the file declares (":<chain> ...") whose rules hold a "-j TPROXY" target needs the
+# exact line "-A <chain> -m set --match-set <forced_set> dst -j RETURN" ahead of its first TPROXY
+# rule, and when one lacks it the file goes, with a WARN: a rebuild then restores nothing, and the
+# guards hold the clients until the hook's apply. The file is read whole, and no chain is listed;
+# nat.rules and filter.rules stay. Returns 0 always.
+# -------------------------------------------------------------------------------------------------
+fwsnap_drop_mangle_without_forced_bypass() {
+    local forced_set="${1:-}" file="$FWSNAP_DIR/mangle.rules" content line chain bypass
+    local seen_bypass has_tproxy
+    local -a lines=() chains=()
+    [[ -f $file ]] || return 0
+    content="$(cat "$file" 2>/dev/null)" || return 0
+    mapfile -t lines <<< "$content"
+    for line in "${lines[@]}"; do
+        [[ $line == :* ]] || continue
+        chain="${line#:}"
+        chain="${chain%% *}"
+        [[ -z $chain ]] || chains+=("$chain")
+    done
+    for chain in ${chains[@]+"${chains[@]}"}; do
+        bypass="-A $chain -m set --match-set $forced_set dst -j RETURN"
+        seen_bypass=0
+        has_tproxy=0
+        for line in "${lines[@]}"; do
+            [[ $line == "-A $chain "* ]] || continue
+            if [[ $line == "$bypass" ]]; then
+                seen_bypass=1
+            elif [[ "$line " == *" -j TPROXY "* ]]; then
+                has_tproxy=1
+                break
+            fi
+        done
+        if (( has_tproxy == 1 && seen_bypass == 0 )); then
+            _fwsnap_put mangle.rules ""
+            log -l WARN "Firewall snapshot: mangle.rules restores $chain without the forced VPN-only bypass (Rule 4b); removed, so a rebuild of mangle restores nothing until an apply writes one"
+            return 0
+        fi
+    done
+    return 0
 }

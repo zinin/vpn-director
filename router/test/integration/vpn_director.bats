@@ -4003,6 +4003,79 @@ EOF
     echo "$output" | jq -e '.routes.anthropic.state == "active" and .routes.anthropic.bypass_ok == true' >/dev/null
 }
 
+# stale_xray_snapshot [<rule>...] - a mangle.rules that declares XRAY_TPROXY as an earlier apply
+# left it, with <rule>s between TPROXY_BYPASS's RETURN and the TPROXY rules, then its jump.
+stale_xray_snapshot() {
+    mkdir -p "$FWSNAP_DIR"
+    {
+        printf '%s\n' '*mangle' ':XRAY_TPROXY - [0:0]' \
+            '-A XRAY_TPROXY -m set ! --match-set XRAY_CLIENTS src -j RETURN' \
+            '-A XRAY_TPROXY -j MARK --set-xmark 0x200/0x200' \
+            '-A XRAY_TPROXY -m set --match-set TPROXY_BYPASS dst -j RETURN'
+        [[ $# -eq 0 ]] || printf -- '-A XRAY_TPROXY %s\n' "$@"
+        printf '%s\n' '-A XRAY_TPROXY -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100' \
+            '-I PREROUTING 1 -i br0 -j XRAY_TPROXY' COMMIT
+    } > "$FWSNAP_DIR/mangle.rules"
+}
+
+# An interrupted swap: XRAY_TPROXY_NEW is the live chain and XRAY_TPROXY is gone, so apply vpn-only
+# refreshes nat.rules alone and keeps the mangle.rules of an earlier apply. One whose XRAY_TPROXY has
+# no Rule 4b would TPROXY forced-service traffic once a rebuild restored it: it goes. One that holds
+# Rule 4b stays.
+@test "vpn-director: apply vpn-only during an interrupted Xray swap removes a kept mangle.rules without Rule 4b and keeps one with it" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    iptables -t mangle -N XRAY_TPROXY_NEW
+    iptables -t mangle -A XRAY_TPROXY_NEW -m set ! --match-set XRAY_CLIENTS src -j RETURN
+    iptables -t mangle -A XRAY_TPROXY_NEW -j MARK --set-xmark 0x200/0x200
+    iptables -t mangle -A XRAY_TPROXY_NEW -m set --match-set TPROXY_BYPASS dst -j RETURN
+    iptables -t mangle -A XRAY_TPROXY_NEW -p tcp -j TPROXY --on-port 12345 --tproxy-mark 0x100/0x100
+    iptables -t mangle -I PREROUTING 1 -i br0 -j XRAY_TPROXY_NEW
+    stale_xray_snapshot
+
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    assert_output --partial "Firewall snapshot: mangle.rules restores XRAY_TPROXY without the forced VPN-only bypass (Rule 4b); removed"
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_failure
+    run iptables -t mangle -S XRAY_TPROXY_NEW
+    assert_line "-A XRAY_TPROXY_NEW -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+
+    stale_xray_snapshot '-m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN'
+    local want
+    want="$(cat "$FWSNAP_DIR/mangle.rules")"
+
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    refute_output --partial "Firewall snapshot: mangle.rules restores"
+    assert_equal "$(cat "$FWSNAP_DIR/mangle.rules")" "$want"
+}
+
+# Tunnel Director stopped and Rule 4b already in the live XRAY_TPROXY: apply vpn-only writes no new
+# snapshot, and a kept mangle.rules whose XRAY_TPROXY has no Rule 4b goes all the same.
+@test "vpn-director: apply vpn-only with Tunnel Director stopped removes a kept mangle.rules without Rule 4b" {
+    forced_env_init
+    forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
+    run_cli apply
+    assert_success
+    run_cli stop tunnel
+    assert_success
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+    run iptables -t mangle -S XRAY_TPROXY
+    assert_line "-A XRAY_TPROXY -m set --match-set VPD_VPN_ONLY_FORCED dst -j RETURN"
+    stale_xray_snapshot
+
+    run_cli_apply_vpnonly_no_net apply vpn-only
+    assert_success
+    refute_output --partial "UNEXPECTED_"
+    assert_output --partial "Firewall snapshot: mangle.rules restores XRAY_TPROXY without the forced VPN-only bypass (Rule 4b); removed"
+    [ ! -e "$FWSNAP_DIR/mangle.rules" ]
+    [ -f "$TUN_DIR_STOPPED_FILE" ]
+}
+
 @test "vpn-director: apply tunnel restores Rule 4b before _ensure_ipsets fails on missing country list" {
     forced_env_init
     forced_cfg '.vpn_only = {"services": ["anthropic"], "routes": {"anthropic": "ovpnc1"}}'
