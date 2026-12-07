@@ -1727,7 +1727,7 @@ _vpnonly_svcroute_rules_match() {
     local table_label="$1" lines_content="$2" norm_rules="$3" fallback_pref="$4"
     shift 4
     local ok=1 active_pref="" stale_prefs="" cidr cnorm want_cidr live_cidr
-    local rline rpref nline nsel seen_prohibit has_lookup
+    local rline rpref nline nsel seen_prohibit has_lookup guarded
 
     _VPNONLY_MATCH_ACTIVE_PREF=""
     _VPNONLY_MATCH_STALE_PREFS=""
@@ -1748,6 +1748,7 @@ _vpnonly_svcroute_rules_match() {
         live_cidr=""
         seen_prohibit=0
         has_lookup=0
+        guarded=0
         while IFS= read -r rline; do
             [[ -n $rline ]] || continue
             if [[ $rline == *": from all to ${cnorm} "* ]]; then
@@ -1762,10 +1763,14 @@ _vpnonly_svcroute_rules_match() {
                     (( seen_prohibit == 0 )) && has_lookup=1
                 elif [[ $rline == *": from all to ${cnorm} prohibit" ]]; then
                     seen_prohibit=1
+                    (( has_lookup == 1 )) && guarded=1
                 fi
             fi
         done <<< "$lines_content"
-        if [[ -z $want_cidr || $has_lookup -eq 0 ]]; then
+        # The lookup alone is no forced route: a clear that took the prohibit rules and left the
+        # lookups (guard_clear_svcroute keeps those in the journal) sends the service on to the next
+        # table once its tunnel loses the route.
+        if [[ -z $want_cidr || $has_lookup -eq 0 || $guarded -eq 0 ]]; then
             ok=0
             continue
         fi
@@ -2890,6 +2895,33 @@ vpnonly_needs_repair() {
     return 1
 }
 
+# _vpnonly_target_iface_up_now <service> <tunnel> - does <tunnel> resolve now, as vpnonly_apply
+# resolves ROUTE_IFACES (_vpnonly_resolve_target_iface over a fresh inventory), to an interface that
+# is UP? In a subshell: the inventory it reads stays out of the caller's shell.
+_vpnonly_target_iface_up_now() {
+    local svc="$1" tunnel="$2"
+    (
+        local vpd_raw tid vpd_set=" " vpd_rc=0 fw_inv_unavail=0 lan_raw lan_list wan_if fw_vpn_patterns
+        if [[ -z ${TUN_DIR_INTERFACES:-} && -f ${VPD_CONFIG_FILE:-/opt/vpn-director/vpn-director.json} ]]; then
+            TUN_DIR_INTERFACES="$(iftunnel_read_config "${VPD_CONFIG_FILE:-/opt/vpn-director/vpn-director.json}" 2>/dev/null || true)"
+        fi
+        _iftunnel_checked_once=0
+        iftunnel_init
+        vpd_raw="$(vpd_tunnels_inventory 2>/dev/null)" || vpd_rc=$?
+        while IFS= read -r tid; do
+            [[ -n $tid ]] || continue
+            vpd_set+="$tid "
+        done <<< "$vpd_raw"
+        _vpnonly_fw_inventory_unavailable "$vpd_rc" && fw_inv_unavail=1
+        lan_raw="$(platform_lan_ifaces 2>/dev/null || true)"
+        lan_list=" ${lan_raw//$'\n'/ } "
+        wan_if="$(platform_wan_if 2>/dev/null || true)"
+        fw_vpn_patterns="$(platform_vpn_iface_patterns 2>/dev/null || true)"
+        _vpnonly_resolve_target_iface "$svc" "$tunnel" "$vpd_set" "$fw_inv_unavail" "$lan_list" "$wan_if" "$fw_vpn_patterns" 1 &&
+            _vpnonly_iface_is_up "$_VPNONLY_RESOLVED_IFACE"
+    )
+}
+
 # -------------------------------------------------------------------------------------------------
 # vpnonly_routes_needs_repair - config-independent fast drift check for forced-tunnel routing
 # -------------------------------------------------------------------------------------------------
@@ -2901,9 +2933,12 @@ vpnonly_needs_repair() {
 #      rolled back in guard_sync_svcroute),
 #   4. a forced service recorded with table "-" in svcroute.tables (prohibit-only rules: its tunnel
 #      was not listed) has its ROUTE_IFACES interface UP while its tunnel holds a slot in
-#      TUN_DIR_TABLES whose table (vpd_tunnel_slot_table) has no default route, OR
+#      TUN_DIR_TABLES whose table (vpd_tunnel_slot_table) has no default route; or one recorded
+#      with a table that has no default route has its tunnel's interface UP - the one ROUTE_IFACES
+#      or the routes files name, or, with none recorded, the one the platform names now, OR
 #   5. $GUARD_STATE_DIR/svcroute.lines is missing/untrusted, the ordered sequence of live svcroute
-#      rules at active_pref differs from svcroute.lines, or stale svcroute prefs linger.
+#      rules at active_pref differs from svcroute.lines, a lookup in it is not followed by its
+#      prohibit, or stale svcroute prefs linger.
 # Returns 1 when healthy, inactive, or Tunnel Director is stopped.
 # -------------------------------------------------------------------------------------------------
 vpnonly_routes_needs_repair() {
@@ -2978,6 +3013,13 @@ vpnonly_routes_needs_repair() {
                         fi
                     done < "$rfile"
                 done
+                # Recorded nowhere: the platform named no interface for the tunnel when it was
+                # applied (KeeneticOS lists one before its Linux interface carries the address RCI
+                # reports). Once it names one that is UP, the route that apply could not install
+                # comes back offline.
+                if _vpnonly_target_iface_up_now "$svc" "$tun"; then
+                    return 0
+                fi
             fi
         fi
         if [[ -n $tun && $rec_tbl == "-" ]] && _vpnonly_tunnel_id_valid "$tun"; then
@@ -3073,6 +3115,23 @@ vpnonly_routes_needs_repair() {
     if [[ $live_seq != "$want_seq" ]]; then
         return 0
     fi
+
+    # Every lookup is followed by its prohibit, as _tunnel_svcroute_sync writes them: a clear that
+    # took the prohibit rules and left the lookups rewrites the journal with the lookups alone, which
+    # the live rules match, and the service would go on to the next table once its tunnel lost the
+    # route.
+    local seq_line seq_sel seq_cidr unguarded=" "
+    while IFS= read -r seq_line; do
+        [[ -n $seq_line ]] || continue
+        seq_sel="${seq_line#*: }"
+        seq_cidr="${seq_sel#from all to }"
+        seq_cidr="${seq_cidr%% *}"
+        case "$seq_sel" in
+            *" lookup "*) unguarded+="$seq_cidr " ;;
+            *" prohibit") unguarded="${unguarded/" $seq_cidr "/ }" ;;
+        esac
+    done <<< "$want_seq"
+    [[ $unguarded == " " ]] || return 0
 
     if _vpnonly_svcroute_stale_prefs "$norm_rules" "$active_pref" >/dev/null; then
         return 0

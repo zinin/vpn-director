@@ -3317,6 +3317,50 @@ EOF
     assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
 }
 
+# A clear that took the prohibit rules but not the lookup rules rewrites svcroute.lines with what is
+# left (guard_clear_svcroute): lookups alone, which the live rules match. Each lookup has to be
+# followed by its prohibit, or a tunnel that loses its route sends the service on to the next
+# table: the minute check repairs it, and the status calls the route degraded.
+@test "vpnonly_routes_needs_repair and vpnonly_status_json: a lookup a partial clear left without its prohibit is drift" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    run vpnonly_apply
+    assert_success
+    install_mock_svcroute_for_anthropic ovpnc1 2000 1
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # The kernel refuses to delete the lookup rules; the prohibit rules go.
+    ip() {
+        if [[ $1 == rule && $2 == del && $* == *" lookup "* ]]; then
+            return 1
+        fi
+        command ip "$@"
+    }
+    run guard_clear_svcroute
+    assert_failure
+    unset -f ip
+    run cat "$GUARD_STATE_DIR/svcroute.lines"
+    assert_output --partial 'lookup 2000'
+    refute_output --partial 'prohibit'
+
+    run vpnonly_routes_needs_repair
+    assert_success
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.rules_ok')" "false"
+    assert_equal "$(printf '%s' "$output" | jq -r '.routes.anthropic.state')" "degraded"
+}
+
 @test "vpnonly_status_json: checks default route dev against target iface before reporting active" {
     setup_vpnonly_stateful
     isolate_stopped_markers
@@ -4171,6 +4215,52 @@ EOF
     ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP> 1500"
     run vpnonly_routes_needs_repair
     assert_failure
+}
+
+# A forced service applied while the platform named no interface for its tunnel - KeeneticOS lists
+# one before its Linux interface carries the address RCI reports - holds its slot and table, but
+# neither ROUTE_IFACES nor the routes files record an interface for it. Once the platform names one
+# that is UP, the route that apply could not install comes back offline; while it names none, or
+# one that is down, nothing churns.
+@test "vpnonly_routes_needs_repair: flags a forced table without a route once the tunnel's interface, unnamed at apply, is UP" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    export TUN_DIR_TABLES="$BATS_TEST_TMPDIR/tun_dir_tables"
+    export TUN_DIR_ROUTES="$BATS_TEST_TMPDIR/routes"
+    export IFTUNNEL_STATE_FILE="$BATS_TEST_TMPDIR/iftunnels"
+    iface_named=0
+    platform_tunnel_iface() {
+        (( iface_named == 1 )) || return 1
+        printf 'tun11\n'
+    }
+
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    run vpnonly_apply
+    install_mock_svcroute_for_anthropic ovpnc1 2000 0
+    printf '%s\n' '0 ovpnc1' > "$TUN_DIR_TABLES"
+    unset VPN_ONLY_CONFIG_PRESENT VPN_ONLY_ROUTES_PRESENT VPN_ONLY_SERVICES VPN_ONLY_ROUTES VPN_ONLY_ROUTE_MAX
+    assert_equal "$(_vpnonly_state_get ROUTE_IFACES)" "anthropic="
+
+    # 1. The platform names no interface yet: nothing to repair.
+    ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500"
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 2. It names tun11, which is down: a disconnected tunnel, no churn.
+    iface_named=1
+    ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP> 1500"
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    # 3. tun11 is UP while table 2000 still has no default route: repaired offline.
+    ip_links "tun11 <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> 1500"
+    run vpnonly_routes_needs_repair
+    assert_success
 }
 
 # A forced service whose last svcroute sync recorded table "-" (prohibit-only rules: Merlin's ovpnc1
