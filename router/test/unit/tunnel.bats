@@ -5236,7 +5236,34 @@ tun11_and_tun12_addressed() {
     assert_line --partial 'default dev wgc1'
 }
 
-@test "tunnel_apply_svcroute_only: preserves all previous slots when mangle PREROUTING or live chain rules cannot be read" {
+# advanced.tunnel_director.chain saved under a new name, wgc1's clients taken off, nothing applied
+# yet: PREROUTING still jumps to the chain the last apply named, which marks them for slot 0. The
+# configured name finds no chain, but the slot those marks reach stays until a full apply.
+@test "tunnel_apply_svcroute_only: preserves a slot the live chain marks under the name the last apply gave it" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ovpn_mode 1 2
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    run cat "$TUN_DIR_TABLES"
+    assert_output $'0 wgc1\n1 ovpnc1'
+
+    TUN_DIR_CHAIN=TD2
+    TUN_DIR_TUNNELS_JSON='{}'
+    run tunnel_apply_svcroute_only
+    assert_success
+
+    run cat "$TUN_DIR_TABLES"
+    assert_line '0 wgc1'
+    run ip rule show
+    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
+    run ip route show table 2000
+    assert_line --partial 'default dev wgc1'
+}
+
+@test "tunnel_apply_svcroute_only: preserves all previous slots when mangle cannot be listed" {
     load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
     use_stateful_iptables
     tun11_addressed
@@ -5246,27 +5273,9 @@ tun11_and_tun12_addressed() {
     tunnel_apply > /dev/null
     TUN_DIR_TUNNELS_JSON='{}'
 
-    # Case 1: iptables -t mangle -S PREROUTING fails -> must preserve 0 wgc1.
+    # iptables -t mangle -S fails -> must preserve 0 wgc1, which no client of the config holds.
     iptables() {
-        if [[ $* == "-t mangle -S PREROUTING" ]]; then
-            return 1
-        fi
-        command iptables "$@"
-    }
-    run tunnel_apply_svcroute_only
-    assert_success
-    unset -f iptables
-
-    run cat "$TUN_DIR_TABLES"
-    assert_line '0 wgc1'
-    run ip rule show
-    assert_line $'16384:\tfrom all fwmark 0x10000/0xff0000 lookup 2000'
-    run ip route show table 2000
-    assert_line --partial 'default dev wgc1'
-
-    # Case 2: iptables -t mangle -S PREROUTING succeeds, but -S TUN_DIR fails -> must preserve 0 wgc1.
-    iptables() {
-        if [[ $* == "-t mangle -S TUN_DIR" ]]; then
+        if [[ $* == "-t mangle -S" ]]; then
             return 1
         fi
         command iptables "$@"
@@ -5323,6 +5332,50 @@ tun11_and_tun12_addressed() {
     assert_success
     assert_output --partial "No tunnels configured"
     refute_output --partial "Tunnel Director stopped"
+}
+
+# The hash covers the configuration, not the slots apply vpn-only moves. A full apply whose
+# configuration is again the one the hash was recorded for - the forced tunnel switched by apply
+# vpn-only, then back by hand - took the up-to-date path over the slots apply vpn-only left: the
+# service's tunnel had none, and its routes were prohibit alone while the tunnel was up.
+@test "tunnel_apply_svcroute_only: a full apply after it moved a forced slot routes the service through its tunnel again" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_and_tun12_addressed
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    run cat "$TUN_DIR_TABLES"
+    assert_output $'0 wgc1\n1 ovpnc1'
+
+    VPN_ONLY_ROUTES='anthropic=ovpnc2'
+    run tunnel_apply_svcroute_only
+    assert_success
+    run cat "$TUN_DIR_TABLES"
+    refute_line --partial 'ovpnc1'
+
+    VPN_ONLY_ROUTES='anthropic=ovpnc1'
+    run tunnel_apply
+    assert_success
+    run guard_list_svcroute
+    assert_line --regexp 'from all to 153\.61\.0\.0/16 lookup [0-9]+'
+}
+
+# Not on every apply vpn-only, though: one that leaves the slots as they were leaves the hash, and
+# the next full apply finds its rules up to date instead of rebuilding them.
+@test "tunnel_apply_svcroute_only: keeps TUN_DIR_HASH while the slots stay as they were" {
+    load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.50"],"exclude":[]}}' 'anthropic' 'anthropic=ovpnc1'
+    use_stateful_iptables
+    tun11_addressed
+    ip_links "wgc1 <POINTOPOINT,NOARP,UP,LOWER_UP> 1420"
+
+    tunnel_apply > /dev/null
+    run tunnel_apply_svcroute_only
+    assert_success
+
+    run tunnel_apply
+    assert_success
+    assert_output --partial "Rules are applied and up-to-date"
 }
 
 @test "tunnel_apply: evicts previously allocated route-only VPN-only slot to give a newly added client tunnel priority on a 1-slot mask" {

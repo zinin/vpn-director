@@ -1980,8 +1980,9 @@ tunnel_stop() {
 
 # -------------------------------------------------------------------------------------------------
 # tunnel_apply_svcroute_only - sync forced VPN-only service routes and route-only slots without
-# rebuilding or touching the live TUN_DIR client chain, client guards, fuse records, or TUN_DIR_HASH
-# (but for the release of the last slot with no TUN_DIR chain in mangle, which drops the hash)
+# rebuilding or touching the live TUN_DIR client chain, client guards or fuse records. TUN_DIR_HASH
+# goes when the slots change (the release of the last one: only with no TUN_DIR chain in mangle):
+# it covers the configuration, not the slots, and the next full apply rebuilds over them
 # -------------------------------------------------------------------------------------------------
 # Called by `vpn-director.sh apply vpn-only` (and offline `ensure-routes` svcroute recovery) so
 # changing or repairing a VPN-only service policy never rebuilds the regular client TUN_DIR chain
@@ -2019,31 +2020,15 @@ tunnel_apply_svcroute_only() {
         : > "$prev_tmp"
     fi
 
-    local prerouting_out="" tun_dir_out="" live_chains_unreadable=0
-    if ! prerouting_out="$(iptables -t mangle -S PREROUTING 2>/dev/null)"; then
+    # Every MARK rule of mangle counts, whatever chain holds it: PREROUTING may still jump to the
+    # _NEW of an interrupted swap, or to a chain the last apply named before
+    # advanced.tunnel_director.chain changed, and the clients it marks reach their slot's rules
+    # until a full apply rebuilds. A listing that fails keeps every slot.
+    local tun_dir_out="" live_chains_unreadable=0
+    if ! tun_dir_out="$(iptables -t mangle -S 2>/dev/null)"; then
+        tun_dir_out=""
         live_chains_unreadable=1
-        log -l WARN "Tunnel Director: cannot list mangle PREROUTING; preserving all existing slots"
-    else
-        local live_chain chain_rules
-        local -a live_chains=()
-        for live_chain in "$TUN_DIR_CHAIN" "${TUN_DIR_CHAIN}_NEW"; do
-            if [[ $'\n'$prerouting_out$'\n' == *" -j ${live_chain}"$'\n'* ||
-                  $'\n'$prerouting_out$'\n' == *" -j ${live_chain} "* ]]; then
-                live_chains+=("$live_chain")
-            fi
-        done
-        if [[ " ${live_chains[*]:-} " != *" ${TUN_DIR_CHAIN} "* ]] && fw_chain_exists mangle "$TUN_DIR_CHAIN"; then
-            live_chains+=("$TUN_DIR_CHAIN")
-        fi
-        for live_chain in ${live_chains[@]+"${live_chains[@]}"}; do
-            if chain_rules="$(iptables -t mangle -S "$live_chain" 2>/dev/null)"; then
-                tun_dir_out+="$chain_rules"$'\n'
-            else
-                live_chains_unreadable=1
-                log -l WARN "Tunnel Director: cannot list mangle $live_chain; preserving all existing slots"
-                break
-            fi
-        done
+        log -l WARN "Tunnel Director: cannot list mangle; preserving all existing slots"
     fi
 
     local used=" $(awk '{ printf "%s ", $1 }' "$prev_tmp" 2>/dev/null) "
@@ -2187,6 +2172,15 @@ tunnel_apply_svcroute_only() {
                 rm -f "$TUN_DIR_HASH"
             fi
         fi
+    fi
+
+    # The hash covers the configuration, not these slots: a full apply whose configuration is the
+    # hashed one again - the forced tunnel switched here, then back by hand - would take the
+    # up-to-date path over them, where the service's tunnel has no slot and its routes are prohibit
+    # alone. Slots that changed drop it, so that apply rebuilds them.
+    if [[ -s $TUN_DIR_TABLES ]] &&
+       [[ "$(LC_ALL=C sort "$prev_tmp")" != "$(LC_ALL=C sort "$TUN_DIR_TABLES")" ]]; then
+        rm -f "$TUN_DIR_HASH"
     fi
 
     if (( forced_slot_starved == 1 && released_any == 1 && ${_TUNNEL_SLOT_RETRY:-0} == 0 )); then
