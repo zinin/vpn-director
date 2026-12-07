@@ -15,6 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/zinin/vpn-director/master/install.s
 /opt/vpn-director/vpn-director.sh status              # Show all status
 /opt/vpn-director/vpn-director.sh apply               # Apply configuration
 /opt/vpn-director/vpn-director.sh stop                # Stop Xray/routing (incl. forced vpn-only routes); fence automation, leave daemons & vpn-only direct-WAN block running
+/opt/vpn-director/vpn-director.sh stop xray|tunnel    # One component, until the next full apply (hooks, the 03:00 update, a blown fuse's repair); its clients go direct meanwhile
 /opt/vpn-director/vpn-director.sh restart             # Restart Xray, rebuild all in place without a stop
 /opt/vpn-director/vpn-director.sh update              # Update ipsets + reapply; --force also accepts a list that shrank
 /opt/vpn-director/vpn-director.sh update --accept CC=FP  # Take the refused file of CC the bot asked about (its button runs this; FP: pending[].fingerprint in freshness.json)
