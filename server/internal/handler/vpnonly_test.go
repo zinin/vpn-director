@@ -2160,6 +2160,52 @@ func TestVPNOnlyHandler_HandleTunnelSelect_PlatformCalledOnceOnFailureAndFallbac
 	})
 }
 
+// A configured tunnel's button pressed while Platform() fails: whether the tunnel is up, or on the
+// router's list at all, cannot be checked, and a (down) or (unknown) tunnel - which it may be - is
+// forced only after the question. "Force anyway" then forces it, the platform still silent.
+func TestVPNOnlyHandler_HandleTunnelSelect_PlatformErrorAsksBeforeForcingConfiguredTunnel(t *testing.T) {
+	sender := &vpnOnlyTestSender{}
+	cfg := &vpnOnlyTestConfig{vpnConfig: &vpnconfig.VPNDirectorConfig{
+		TunnelDirector: vpnconfig.TunnelDirectorConfig{
+			Tunnels: map[string]vpnconfig.TunnelConfig{"OpenVPN0": {}},
+		},
+	}}
+	vpn := &vpnOnlyTestDirector{platformErr: errors.New("rci timeout")}
+	h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+	h.HandleCallback(&tgbotapi.CallbackQuery{
+		ID:      "sel-perr-cfg",
+		Data:    "vpnonly:tun:anthropic:OpenVPN0",
+		Message: &tgbotapi.Message{MessageID: 31, Chat: &tgbotapi.Chat{ID: 730}},
+	})
+
+	if cfg.updateCalls != 0 || vpn.applyVPNOnlyCalls != 0 {
+		t.Fatalf("forced without asking: updateCalls=%d applyVPNOnlyCalls=%d", cfg.updateCalls, vpn.applyVPNOnlyCalls)
+	}
+	if len(sender.editTexts) != 1 || len(sender.editMarkups) != 1 {
+		t.Fatalf("expected 1 edit, got texts=%d markups=%d", len(sender.editTexts), len(sender.editMarkups))
+	}
+	assertValidMarkdownV2(t, sender.editTexts[0])
+	kb := sender.editMarkups[0]
+	if !hasCallback(kb, "vpnonly:tunyes:anthropic:OpenVPN0") || !hasCallback(kb, "vpnonly:cfg:anthropic") {
+		t.Fatalf("expected Force anyway and Cancel, got %v", collectCallbackData(kb))
+	}
+
+	h.HandleCallback(&tgbotapi.CallbackQuery{
+		ID:      "sel-perr-cfg-yes",
+		Data:    "vpnonly:tunyes:anthropic:OpenVPN0",
+		Message: &tgbotapi.Message{MessageID: 31, Chat: &tgbotapi.Chat{ID: 730}},
+	})
+
+	mode, tun := vpnconfig.VPNOnlyPolicy(cfg.savedConfig, "anthropic")
+	if mode != vpnconfig.VPNOnlyModeTunnel || tun != "OpenVPN0" {
+		t.Fatalf("saved policy = (%q, %q), want (tunnel, OpenVPN0)", mode, tun)
+	}
+	if vpn.applyVPNOnlyCalls != 1 {
+		t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+	}
+}
+
 // On Merlin a platform answer without a firmware tunnel is an answer: rt_tables was read and holds
 // no eligible tunnel (an unreadable one is an error). A stale tunnel button then names a tunnel
 // that is gone, as handleTunnelCommand and the Web UI say. KeeneticOS lists no firmware tunnel

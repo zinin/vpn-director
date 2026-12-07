@@ -299,6 +299,13 @@ func (h *VPNOnlyHandler) handleTunnelSelect(chatID int64, msgID int, spec vpncon
 				h.deps.Sender.EditMessage(chatID, msgID, text, kb)
 				return
 			}
+			// The router did not answer: the tunnel may be down or off its list, which a (down)
+			// or (unknown) button asks about first. Ask the same rather than force it unseen.
+			h.sendTunnelConfirm(chatID, msgID, cfg, spec, tunnel,
+				fmt.Sprintf("⚠️ Cannot check %s right now (platform info unavailable): if it is down or not on the router's tunnel list, traffic to %s will be blocked (fail-closed, never via WAN or other VPNs). Force via %s anyway?", tunnel, spec.Name, tunnel),
+				info, perr,
+			)
+			return
 		} else if pt, found := findPlatformTunnel(info, tunnel); found {
 			if !pt.Connected {
 				h.sendTunnelConfirm(chatID, msgID, cfg, spec, tunnel,
