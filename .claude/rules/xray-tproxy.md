@@ -230,8 +230,11 @@ withholding `XRAY_TPROXY_READY`; when no forced routes are active, a failure sof
 `lib/vpnonly.sh` owns its members and only **flushes** (never destroys) it on disable or config-independent
 `stop vpn-only` so `fwsnap/mangle.rules` remains restorable; `tproxy_stop` leaves `VPD_VPN_ONLY_FORCED`
 untouched. If a pre-upgrade `XRAY_TPROXY` lacks Rule 4b when `apply vpn-only` enables forced routing,
-`vpn-director.sh` inserts Rule 4b in-place without invoking `tproxy_apply` or DNS resolution. For
-normal bypassed/excluded traffic, the direct rule at 16894,
+`vpn-director.sh` inserts Rule 4b in-place without invoking `tproxy_apply` or DNS resolution. When
+neither that insertion nor the rebuild can put Rule 4b in (a busy xtables lock, an ipset refusal),
+the chain in place keeps proxying forced-service traffic until a later attempt succeeds - the apply
+fails and `ensure-routes` retries every minute (`packet-flow.md`, "Left open (VPN-Only Services)").
+For normal bypassed/excluded traffic, the direct rule at 16894,
 `fwmark 0x200/0x200 lookup main`, sends it to main ahead of the guards, which would refuse it. A
 packet TPROXY takes gets Xray's mark beside it and meets the rule at 200 first. `TUN_DIR` tests
 its own field alone, so what Xray lets through of a client that is on a tunnel too is still
