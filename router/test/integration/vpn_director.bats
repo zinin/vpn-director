@@ -4591,7 +4591,7 @@ EOF
     refute_line --regexp '^16[0-9]{3}:'
 }
 
-@test "vpn-director: a full apply carves a WireGuard endpoint out of an enabled service and applies vpn-only again" {
+@test "vpn-director: a full apply carves a WireGuard endpoint written as an address before its first VPN-only apply" {
     use_stateful_iptables
     use_stateful_ipset
     vpnonly_cfg '.vpn_only.services = ["cloudflare"]'
@@ -4606,13 +4606,43 @@ EOS
 
     run_cli apply
     assert_success
-    assert_output --partial "applying VPN-only again"
+    refute_output --partial "applying VPN-only again"
     run grep -Fx "162.159.195.4 vpn endpoint 162.159.195.4" "$VPN_ONLY_EXEMPT_FILE"
     assert_success
     run ipset test VPD_VPN_ONLY 162.159.195.4
     assert_failure
     run ipset test VPD_VPN_ONLY 162.159.195.5
     assert_success
+}
+
+@test "vpn-director: a full apply carves a WireGuard endpoint known by name once DNS answers, and applies vpn-only again only then" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg '.vpn_only.services = ["cloudflare"]'
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/nvram" <<EOS
+#!/bin/bash
+[[ "\$*" == "get wgc1_ep_addr" ]] && { echo warp.example.net; exit 0; }
+exec "$TEST_ROOT/mocks/nvram" "\$@"
+EOS
+    cat > "$BATS_TEST_TMPDIR/bin/nslookup" <<EOS
+#!/bin/bash
+if [[ "\$1" == "warp.example.net" ]]; then
+    printf 'Server: 8.8.8.8\nAddress: 8.8.8.8#53\n\nName: warp.example.net\nAddress: 162.159.195.4\n'
+    exit 0
+fi
+exec "$TEST_ROOT/mocks/nslookup" "\$@"
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bin/nvram" "$BATS_TEST_TMPDIR/bin/nslookup"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+
+    run_cli apply
+    assert_success
+    assert_output --partial "applying VPN-only again"
+    run grep -Fx "162.159.195.4 vpn endpoint warp.example.net" "$VPN_ONLY_EXEMPT_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
 
     # The next full apply finds the same plumbing: VPN-only runs once.
     run_cli apply

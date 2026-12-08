@@ -4643,10 +4643,10 @@ stub_exempt_sources() {
     export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
     platform_vpn_endpoints() { printf '%s\n' 162.159.195.4 vpn.example.net; }
     platform_ntp_servers() { printf '%s\n' time.google.com; }
-    iftunnel_peer_endpoints() { printf '%s\n' "198.51.100.20 awg1"; }
+    iftunnel_peer_endpoints() { printf '%s\n' "104.16.0.9 awg1"; }
     resolve_ip() {
         case "${*: -1}" in
-            vpn.example.net) printf '203.0.113.5\n' ;;
+            vpn.example.net) printf '%s\n' 104.16.0.5 203.0.113.5 ;;
             time.google.com)
                 [[ ${NTP_DOWN:-0} == 1 ]] && return 1
                 printf '%s\n' 216.239.35.0 216.239.35.4
@@ -4662,13 +4662,14 @@ stub_exempt_sources() {
 
     run vpnonly_exempt_refresh
     assert_success
+    # Inside the catalog only (203.0.113.5 is in no service), sorted by address.
     run cat "$VPN_ONLY_EXEMPT_FILE"
     assert_output "$(printf '%s\n' \
+        '104.16.0.5 vpn endpoint vpn.example.net' \
+        '104.16.0.9 awg1 peer' \
         '162.159.195.4 vpn endpoint 162.159.195.4' \
-        '203.0.113.5 vpn endpoint vpn.example.net' \
         '216.239.35.0 ntp time.google.com' \
-        '216.239.35.4 ntp time.google.com' \
-        '198.51.100.20 awg1 peer')"
+        '216.239.35.4 ntp time.google.com')"
 
     run vpnonly_exempt_refresh
     assert_equal "$status" 1
