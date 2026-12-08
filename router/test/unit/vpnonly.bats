@@ -367,7 +367,7 @@ EOF
 # VPN_ONLY_ROUTE_MAX validation and Layer 2 disabling / capping
 # ============================================================================
 
-@test "vpnonly_apply: invalid VPN_ONLY_ROUTE_MAX logs ERROR, falls back to 64, and enforces both layers" {
+@test "vpnonly_apply: invalid VPN_ONLY_ROUTE_MAX logs ERROR, falls back to 256, and enforces both layers" {
     setup_vpnonly_stateful
     disable_ipv6
     VPN_ONLY_CONFIG_PRESENT=1
@@ -380,6 +380,7 @@ EOF
         assert_success
         run grep -E "ERROR.*route_max" "$LOG_FILE"
         assert_success
+        assert_equal "$(_vpnonly_route_max "$bad" 2>/dev/null)" 256
         run iptables -t filter -S VPD_VPN_ONLY
         assert_success
         [ "$(ip -4 route show table main proto 199 | grep -c '^prohibit ')" -eq 3 ]
@@ -4456,4 +4457,17 @@ EOF
     assert_equal "$(jq '[.services[].cidrs[]] | length' "$VPN_ONLY_CATALOG_FILE")" 171
     run grep -c "ignoring invalid IPv4 CIDR" "$LOG_FILE"
     assert_output "0"
+}
+
+@test "vpnonly: the five catalog services forced fit the caps" {
+    load_vpnonly_module --no-config
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic telegram meta google cloudflare"
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_ROUTES="anthropic=ovpnc4 telegram=ovpnc4 meta=ovpnc4 google=ovpnc4 cloudflare=ovpnc4"
+
+    assert_equal "$VPN_ONLY_FORCED_MAX_PREFIXES" 256
+    run _vpnonly_route_max ""
+    assert_output "256"
+    assert_equal "$(vpnonly_forced_cidrs | wc -l)" 171
 }

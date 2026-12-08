@@ -118,7 +118,7 @@ _tunnel_initialized=0
 TUNNEL_UNCARRIED=()
 
 # Result of the last _tunnel_svcroute_sync in tunnel_apply: 1 when svcroute ip rules were synced
-# cleanly (or no forced routes are configured), 0 on resolver failure, 128-prefix cap overflow,
+# cleanly (or no forced routes are configured), 0 on resolver failure, 256-prefix cap overflow,
 # or guard_sync_svcroute failure. Consumed by vpn-director.sh apply vpn-only.
 # shellcheck disable=SC2034
 TUNNEL_SVCROUTE_OK=1
@@ -1257,12 +1257,12 @@ _tunnel_svcroute_present() {
 }
 
 # _tunnel_svcroute_sync <slots_file> - build ordered svcroute ip rules from vpnonly_forced_entries,
-# enforce the VPN_ONLY_FORCED_MAX_PREFIXES (128) safety cap, sync via guard_sync_svcroute, write
+# enforce the VPN_ONLY_FORCED_MAX_PREFIXES (256) safety cap, sync via guard_sync_svcroute, write
 # $GUARD_STATE_DIR/svcroute.tables, and update TUNNEL_SVCROUTE_OK. Preserves live svcroute rules
 # and records untouched on resolver failure (rc 1).
 _tunnel_svcroute_sync() {
     local slots="${1:-/dev/null}"
-    local entries="" max_prefixes="${VPN_ONLY_FORCED_MAX_PREFIXES:-128}"
+    local entries="" max_prefixes="${VPN_ONLY_FORCED_MAX_PREFIXES:-256}"
     local gdir="${GUARD_STATE_DIR:-/tmp/vpn-director/guards}"
 
     if [[ ${forced_resolve_err:-0} -eq 1 ]]; then

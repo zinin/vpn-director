@@ -20,7 +20,7 @@
 #       jumped to at position 1 of FORWARD and OUTPUT (atomic make-before-break swap via _NEW),
 #       plus hash:net ipset VPD_VPN_ONLY_FORCED (flushed, never destroyed at runtime).
 #     Layer 2 (main-table guard): ip route prohibit <cidr> proto 199 in table main when prefix
-#       count is within advanced.vpn_only.route_max (default 64, 0 disables Layer 2), table main's
+#       count is within advanced.vpn_only.route_max (default 256, 0 disables Layer 2), table main's
 #       default route is not a VPN interface, and no foreign route already exists for that CIDR.
 #
 #   Explicit-disable-only contract (§5.1):
@@ -77,11 +77,11 @@ fi
 VPN_ONLY_CHAIN="VPD_VPN_ONLY"
 VPN_ONLY_IPSET="VPD_VPN_ONLY"
 VPN_ONLY_FORCED_IPSET="VPD_VPN_ONLY_FORCED"
-# Public safety cap for svcroute ip rules (consumed by lib/tunnel.sh; 256 ip rules max)
+# Public safety cap for svcroute ip rules (consumed by lib/tunnel.sh; 512 ip rules max)
 # shellcheck disable=SC2034
-VPN_ONLY_FORCED_MAX_PREFIXES=128
+VPN_ONLY_FORCED_MAX_PREFIXES=256
 VPN_ONLY_ROUTE_PROTO=199
-VPN_ONLY_DEFAULT_ROUTE_MAX=64
+VPN_ONLY_DEFAULT_ROUTE_MAX=256
 VPN_ONLY_STATE_FILE="${VPN_ONLY_STATE_FILE:-/tmp/vpn-director/vpn_only.state}"
 VPN_ONLY_CATALOG_FILE="${VPN_ONLY_CATALOG_FILE:-${BASH_SOURCE[0]%/*}/vpnonly-services.json}"
 
@@ -548,7 +548,7 @@ _vpnonly_resolve_config() {
 }
 
 # _vpnonly_route_max [raw] - validate VPN_ONLY_ROUTE_MAX (or explicit [raw]) in 0..1024;
-# logs ERROR and falls back to VPN_ONLY_DEFAULT_ROUTE_MAX (64) on invalid values.
+# logs ERROR and falls back to VPN_ONLY_DEFAULT_ROUTE_MAX (256) on invalid values.
 _vpnonly_route_max() {
     local raw="${1-${VPN_ONLY_ROUTE_MAX:-}}" val
     if [[ -z $raw ]]; then

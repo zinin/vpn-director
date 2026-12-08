@@ -4337,7 +4337,7 @@ tun11_and_tun12_addressed() {
     assert_output 'anthropic main -'
 }
 
-@test "tunnel_apply: overlapping CIDRs deduplicate (first service wins) and 128-prefix cap bounds svcroute at 256 rules with ERROR" {
+@test "tunnel_apply: overlapping CIDRs deduplicate (first service wins) and 256-prefix cap bounds svcroute at 512 rules with ERROR" {
     load_tunnel_with_vpnonly '{}' 'svc1 svc2' 'svc1=ovpnc1 svc2=ovpnc2'
     use_stateful_iptables
     tun11_and_tun12_addressed
@@ -4348,10 +4348,10 @@ tun11_and_tun12_addressed() {
         esac
     }
 
-    # Build a synthetic catalog: svc1 has 126 CIDRs, svc2 has 2 overlapping with svc1 + 3 unique = 129 unique total.
+    # Build a synthetic catalog: svc1 has 254 CIDRs, svc2 has 2 overlapping with svc1 + 3 unique = 257 unique total.
     local cat_file="$BATS_TEST_TMPDIR/catalog-cap.json"
     local c1="" c2="" i
-    for (( i = 0; i < 126; i++ )); do
+    for (( i = 0; i < 254; i++ )); do
         c1+="${c1:+,}\"198.51.${i}.0/24\""
     done
     c2="\"198.51.0.0/24\",\"198.51.1.0/24\",\"203.0.113.0/24\",\"203.0.114.0/24\",\"203.0.115.0/24\""
@@ -4365,10 +4365,10 @@ tun11_and_tun12_addressed() {
     [ ! -f "$TUN_DIR_HASH" ]
     grep -q "ERROR.*exceed.*cap" "$LOG_FILE"
 
-    # Exactly 128 prefixes x 2 rules = 256 ip rules; overlapping 198.51.0.0/24 routes only to svc1 (table 2000);
-    # 129th prefix (203.0.115.0/24) emits 0 ip rules.
+    # Exactly 256 prefixes x 2 rules = 512 ip rules; overlapping 198.51.0.0/24 routes only to svc1 (table 2000);
+    # 257th prefix (203.0.115.0/24) emits 0 ip rules.
     run guard_list_svcroute
-    assert_equal "${#lines[@]}" 256
+    assert_equal "${#lines[@]}" 512
     assert_line $'16382:\tfrom all to 198.51.0.0/24 lookup 2000'
     refute_line $'16382:\tfrom all to 198.51.0.0/24 lookup 2001'
     assert_line $'16382:\tfrom all to 203.0.113.0/24 lookup 2001'
