@@ -4707,7 +4707,7 @@ stub_exempt_sources() {
     assert_success
     run grep -c "WARN.*Xray server" "$LOG_FILE"
     assert_output "1"
-    run grep -F "Xray server 104.16.0.10 is inside cloudflare: the router reaches it through ovpnc1" "$LOG_FILE"
+    run grep -F "Xray server 104.16.0.10 is inside cloudflare: forced through ovpnc1, refused while that tunnel is down or unlisted" "$LOG_FILE"
     assert_success
     run grep -Fx "XRAY_INSIDE=104.16.0.10=cloudflare:ovpnc1" "$VPN_ONLY_STATE_FILE"
     assert_success
@@ -4777,7 +4777,7 @@ stub_exempt_sources() {
     assert_success
     assert_output --partial "Exempt:   162.159.195.4 (vpn endpoint 162.159.195.4) from cloudflare"
     refute_output --partial "192.0.2.1"
-    assert_output --partial "WARN: Xray server 104.16.0.10 is inside cloudflare: the router reaches it through ovpnc1"
+    assert_output --partial "WARN: Xray server 104.16.0.10 is inside cloudflare: forced through ovpnc1, refused while that tunnel is down or unlisted"
 
     run vpnonly_status_json
     assert_success
@@ -4785,6 +4785,35 @@ stub_exempt_sources() {
         '[{"address":"162.159.195.4","reason":"vpn endpoint 162.159.195.4","service":"cloudflare"}]'
     assert_equal "$(jq -c '.xray_inside' <<< "$output")" \
         '[{"address":"104.16.0.10","service":"cloudflare","path":"ovpnc1"}]'
+}
+
+@test "vpnonly_apply: an Xray server inside a service with an invalid forced tunnel warns and records path invalid" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES="cloudflare=main"
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="104.16.0.10"
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -F "Xray server 104.16.0.10 is inside cloudflare: refused (no valid forced tunnel)" "$LOG_FILE"
+    assert_success
+    run grep -Fx "XRAY_INSIDE=104.16.0.10=cloudflare:invalid" "$VPN_ONLY_STATE_FILE"
+    assert_success
+
+    run vpnonly_status
+    assert_success
+    assert_output --partial "WARN: Xray server 104.16.0.10 is inside cloudflare: refused (no valid forced tunnel)"
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(jq -c '.xray_inside' <<< "$output")" \
+        '[{"address":"104.16.0.10","service":"cloudflare","path":"invalid"}]'
 }
 
 # ============================================================================

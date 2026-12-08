@@ -420,7 +420,8 @@ _vpnonly_service_cidrs() {
 
 # _vpnonly_xray_inside - one line of space-separated "<ip>=<svc>:<path>": each Xray server
 # (XRAY_SERVERS, addresses) inside an enabled service's effective prefixes, <path> the service's
-# forced tunnel, or "refused" for a block-only service. Needs _vpnonly_resolve_config's arrays.
+# forced tunnel, "invalid" when that tunnel id is no valid forced target, or "refused" for a
+# block-only service. Needs _vpnonly_resolve_config's arrays.
 # Xray servers are never carved out (vpnonly_exempt_refresh says why); this is the warning instead.
 _vpnonly_xray_inside() {
     local entry e_svc e_path e_cidr svc cidr ip out="" k x
@@ -431,6 +432,7 @@ _vpnonly_xray_inside() {
     for entry in ${_VPNONLY_RES_FORCED_ENTRIES[@]+"${_VPNONLY_RES_FORCED_ENTRIES[@]}"}; do
         read -r e_svc e_path e_cidr <<< "$entry"
         _vpnonly_cidr_u32 "$e_cidr" || continue
+        _vpnonly_tunnel_id_valid "$e_path" || e_path="invalid"
         p_svc+=("$e_svc")
         p_path+=("$e_path")
         p_base+=("$_VPNONLY_U32")
@@ -3015,11 +3017,17 @@ vpnonly_apply() {
         xi_svc="${xi#*=}"
         xi_path="${xi_svc#*:}"
         xi_svc="${xi_svc%%:*}"
-        if [[ $xi_path == refused ]]; then
-            log -l WARN "Xray server $xi_ip is inside $xi_svc: refused (block)"
-        else
-            log -l WARN "Xray server $xi_ip is inside $xi_svc: the router reaches it through $xi_path"
-        fi
+        case "$xi_path" in
+            refused)
+                log -l WARN "Xray server $xi_ip is inside $xi_svc: refused (block)"
+                ;;
+            invalid)
+                log -l WARN "Xray server $xi_ip is inside $xi_svc: refused (no valid forced tunnel)"
+                ;;
+            *)
+                log -l WARN "Xray server $xi_ip is inside $xi_svc: forced through $xi_path, refused while that tunnel is down or unlisted"
+                ;;
+        esac
     done
 
     _vpnonly_state_write \
@@ -3880,11 +3888,17 @@ vpnonly_status() {
         xi_svc="${xi#*=}"
         xi_path="${xi_svc#*:}"
         xi_svc="${xi_svc%%:*}"
-        if [[ $xi_path == refused ]]; then
-            printf 'WARN: Xray server %s is inside %s: refused (block)\n' "$xi_ip" "$xi_svc"
-        else
-            printf 'WARN: Xray server %s is inside %s: the router reaches it through %s\n' "$xi_ip" "$xi_svc" "$xi_path"
-        fi
+        case "$xi_path" in
+            refused)
+                printf 'WARN: Xray server %s is inside %s: refused (block)\n' "$xi_ip" "$xi_svc"
+                ;;
+            invalid)
+                printf 'WARN: Xray server %s is inside %s: refused (no valid forced tunnel)\n' "$xi_ip" "$xi_svc"
+                ;;
+            *)
+                printf 'WARN: Xray server %s is inside %s: forced through %s, refused while that tunnel is down or unlisted\n' "$xi_ip" "$xi_svc" "$xi_path"
+                ;;
+        esac
     done
 
     local l1_label="broken" fwd_label="missing" out_label="missing"
