@@ -197,7 +197,7 @@ var knownVPNOnlyServices = []VPNOnlyServiceSpec{
 	{
 		ID:          "telegram",
 		Name:        "Telegram",
-		Description: "Telegram's networks: apps, calls, media and the Bot API (AS62041, AS59930, AS62014, AS44907, AS211157)",
+		Description: "Telegram's networks: apps, calls, media and the Bot API (AS62041, AS59930, AS62014, AS44907, AS211157). A bot of yours on webhooks gets no updates: its replies to Telegram are refused, or sent into the tunnel",
 		ASN:         "AS62041",
 		Drift: VPNOnlyDriftSources{
 			RIPEStatASNs: []string{"AS62041", "AS59930", "AS62014", "AS44907", "AS211157"},
@@ -384,7 +384,7 @@ var knownVPNOnlyServices = []VPNOnlyServiceSpec{
 	{
 		ID:          "cloudflare",
 		Name:        "Cloudflare",
-		Description: "OpenAI (ChatGPT), xAI (Grok) and every site behind Cloudflare, about one in five (Cloudflare's published proxy ranges). In block mode, devices without a VPN lose them all",
+		Description: "OpenAI (ChatGPT), xAI (Grok) and every site behind Cloudflare, about one in five (Cloudflare's published proxy ranges). In block mode, devices without a VPN lose them all. A site of yours that Cloudflare proxies to this router stops working: its replies to Cloudflare are refused, or sent into the tunnel",
 		ASN:         "AS13335",
 		Drift: VPNOnlyDriftSources{
 			ListURLs: []string{"https://www.cloudflare.com/ips-v4"},
