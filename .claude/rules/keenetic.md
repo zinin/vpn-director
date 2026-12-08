@@ -58,6 +58,18 @@ Interface names are a convention RCI does not expose: `OpenVPNN` → `ovpn_brN` 
 
 `platform_tunnels` selects by `type` alone, so an OpenVPN or WireGuard *server* the router hosts is listed as a tunnel too, and `platform_tunnel_route` would derive its next hop from the server's own address — a route into the router itself. Which RCI field tells a server from a client is unverified (`tunnel-protocol: tcp-client` and `remote-endpoint-address` are what the client fixture carries); the KN-4521 has no server interface. A known limitation, stated in both READMEs.
 
+## VPN-only on KeeneticOS: what is still open
+
+- `platform_ntp_servers` prints nothing: RCI's NTP schema was never checked on hardware, and a guess
+  could carve the wrong addresses out of a VPN-only service. A time server inside an enabled service
+  (Google's `time.google.com`, Cloudflare's `time.cloudflare.com`) then follows the service's route.
+  `platform_vpn_endpoints` already lists the OpenVPN remotes and WireGuard peers, which are carved out.
+- What a long ip rule list costs here is unmeasured. The fast path routes bound flows by the ip rules,
+  and MIPS models may pay several times the RT-AX86U's 40 ns per rule. `router/tools/bench-ip-rules.sh`
+  measures it (`BENCH_SRC=<a LAN client> sh bench-ip-rules.sh`, run as root; it removes its own rules)
+  before anyone forces hundreds of prefixes on a Keenetic.
+- The forced-tunnel mode has run on Bats mocks only, never on a real Keenetic.
+
 ## Hooks (`/opt/etc/ndm/*.d/`, run serially by NDM under a 24-second timeout, `/opt/bin/sh` whatever the shebang)
 
 | Directory | Invocation | Our hook |

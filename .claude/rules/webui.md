@@ -173,7 +173,7 @@ after, as the bot does. `POST /api/vpn-only` (`webapi/handler_vpnonly.go`) calls
 VPN-only service runs only `vpn-director.sh --wait apply vpn-only` without
 restarting Xray or clearing `/tmp/vpn-director/stopped` / `/tmp/tunnel_director/stopped`
 (updating forced-tunnel slots and `svcroute` rules offline when running).
-`SettingsTab.vue` renders a **VPN-Only Services** card above Version and Configuration:
+`SettingsTab.vue` renders a **VPN-Only Services** card above Version and Configuration, one row per catalog service (five: Anthropic, Telegram, Meta, Google, Cloudflare; `asn` is display only):
 it loads `GET /api/vpn-only` and `GET /api/platform` in parallel on mount and Refresh,
 builds a per-service policy `<select>` (`Off`, `Block direct WAN (any VPN)`, and
 `Force via <id> [— <desc>] [(down)]` from platform tunnels excluding `xray`/`main`, plus
