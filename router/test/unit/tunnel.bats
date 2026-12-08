@@ -5487,3 +5487,31 @@ tun11_and_tun12_addressed() {
     refute_line --partial 'lookup 2000'
     assert_line --partial 'from all to 153.61.0.0/16 prohibit'
 }
+
+@test "tunnel_apply: svcroute rules skip an exempt address and the minute check stays quiet" {
+    load_tunnel_with_vpnonly '{}' 'svc1' 'svc1=ovpnc1'
+    use_stateful_iptables
+    use_stateful_ipset
+    tun11_addressed
+    ovpn_mode 1 2
+    local cat_file="$BATS_TEST_TMPDIR/catalog-exempt.json"
+    printf '{"version":2,"services":[{"id":"svc1","name":"S1","cidrs":["198.51.100.0/24","203.0.113.0/24"]}]}\n' > "$cat_file"
+    export VPN_ONLY_CATALOG_FILE="$cat_file"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' "198.51.100.7 vpn endpoint 198.51.100.7" > "$VPN_ONLY_EXEMPT_FILE"
+
+    vpnonly_apply > /dev/null
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+
+    # 198.51.100.0/24 around .7 is 8 pieces, plus the untouched /24: 9 prefixes, 18 rules.
+    run guard_list_svcroute
+    assert_equal "${#lines[@]}" 18
+    refute_line --partial "198.51.100.0/24"
+    refute_line --partial "198.51.100.7"
+    assert_line $'16382:\tfrom all to 198.51.100.128/25 lookup 2000'
+    assert_line $'16382:\tfrom all to 203.0.113.0/24 lookup 2000'
+
+    run vpnonly_routes_needs_repair
+    assert_failure
+}

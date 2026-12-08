@@ -83,6 +83,9 @@ VPN_ONLY_FORCED_MAX_PREFIXES=256
 VPN_ONLY_ROUTE_PROTO=199
 VPN_ONLY_DEFAULT_ROUTE_MAX=256
 VPN_ONLY_STATE_FILE="${VPN_ONLY_STATE_FILE:-/tmp/vpn-director/vpn_only.state}"
+# The router's dedicated plumbing a full apply found inside services: "<ipv4> <reason>" per line
+# (vpnonly_exempt_refresh). Every layer leaves these addresses out (_vpnonly_service_cidrs).
+VPN_ONLY_EXEMPT_FILE="${VPN_ONLY_EXEMPT_FILE:-/tmp/vpn-director/vpn_only.exempt}"
 VPN_ONLY_CATALOG_FILE="${VPN_ONLY_CATALOG_FILE:-${BASH_SOURCE[0]%/*}/vpnonly-services.json}"
 
 # Module-internal Layer 2 sync result (populated by _vpnonly_routes_sync)
@@ -270,6 +273,142 @@ _vpnonly_catalog_cidrs() {
         fi
         printf '%s\n' "$cidr"
         found=1
+    done <<< "$raw"
+
+    (( found == 1 ))
+}
+
+# _vpnonly_cidr_u32 <cidr|ipv4> - parse into _VPNONLY_U32 and _VPNONLY_PLEN without a fork (a bare
+# address is a /32). Returns 1 for anything that is not an IPv4 address or CIDR.
+_vpnonly_cidr_u32() {
+    local v="${1:-}" ip plen a b c d
+    is_ipv4_net "$v" || return 1
+    if [[ $v == */* ]]; then
+        ip="${v%/*}"
+        plen="${v#*/}"
+    else
+        ip="$v"
+        plen=32
+    fi
+    IFS=. read -r a b c d <<< "$ip"
+    _VPNONLY_U32=$(( ((10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d) & 0xFFFFFFFF ))
+    _VPNONLY_PLEN=$(( 10#$plen ))
+    return 0
+}
+
+# _vpnonly_cidr_carve <cidr> <ipv4>... - print <cidr> minus each address inside it as the fewest
+# CIDRs, sorted by address, a /32 piece with its /32: walking from the prefix to the address, the
+# sibling half of each step stays (a /p around one address becomes 32 - p pieces). Prints <cidr>
+# itself when no address falls inside it and nothing when an address is the whole of it. No fork.
+_vpnonly_cidr_carve() {
+    local cidr="${1:-}" addr x pb pl half i j n tmp
+    shift || true
+    _vpnonly_cidr_u32 "$cidr" || return 1
+    local -a bases=("$(( _VPNONLY_U32 & ~((1 << (32 - _VPNONLY_PLEN)) - 1) & 0xFFFFFFFF ))") plens=("$_VPNONLY_PLEN")
+    local -a nb=() np=()
+    for addr in "$@"; do
+        _vpnonly_cidr_u32 "$addr" || continue
+        (( _VPNONLY_PLEN == 32 )) || continue
+        x=$_VPNONLY_U32
+        nb=()
+        np=()
+        for (( i = 0; i < ${#bases[@]}; i++ )); do
+            pb=${bases[i]}
+            pl=${plens[i]}
+            if ! _vpnonly_cidr_covers "$pb" "$pl" "$x" 32; then
+                nb+=("$pb")
+                np+=("$pl")
+                continue
+            fi
+            while (( pl < 32 )); do
+                pl=$(( pl + 1 ))
+                half=$(( 1 << (32 - pl) ))
+                if (( x >= pb + half )); then
+                    nb+=("$pb")
+                    pb=$(( pb + half ))
+                else
+                    nb+=("$(( pb + half ))")
+                fi
+                np+=("$pl")
+            done
+        done
+        bases=(${nb[@]+"${nb[@]}"})
+        plens=(${np[@]+"${np[@]}"})
+    done
+
+    # Insertion sort by address: the pieces never overlap, and there are few of them.
+    n=${#bases[@]}
+    for (( i = 1; i < n; i++ )); do
+        j=$i
+        while (( j > 0 && bases[j - 1] > bases[j] )); do
+            tmp=${bases[j]}
+            bases[j]=${bases[j - 1]}
+            bases[j - 1]=$tmp
+            tmp=${plens[j]}
+            plens[j]=${plens[j - 1]}
+            plens[j - 1]=$tmp
+            j=$(( j - 1 ))
+        done
+    done
+    for (( i = 0; i < n; i++ )); do
+        pb=${bases[i]}
+        printf '%d.%d.%d.%d/%d\n' "$(( (pb >> 24) & 255 ))" "$(( (pb >> 16) & 255 ))" \
+            "$(( (pb >> 8) & 255 ))" "$(( pb & 255 ))" "${plens[i]}"
+    done
+    return 0
+}
+
+# _vpnonly_exempt_list - print "<ipv4> <reason>" for each valid line of VPN_ONLY_EXEMPT_FILE: a bare
+# IPv4 address first (a CIDR, an IPv6 address or garbage is skipped), the reason after it. A missing
+# file or a symlink prints nothing.
+_vpnonly_exempt_list() {
+    local file="${VPN_ONLY_EXEMPT_FILE:-}" ip reason
+    [[ -n $file && -f $file && ! -L $file ]] || return 0
+    while read -r ip reason || [[ -n ${ip:-} ]]; do
+        [[ -n ${ip:-} && $ip != */* ]] || continue
+        is_ipv4_net "$ip" || continue
+        printf '%s %s\n' "$ip" "${reason:-}"
+    done < "$file"
+    return 0
+}
+
+# _vpnonly_service_cidrs <service_id> - the service's effective IPv4 CIDRs, one per line: its catalog
+# CIDRs minus every address of VPN_ONLY_EXEMPT_FILE inside them (_vpnonly_cidr_carve). Apply, status
+# and every drift check take their prefixes from here, so they always agree. Returns 1 if the
+# service is unknown or nothing of it remains.
+_vpnonly_service_cidrs() {
+    local id="${1:-}" raw cidr ip _reason found=0 base plen pieces k
+    local -a ex_ips=() ex_u32=() inside=()
+    raw="$(_vpnonly_catalog_cidrs "$id")" || return 1
+    while read -r ip _reason; do
+        [[ -n ${ip:-} ]] || continue
+        _vpnonly_cidr_u32 "$ip" || continue
+        ex_ips+=("$ip")
+        ex_u32+=("$_VPNONLY_U32")
+    done <<< "$(_vpnonly_exempt_list)"
+
+    while IFS= read -r cidr; do
+        [[ -n $cidr ]] || continue
+        inside=()
+        if (( ${#ex_ips[@]} > 0 )) && _vpnonly_cidr_u32 "$cidr"; then
+            base=$_VPNONLY_U32
+            plen=$_VPNONLY_PLEN
+            for (( k = 0; k < ${#ex_ips[@]}; k++ )); do
+                if _vpnonly_cidr_covers "$base" "$plen" "${ex_u32[k]}" 32; then
+                    inside+=("${ex_ips[k]}")
+                fi
+            done
+        fi
+        if (( ${#inside[@]} == 0 )); then
+            printf '%s\n' "$cidr"
+            found=1
+            continue
+        fi
+        pieces="$(_vpnonly_cidr_carve "$cidr" "${inside[@]}")" || continue
+        if [[ -n $pieces ]]; then
+            printf '%s\n' "$pieces"
+            found=1
+        fi
     done <<< "$raw"
 
     (( found == 1 ))
@@ -483,7 +622,7 @@ _vpnonly_resolve_config() {
     local svc_cidrs cidr has_route rt_tun rt_tun_tok
     for cid in ${catalog_ids[@]+"${catalog_ids[@]}"}; do
         [[ $enabled_set == *" $cid "* ]] || continue
-        if ! svc_cidrs="$(_vpnonly_catalog_cidrs "$cid")"; then
+        if ! svc_cidrs="$(_vpnonly_service_cidrs "$cid")"; then
             (( quiet )) || log -l WARN "VPN-only service '$cid' has no valid IPv4 CIDRs in catalog; ignoring"
             continue
         fi
@@ -1912,7 +2051,7 @@ _vpnonly_collect_route_statuses() {
             fi
 
             svc_cidrs=()
-            if cat_cidrs="$(_vpnonly_catalog_cidrs "$svc" 2>/dev/null)"; then
+            if cat_cidrs="$(_vpnonly_service_cidrs "$svc" 2>/dev/null)"; then
                 while IFS= read -r cidr; do
                     [[ -n $cidr ]] || continue
                     [[ $claimed_cidrs != *" $cidr "* ]] || continue
@@ -2158,7 +2297,7 @@ _vpnonly_collect_route_statuses() {
             [[ $stale_tun == "-" ]] && stale_tun=""
 
             svc_cidrs=()
-            if cat_cidrs="$(_vpnonly_catalog_cidrs "$stale_svc" 2>/dev/null)"; then
+            if cat_cidrs="$(_vpnonly_service_cidrs "$stale_svc" 2>/dev/null)"; then
                 while IFS= read -r cidr; do
                     [[ -n $cidr ]] || continue
                     [[ $claimed_cidrs != *" $cidr "* ]] || continue
@@ -2686,7 +2825,7 @@ _vpnonly_forced_filter_needs_repair() {
         svc="${tok%%=*}"
         iface="$(_vpnonly_kv_get "$ifaces_str" "$svc" || true)"
         cidrs_arr=()
-        if cat_cidrs="$(_vpnonly_catalog_cidrs "$svc" 2>/dev/null)"; then
+        if cat_cidrs="$(_vpnonly_service_cidrs "$svc" 2>/dev/null)"; then
             while IFS= read -r cidr; do
                 [[ -n $cidr ]] || continue
                 [[ $claimed != *" $cidr "* ]] || continue

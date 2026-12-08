@@ -4471,3 +4471,169 @@ EOF
     assert_output "256"
     assert_equal "$(vpnonly_forced_cidrs | wc -l)" 171
 }
+
+# ============================================================================
+# Carve-outs: the router's dedicated plumbing inside a service
+# ============================================================================
+
+# Helper: write VPN_ONLY_EXEMPT_FILE (one "<ipv4> <reason>" line per argument).
+write_exempt_file() {
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' "$@" > "$VPN_ONLY_EXEMPT_FILE"
+}
+
+# Helper: over ${lines[@]}, assert the pieces are sorted, hold none of the given addresses,
+# and together hold <want_total> addresses.
+assert_pieces_exclude() {
+    local want_total="$1" line u32 plen prev=-1 total=0 addr x
+    shift
+    for line in "${lines[@]}"; do
+        read -r u32 plen <<< "$(_vpnonly_cidr_parse "$line")"
+        (( u32 > prev )) || fail "pieces are not sorted at $line"
+        prev=$u32
+        for addr in "$@"; do
+            read -r x _ <<< "$(_vpnonly_cidr_parse "$addr")"
+            if _vpnonly_cidr_covers "$u32" "$plen" "$x" 32; then
+                fail "$line holds $addr"
+            fi
+        done
+        total=$(( total + (1 << (32 - plen)) ))
+    done
+    assert_equal "$total" "$want_total"
+}
+
+@test "_vpnonly_cidr_carve: one address in a /15 gives 17 sorted pieces" {
+    load_vpnonly_module --no-config
+    run _vpnonly_cidr_carve 162.158.0.0/15 162.159.195.4
+    assert_success
+    assert_equal "${#lines[@]}" 17
+    assert_equal "${lines[0]}" "162.158.0.0/16"
+    assert_line "162.159.195.5/32"
+    assert_pieces_exclude "$(( (1 << 17) - 1 ))" 162.159.195.4
+}
+
+@test "_vpnonly_cidr_carve: four addresses in one /19 give 17 sorted pieces" {
+    load_vpnonly_module --no-config
+    run _vpnonly_cidr_carve 216.239.32.0/19 216.239.35.0 216.239.35.4 216.239.35.8 216.239.35.12
+    assert_success
+    assert_equal "${#lines[@]}" 17
+    assert_pieces_exclude "$(( (1 << 13) - 4 ))" 216.239.35.0 216.239.35.4 216.239.35.8 216.239.35.12
+}
+
+@test "_vpnonly_cidr_carve: an address outside leaves the CIDR as is" {
+    load_vpnonly_module --no-config
+    run _vpnonly_cidr_carve 198.51.100.0/24 203.0.113.9
+    assert_success
+    assert_output "198.51.100.0/24"
+}
+
+@test "_vpnonly_cidr_carve: a /32 equal to the address leaves nothing" {
+    load_vpnonly_module --no-config
+    run _vpnonly_cidr_carve 203.0.113.9/32 203.0.113.9
+    assert_success
+    assert_output ""
+}
+
+@test "_vpnonly_service_cidrs carves exempt addresses and ignores malformed exempt lines" {
+    load_vpnonly_module --no-config
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4" "garbage line" \
+        "10.0.0.0/8 a CIDR is not an address" "2001:db8::1 an IPv6 address" "192.0.2.1 ntp outside every service"
+
+    run _vpnonly_service_cidrs cloudflare
+    assert_success
+    assert_equal "${#lines[@]}" 31
+    refute_line "162.158.0.0/15"
+    assert_line "162.158.0.0/16"
+    assert_line "104.16.0.0/13"
+
+    run _vpnonly_service_cidrs anthropic
+    assert_success
+    assert_output "$(_vpnonly_catalog_cidrs anthropic)"
+}
+
+@test "vpnonly_apply: block mode with an exempt address keeps it out of every layer" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+    run ipset test VPD_VPN_ONLY 162.159.195.5
+    assert_success
+    run ip -4 route show table main proto 199
+    refute_output --partial "162.158.0.0/15"
+    assert_output --partial "162.158.0.0/16"
+    assert_equal "$(ip -4 route show table main proto 199 | grep -c '^prohibit ')" 31
+    run grep '^PREFIXES=' "$VPN_ONLY_STATE_FILE"
+    refute_output --partial "162.158.0.0/15"
+    assert_output --partial "162.158.0.0/16"
+
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_apply: tunnel mode with an exempt address keeps it out of every layer" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES="cloudflare=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    run ipset test VPD_VPN_ONLY_FORCED 162.159.195.4
+    assert_failure
+    run ipset test VPD_VPN_ONLY_FORCED 162.159.195.5
+    assert_success
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+    run iptables -t filter -S VPD_VPN_ONLY
+    refute_output --partial "162.158.0.0/15"
+    assert_output --partial "-d 162.158.0.0/16 -o tun11 -j RETURN"
+    run ip -4 route show table main proto 199
+    refute_output --partial "162.158.0.0/15"
+    run grep '^FORCED_CIDRS=' "$VPN_ONLY_STATE_FILE"
+    refute_output --partial "162.158.0.0/15"
+    assert_output --partial "162.158.0.0/16"
+    local forced
+    forced="$(_vpnonly_state_get FORCED_CIDRS)"
+    assert_equal "$(wc -w <<< "$forced")" 31
+
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_apply: an exempt address outside every enabled service changes nothing" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    cp "$VPN_ONLY_STATE_FILE" "$BATS_TEST_TMPDIR/state.without"
+
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4"
+    run vpnonly_apply
+    assert_success
+    run diff "$BATS_TEST_TMPDIR/state.without" "$VPN_ONLY_STATE_FILE"
+    assert_success
+}
