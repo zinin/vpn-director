@@ -123,6 +123,10 @@ func checkVPNOnlyDriftOnce(ctx context.Context, m *vpnOnlyDriftMonitor, queue *n
 			if ctx.Err() != nil {
 				return
 			}
+			if errors.Is(err, vpnonlydrift.ErrNoDriftSources) {
+				slog.Debug("VPN-only drift check skipped: the catalog names no drift source", "service", spec.ID)
+				continue
+			}
 			slog.Warn("VPN-only drift check failed; keeping previous state", "service", spec.ID, "error", err)
 			continue
 		}

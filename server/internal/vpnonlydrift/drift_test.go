@@ -747,3 +747,130 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
+
+func ripeStatPayload(prefixes ...string) []byte {
+	var b strings.Builder
+	b.WriteString(`{"status":"ok","data":{"prefixes":[`)
+	for i, p := range prefixes {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"prefix":%q}`, p)
+	}
+	b.WriteString(`]}}`)
+	return []byte(b.String())
+}
+
+func TestCheckService_EachRIPEStatASNQueried(t *testing.T) {
+	spec := vpnconfig.VPNOnlyServiceSpec{
+		ID:    "svc",
+		Name:  "Svc",
+		CIDRs: []string{"198.51.100.0/24"},
+		Drift: vpnconfig.VPNOnlyDriftSources{RIPEStatASNs: []string{"AS64500", "AS64501"}},
+	}
+	var urls []string
+	fetch := func(_ context.Context, url string) ([]byte, error) {
+		urls = append(urls, url)
+		switch {
+		case strings.Contains(url, "AS64500"):
+			return ripeStatPayload("198.51.100.0/24", "203.0.113.0/24"), nil
+		case strings.Contains(url, "AS64501"):
+			return ripeStatPayload("192.0.2.0/24"), nil
+		}
+		return nil, fmt.Errorf("unexpected URL %s", url)
+	}
+
+	res, err := CheckService(context.Background(), spec, fetch)
+	if err != nil {
+		t.Fatalf("CheckService() error = %v", err)
+	}
+	if len(urls) != 2 || !strings.Contains(urls[0], "AS64500") || !strings.Contains(urls[1], "AS64501") {
+		t.Fatalf("fetched %v, want one RIPEstat request per ASN in order", urls)
+	}
+	if res.ConfiguredSources != 2 || res.CheckedSources != 2 {
+		t.Fatalf("sources = %d configured / %d checked, want 2 / 2", res.ConfiguredSources, res.CheckedSources)
+	}
+	if want := []string{"192.0.2.0/24", "203.0.113.0/24"}; !reflect.DeepEqual(res.Uncovered, want) {
+		t.Fatalf("Uncovered = %v, want %v", res.Uncovered, want)
+	}
+}
+
+func TestCheckService_ListURLSource(t *testing.T) {
+	const listURL = "https://lists.example/ips-v4"
+	spec := vpnconfig.VPNOnlyServiceSpec{
+		ID:    "svc",
+		Name:  "Svc",
+		CIDRs: []string{"198.51.100.0/24"},
+		Drift: vpnconfig.VPNOnlyDriftSources{ListURLs: []string{listURL}},
+	}
+	var urls []string
+	fetch := func(_ context.Context, url string) ([]byte, error) {
+		urls = append(urls, url)
+		return []byte("# c\n\n198.51.100.0/24\n2001:db8::/32\n203.0.113.0/24\n"), nil
+	}
+
+	res, err := CheckService(context.Background(), spec, fetch)
+	if err != nil {
+		t.Fatalf("CheckService() error = %v", err)
+	}
+	if !reflect.DeepEqual(urls, []string{listURL}) {
+		t.Fatalf("fetched %v, want [%s]", urls, listURL)
+	}
+	if res.ConfiguredSources != 1 || res.CheckedSources != 1 {
+		t.Fatalf("sources = %d configured / %d checked, want 1 / 1", res.ConfiguredSources, res.CheckedSources)
+	}
+	if want := []string{"203.0.113.0/24"}; !reflect.DeepEqual(res.Uncovered, want) {
+		t.Fatalf("Uncovered = %v, want %v", res.Uncovered, want)
+	}
+}
+
+func TestParseCIDRList_RejectsGarbage(t *testing.T) {
+	if _, err := parseCIDRList([]byte("198.51.100.0/24\nnot-a-cidr\n")); err == nil {
+		t.Fatal("parseCIDRList accepted a line that is not a CIDR")
+	}
+	got, err := parseCIDRList([]byte("  # header\r\n198.51.100.5/24\r\n\r\n2001:db8::/32\n"))
+	if err != nil {
+		t.Fatalf("parseCIDRList() error = %v", err)
+	}
+	if len(got) != 1 || got[0].String() != "198.51.100.5/24" {
+		t.Fatalf("parseCIDRList() = %v, want [198.51.100.5/24]", got)
+	}
+	if _, err := parseCIDRList([]byte("# only a comment\n")); err == nil {
+		t.Fatal("parseCIDRList accepted a list without one IPv4 CIDR")
+	}
+}
+
+func TestCheckService_IgnoreCountsAsCovered(t *testing.T) {
+	spec := vpnconfig.VPNOnlyServiceSpec{
+		ID:    "svc",
+		Name:  "Svc",
+		CIDRs: []string{"198.51.100.0/24"},
+		Drift: vpnconfig.VPNOnlyDriftSources{
+			RIPEStatASNs: []string{"AS64500"},
+			Ignore:       []string{"8.8.8.0/24"},
+		},
+	}
+	fetch := func(context.Context, string) ([]byte, error) {
+		return ripeStatPayload("8.8.8.0/24", "8.8.4.0/24", "198.51.100.0/24"), nil
+	}
+
+	res, err := CheckService(context.Background(), spec, fetch)
+	if err != nil {
+		t.Fatalf("CheckService() error = %v", err)
+	}
+	if want := []string{"8.8.4.0/24"}; !reflect.DeepEqual(res.Uncovered, want) {
+		t.Fatalf("Uncovered = %v, want %v (8.8.8.0/24 is ignored)", res.Uncovered, want)
+	}
+}
+
+func TestCheckService_NoSourcesSentinel(t *testing.T) {
+	spec := vpnconfig.VPNOnlyServiceSpec{ID: "svc", Name: "Svc", CIDRs: []string{"198.51.100.0/24"}}
+	fetch := func(context.Context, string) ([]byte, error) {
+		t.Fatal("fetch called for a service without drift sources")
+		return nil, nil
+	}
+	_, err := CheckService(context.Background(), spec, fetch)
+	if !errors.Is(err, ErrNoDriftSources) {
+		t.Fatalf("CheckService() error = %v, want ErrNoDriftSources", err)
+	}
+}

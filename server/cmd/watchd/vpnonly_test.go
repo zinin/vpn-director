@@ -378,3 +378,43 @@ func TestVPNOnlyDrift_ContextCancelDuringInitialDelayExitsPromptly(t *testing.T)
 		t.Fatalf("calls = %d, want 0", calls.Load())
 	}
 }
+
+func TestCheckVPNOnlyDriftOnce_NoSourcesSkipsQuietly(t *testing.T) {
+	logs := captureLogs(t)
+	q := runtimeQueue(t, filepath.Join(t.TempDir(), "watchd-notifications.json"))
+	if err := q.ReplaceRecipients([]watchdapi.Recipient{{ChatID: 100, FirstSeen: time.Now().Add(-time.Hour)}}); err != nil {
+		t.Fatal(err)
+	}
+	var fetchCalls atomic.Int64
+	m := &vpnOnlyDriftMonitor{
+		loadVPN: func() (*vpnconfig.VPNDirectorConfig, error) {
+			return &vpnconfig.VPNDirectorConfig{
+				VPNOnly: &vpnconfig.VPNOnlyConfig{Services: []string{"anthropic"}},
+			}, nil
+		},
+		services: func() []vpnconfig.VPNOnlyServiceSpec {
+			// A cataloged id (only those count as enabled) whose spec has no drift source.
+			return []vpnconfig.VPNOnlyServiceSpec{{ID: "anthropic", Name: "Anthropic", CIDRs: []string{"198.51.100.0/24"}}}
+		},
+		fetch: func(context.Context, string) ([]byte, error) {
+			fetchCalls.Add(1)
+			return nil, errors.New("unexpected fetch")
+		},
+	}
+
+	checkVPNOnlyDriftOnce(context.Background(), m, q)
+
+	if fetchCalls.Load() != 0 {
+		t.Fatalf("fetchCalls = %d, want 0", fetchCalls.Load())
+	}
+	page, err := q.Pending("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 0 {
+		t.Fatalf("pending messages = %+v, want none", page.Messages)
+	}
+	if strings.Contains(logs.String(), "level=WARN") {
+		t.Fatalf("a service without drift sources logged a WARN: %s", logs.String())
+	}
+}
