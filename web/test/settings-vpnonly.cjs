@@ -1200,6 +1200,34 @@ async function test(name, fn) {
     assert.equal(afterTarget.value, 'off')
   })
 
+  await test('five catalog services render five rows, each with its own policy select and name', async () => {
+    const ids = [
+      ['anthropic', 'Anthropic', 'AS399358'],
+      ['telegram', 'Telegram', 'AS62041'],
+      ['meta', 'Meta', 'AS32934'],
+      ['google', 'Google', 'AS15169'],
+      ['cloudflare', 'Cloudflare', 'AS13335'],
+    ]
+    const http = makeHTTP()
+    http.set('/api/vpn-only', {
+      ...anthropicOff,
+      services: ids.map(([id, name, asn]) => ({ ...baseService, id, name, asn, description: name + ' networks' })),
+    })
+    const page = instantiateSettings(http)
+    await page.mount()
+
+    const rows = nodes(page.render()).filter(
+      n => n.type === 'div' && String(n.props?.class ?? '').split(/\s+/).includes('vpnonly-row'),
+    )
+    assert.equal(rows.length, 5, 'Expected one vpnonly-row per catalog service')
+    rows.forEach((row, i) => {
+      const [, name, asn] = ids[i]
+      assert.ok(text(row).includes(name), 'Row ' + i + ' should name ' + name)
+      assert.ok(text(row).includes(asn), 'Row ' + i + ' should show ' + asn)
+      assert.equal(nodes(row).filter(n => n.type === 'select').length, 1, 'Row ' + i + ' should hold one policy select')
+    })
+  })
+
   console.log(`RESULT ${passes} PASS / ${failures} FAIL`)
   if (failures > 0) process.exit(1)
 })()

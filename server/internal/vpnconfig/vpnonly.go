@@ -104,12 +104,25 @@ func (c *VPNOnlyConfig) UnmarshalJSON(data []byte) error {
 // VPNOnlyServiceSpec describes one static service entry in the VPN-only
 // catalog. Kept in parity with router/opt/vpn-director/lib/vpnonly-services.json.
 type VPNOnlyServiceSpec struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	ASN         string   `json:"asn"`
-	ARINOrg     string   `json:"arin_org"`
-	CIDRs       []string `json:"cidrs"`
+	ID          string              `json:"id"`
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	ASN         string              `json:"asn"`
+	Drift       VPNOnlyDriftSources `json:"drift"`
+	CIDRs       []string            `json:"cidrs"`
+}
+
+// VPNOnlyDriftSources names where watchd's daily drift check looks for a
+// service's current prefixes: RIPEstat's announced prefixes of each ASN, ARIN
+// RDAP networks of each organization, and plain-text CIDR lists the provider
+// publishes. Ignore lists prefixes the catalog leaves out on purpose (Google
+// Public DNS), which then never count as drift. ASN on the spec is display
+// only. Every list is optional; the catalog omits empty ones.
+type VPNOnlyDriftSources struct {
+	RIPEStatASNs []string `json:"ripestat_asns,omitempty"`
+	ARINOrgs     []string `json:"arin_orgs,omitempty"`
+	ListURLs     []string `json:"list_urls,omitempty"`
+	Ignore       []string `json:"ignore,omitempty"`
 }
 
 // VPNOnlyRouteRuntimeStatus describes live kernel forced-routing enforcement for
@@ -171,11 +184,227 @@ var knownVPNOnlyServices = []VPNOnlyServiceSpec{
 		Name:        "Anthropic",
 		Description: "Official Anthropic IPv4 subnets (AS399358 / ARIN AP-2440)",
 		ASN:         "AS399358",
-		ARINOrg:     "AP-2440",
+		Drift: VPNOnlyDriftSources{
+			RIPEStatASNs: []string{"AS399358"},
+			ARINOrgs:     []string{"AP-2440"},
+		},
 		CIDRs: []string{
 			"153.61.0.0/16",
 			"160.79.104.0/21",
 			"216.73.216.0/22",
+		},
+	},
+	{
+		ID:          "telegram",
+		Name:        "Telegram",
+		Description: "Telegram's networks: apps, calls, media and the Bot API (AS62041, AS59930, AS62014, AS44907, AS211157). A bot of yours on webhooks gets no updates: its replies to Telegram are refused, or sent into the tunnel",
+		ASN:         "AS62041",
+		Drift: VPNOnlyDriftSources{
+			RIPEStatASNs: []string{"AS62041", "AS59930", "AS62014", "AS44907", "AS211157"},
+		},
+		CIDRs: []string{
+			"91.105.192.0/23",
+			"91.108.4.0/22",
+			"91.108.8.0/21",
+			"91.108.16.0/21",
+			"91.108.56.0/22",
+			"95.161.64.0/20",
+			"149.154.160.0/20",
+			"185.76.151.0/24",
+		},
+	},
+	{
+		ID:          "meta",
+		Name:        "Meta",
+		Description: "Facebook, Instagram, WhatsApp, Messenger and Threads share these networks (AS32934 and Meta's off-net caches AS63293)",
+		ASN:         "AS32934",
+		Drift: VPNOnlyDriftSources{
+			RIPEStatASNs: []string{"AS32934", "AS63293"},
+		},
+		CIDRs: []string{
+			"31.13.24.0/21",
+			"31.13.64.0/18",
+			"45.64.40.0/22",
+			"57.141.0.0/24",
+			"57.141.2.0/23",
+			"57.141.4.0/23",
+			"57.141.6.0/24",
+			"57.141.8.0/24",
+			"57.141.10.0/24",
+			"57.141.12.0/23",
+			"57.141.14.0/24",
+			"57.141.16.0/22",
+			"57.141.20.0/24",
+			"57.141.22.0/24",
+			"57.141.24.0/24",
+			"57.144.0.0/14",
+			"66.220.144.0/20",
+			"69.63.176.0/20",
+			"69.171.224.0/19",
+			"74.119.76.0/22",
+			"102.132.96.0/20",
+			"102.132.112.0/24",
+			"102.132.115.0/24",
+			"102.132.116.0/23",
+			"102.132.119.0/24",
+			"102.132.120.0/23",
+			"102.132.123.0/24",
+			"102.132.125.0/24",
+			"102.132.126.0/24",
+			"102.221.188.0/22",
+			"103.4.96.0/22",
+			"129.134.0.0/17",
+			"129.134.130.0/24",
+			"129.134.132.0/24",
+			"129.134.135.0/24",
+			"129.134.136.0/22",
+			"129.134.140.0/24",
+			"129.134.143.0/24",
+			"129.134.144.0/24",
+			"129.134.148.0/23",
+			"129.134.150.0/24",
+			"129.134.154.0/23",
+			"129.134.156.0/22",
+			"129.134.160.0/22",
+			"129.134.164.0/23",
+			"129.134.168.0/21",
+			"129.134.176.0/20",
+			"129.134.194.0/23",
+			"129.134.196.0/23",
+			"157.240.0.0/17",
+			"157.240.128.0/23",
+			"157.240.131.0/24",
+			"157.240.132.0/24",
+			"157.240.134.0/24",
+			"157.240.136.0/23",
+			"157.240.139.0/24",
+			"157.240.140.0/24",
+			"157.240.143.0/24",
+			"157.240.144.0/24",
+			"157.240.156.0/23",
+			"157.240.158.0/24",
+			"157.240.169.0/24",
+			"157.240.170.0/24",
+			"157.240.175.0/24",
+			"157.240.177.0/24",
+			"157.240.179.0/24",
+			"157.240.181.0/24",
+			"157.240.182.0/23",
+			"157.240.184.0/21",
+			"157.240.192.0/18",
+			"163.70.128.0/17",
+			"163.77.132.0/23",
+			"163.77.136.0/23",
+			"163.77.160.0/20",
+			"173.252.64.0/18",
+			"179.60.192.0/22",
+			"185.60.216.0/22",
+			"185.89.216.0/22",
+			"204.15.20.0/22",
+		},
+	},
+	{
+		ID:          "google",
+		Name:        "Google",
+		Description: "Gemini, Antigravity, YouTube, Search, Gmail and every other Google service (AS15169, YouTube AS43515), and the third-party sites on the Google Cloud ranges these announce; Google Public DNS 8.8.8.8 and 8.8.4.4 left out. In block mode, devices without a VPN lose all of them, Android's connectivity check included",
+		ASN:         "AS15169",
+		Drift: VPNOnlyDriftSources{
+			RIPEStatASNs: []string{"AS15169", "AS43515"},
+			Ignore:       []string{"8.8.4.0/24", "8.8.8.0/24"},
+		},
+		CIDRs: []string{
+			"34.0.0.0/15",
+			"34.2.0.0/16",
+			"34.3.3.0/24",
+			"34.3.16.0/20",
+			"34.3.32.0/19",
+			"34.3.64.0/18",
+			"34.4.4.0/24",
+			"34.4.16.0/20",
+			"34.4.32.0/19",
+			"34.4.64.0/18",
+			"34.4.128.0/17",
+			"34.5.0.0/16",
+			"34.112.0.0/14",
+			"34.188.0.0/14",
+			"35.206.0.0/15",
+			"35.208.0.0/13",
+			"35.216.0.0/14",
+			"57.140.192.0/18",
+			"64.15.112.0/20",
+			"64.233.160.0/19",
+			"66.22.228.0/23",
+			"66.102.0.0/20",
+			"66.249.64.0/19",
+			"70.32.128.0/19",
+			"72.14.192.0/18",
+			"74.114.24.0/21",
+			"74.125.0.0/16",
+			"104.237.160.0/19",
+			"108.170.192.0/18",
+			"108.177.0.0/17",
+			"136.22.12.0/22",
+			"136.22.16.0/20",
+			"136.22.160.0/20",
+			"136.22.176.0/21",
+			"136.22.184.0/23",
+			"136.22.186.0/24",
+			"136.23.0.0/18",
+			"142.250.0.0/15",
+			"152.65.208.0/22",
+			"152.65.214.0/23",
+			"152.65.218.0/23",
+			"152.65.222.0/23",
+			"152.65.224.0/19",
+			"162.120.128.0/17",
+			"172.102.8.0/21",
+			"172.110.32.0/21",
+			"172.217.0.0/16",
+			"172.253.0.0/16",
+			"173.194.0.0/16",
+			"185.150.148.0/22",
+			"192.104.160.0/23",
+			"192.178.0.0/15",
+			"193.186.4.0/24",
+			"199.36.154.0/23",
+			"199.36.156.0/24",
+			"200.226.0.0/16",
+			"207.223.160.0/20",
+			"208.65.152.0/22",
+			"208.68.108.0/22",
+			"208.117.224.0/19",
+			"209.85.128.0/17",
+			"209.107.176.0/20",
+			"216.58.192.0/19",
+			"216.73.80.0/20",
+			"216.239.32.0/19",
+			"216.252.220.0/22",
+		},
+	},
+	{
+		ID:          "cloudflare",
+		Name:        "Cloudflare",
+		Description: "OpenAI (ChatGPT), xAI (Grok) and every site behind Cloudflare, about one in five (Cloudflare's published proxy ranges). In block mode, devices without a VPN lose them all. A site of yours that Cloudflare proxies to this router stops working: its replies to Cloudflare are refused, or sent into the tunnel",
+		ASN:         "AS13335",
+		Drift: VPNOnlyDriftSources{
+			ListURLs: []string{"https://www.cloudflare.com/ips-v4"},
+		},
+		CIDRs: []string{
+			"103.21.244.0/22",
+			"103.22.200.0/22",
+			"103.31.4.0/22",
+			"104.16.0.0/13",
+			"104.24.0.0/14",
+			"108.162.192.0/18",
+			"131.0.72.0/22",
+			"141.101.64.0/18",
+			"162.158.0.0/15",
+			"172.64.0.0/13",
+			"173.245.48.0/20",
+			"188.114.96.0/20",
+			"190.93.240.0/20",
+			"197.234.240.0/22",
+			"198.41.128.0/17",
 		},
 	},
 }
@@ -201,10 +430,23 @@ func asciiLower(s string) string {
 }
 
 func cloneVPNOnlyServiceSpec(s VPNOnlyServiceSpec) VPNOnlyServiceSpec {
-	cidrs := make([]string, len(s.CIDRs))
-	copy(cidrs, s.CIDRs)
-	s.CIDRs = cidrs
+	s.CIDRs = cloneStrings(s.CIDRs)
+	s.Drift.RIPEStatASNs = cloneStrings(s.Drift.RIPEStatASNs)
+	s.Drift.ARINOrgs = cloneStrings(s.Drift.ARINOrgs)
+	s.Drift.ListURLs = cloneStrings(s.Drift.ListURLs)
+	s.Drift.Ignore = cloneStrings(s.Drift.Ignore)
 	return s
+}
+
+// cloneStrings copies a slice, keeping nil as nil so a clone still DeepEquals
+// the router catalog's decoded form.
+func cloneStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }
 
 // KnownVPNOnlyServices returns defensive copies of all cataloged VPN-only

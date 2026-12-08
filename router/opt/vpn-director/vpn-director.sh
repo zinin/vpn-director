@@ -398,6 +398,31 @@ _ensure_xray_forced_bypass_rule() {
     return "$rc"
 }
 
+# _refresh_vpnonly_exempt - after the boot wait of a full apply or update: find the router's own
+# plumbing inside the VPN-only services - its VPN clients' servers, its time servers - which every
+# layer carves out (vpnonly_exempt_refresh; finding it may take DNS, ready only after the wait).
+# It runs whether VPN-only is on or not, so a service enabled later by apply vpn-only (the Web UI,
+# the bot) finds the file. When the carve-outs changed while VPN-only is on, the early VPN-only
+# apply runs again with them.
+_refresh_vpnonly_exempt() {
+    local rc=0
+    vpnonly_exempt_refresh || rc=$?
+    if [[ $rc -eq 0 ]] && vpnonly_active; then
+        log "VPN-only: the router's plumbing inside the services changed; applying VPN-only again"
+        _apply_vpnonly_soft
+    fi
+    return 0
+}
+
+# _refresh_vpnonly_exempt_early - before the early VPN-only apply of a full apply or update, which
+# comes ahead of the boot wait: the plumbing written as addresses (a WireGuard endpoint) is carved
+# out at once, while a host keeps what the file held for it until _refresh_vpnonly_exempt resolves
+# it. No DNS.
+_refresh_vpnonly_exempt_early() {
+    vpnonly_exempt_refresh --no-dns || true
+    return 0
+}
+
 # _apply_vpnonly_soft - apply VPN-only direct block with soft failure for full apply/restart/update
 # and tunnel apply. Zero network calls, so full apply/update/tunnel run this (plus Rule 4b repair
 # on active Xray chains) before _ipset_boot_wait and before country ipset downloads/checks. Syncs
@@ -825,6 +850,7 @@ cmd_apply() {
                   "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
             # Static catalog (zero network calls): enforce direct-WAN block ahead of boot wait
             # and ahead of country ipset downloads/checks.
+            _refresh_vpnonly_exempt_early
             _apply_vpnonly_soft
             vpnonly_applied=1
             ;;
@@ -835,6 +861,10 @@ cmd_apply() {
 
     # Wait for network if system just booted (before any downloads)
     _ipset_boot_wait
+
+    if [[ $vpnonly_applied -eq 1 ]]; then
+        _refresh_vpnonly_exempt
+    fi
 
     # Handle --force: pass to ipset module - download every list. The size check stays: only
     # update --force accepts a list that shrank, after the owner has looked at it.
@@ -886,6 +916,8 @@ cmd_apply() {
             rm -f "${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}" \
                   "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
             if [[ $vpnonly_applied -eq 0 ]]; then
+                # A component apply that runs in full refreshes the carve-outs as a full apply does; the boot wait has run.
+                vpnonly_exempt_refresh || true
                 _apply_vpnonly_soft
             fi
             required_ipsets=$(_required_ipsets)
@@ -1169,10 +1201,13 @@ cmd_update() {
 
     # Static catalog (zero network calls): enforce direct-WAN block ahead of boot wait and
     # ahead of country list downloads / IPSET_MISSING abort.
+    _refresh_vpnonly_exempt_early
     _apply_vpnonly_soft
 
     # Wait for network if system just booted (before any downloads)
     _ipset_boot_wait
+
+    _refresh_vpnonly_exempt
 
     # --force accepts a country list that shrank by more than the size check allows.
     if [[ $FORCE -eq 1 ]]; then

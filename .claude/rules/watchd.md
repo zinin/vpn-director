@@ -27,7 +27,7 @@ server/internal/subwatch/         # fast/legacy failover, walk, preferred return
 server/internal/watchcompat/      # read-only installed/running bot capability checks
 server/internal/notifications/    # sole-writer durable events and per-chat progress
 server/internal/countrylists/     # the country lists' verdict file: contract, the not-checked rule
-server/internal/vpnonlydrift/     # read-only ARIN RDAP + RIPEstat IPv4 drift checker and WAN/SOCKS/tunnel fetcher
+server/internal/vpnonlydrift/     # read-only IPv4 drift checker (ARIN RDAP, RIPEstat, published lists) and WAN/SOCKS/tunnel fetcher
 server/internal/endpoint/          # PerAddress, ServerForDial, DialKey, Key, Keys, WANControls
 server/internal/monitor/
 ├── settings.go                    # the monitor section, resolved (SettingsFrom)
@@ -452,15 +452,25 @@ is strictly read-only — it never acquires the `vpn-director` shell lock and ne
 `vpn-director.json`, ipsets, firewall rules, or routes — and is disabled in `--dev`
 (`vpnOnlyDriftForMode` returns `nil`) so development sessions make no external network calls.
 
-For each enabled service, `vpnonlydrift.CheckService` queries **ARIN RDAP**
-(`https://rdap.arin.net/registry/entity/<ARINOrg>`, e.g. `AP-2440`: IPv4 `networks[]` via
-`cidr0_cidrs`, falling back to `startAddress`/`endAddress` CIDR conversion) and **RIPEstat**
-(`https://stat.ripe.net/data/announced-prefixes/data.json?resource=<ASN>`, e.g. `AS399358`:
-`data.prefixes[].prefix`). `vpnonlydrift.Fetcher` tries **WAN first** (`ssrf.NewClient`), then local
+For each enabled service, `vpnonlydrift.CheckService` reads every source the catalog's `drift`
+object names, in this order, each one source of its own: each **ARIN RDAP** organization
+(`drift.arin_orgs`; `https://rdap.arin.net/registry/entity/<org>`, e.g. `AP-2440`: IPv4 `networks[]`
+via `cidr0_cidrs`, falling back to `startAddress`/`endAddress` CIDR conversion), each **RIPEstat** ASN
+(`drift.ripestat_asns`; `https://stat.ripe.net/data/announced-prefixes/data.json?resource=<ASN>`,
+e.g. `AS399358`: `data.prefixes[].prefix`; Telegram has five, Meta and Google two each), and each
+**published list** (`drift.list_urls`, e.g. `https://www.cloudflare.com/ips-v4`: one CIDR per line,
+`#` comments and blank lines skipped, IPv6 lines skipped; a line that is no CIDR, or a list without
+one IPv4 CIDR, fails that source). Prefixes under `drift.ignore` (Google Public DNS, which the catalog
+leaves out on purpose) count as covered. A service whose catalog names no source returns
+`vpnonlydrift.ErrNoDriftSources`, which watchd logs at DEBUG and skips. `vpnonlydrift.Fetcher` tries **WAN first** (`ssrf.NewClient`), then local
 **Xray SOCKS** (when listening), then the active **Tunnel Director** exit
 (`vpnconfig.FailoverTDExit` via `netpath.DialPath`), refusing redirects and private/reserved hosts
 or peers, with a 15-second per-attempt timeout (`SourceTimeout`), 45-second per-source budget, and
-1 MiB body limit (`MaxBodyBytes`). Returned IPv4 prefixes are normalized via `net/netip` (dropping
+1 MiB body limit (`MaxBodyBytes`). Cloudflare's list (`https://www.cloudflare.com/ips-v4`) is served
+from Cloudflare's own ranges, so with Cloudflare in `block` mode the router's direct attempt is
+refused (Layer 1 `OUTPUT`, Layer 2), the fetch needs the Xray SOCKS port or a Tunnel Director exit,
+and a router with neither fails Cloudflare's check every day (a WARN in the watchd log; its drift is
+never checked). Returned IPv4 prefixes are normalized via `net/netip` (dropping
 malformed entries, bogons/private ranges, and prefixes broader than `/12`), checked for supernet
 containment against the service's static CIDRs (`s.Contains(p.Addr()) && s.Bits() <= p.Bits()`),
 and uncovered prefixes are sorted, deduplicated, and capped at 16.
@@ -602,7 +612,7 @@ from the first byte of each key: mostly alive, some dead, a few refused. Router 
 is bypassed in dev, and so is the socket directory's owner/mode check (`watchdapi.ListenDev`): a
 checkout follows its developer's umask, group writable under 0002. The watch and durable queue
 still run and write dev config/data; the daily VPN-only prefix drift monitor is disabled in `--dev`
-so no external ARIN/RIPEstat calls are made. The Web UI and bot in `--dev` read that socket.
+so no external drift-source calls (ARIN RDAP, RIPEstat, published lists) are made. The Web UI and bot in `--dev` read that socket.
 Subscriptions go in `testdata/dev/data/subscriptions/`; `testdata/substore/` supplies synthetic
 examples.
 

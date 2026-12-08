@@ -156,6 +156,39 @@ iftunnel_list() {
     printf '%s\n' "${valid[@]}"
 }
 
+# iftunnel_peer_endpoints - for each kept interface that `wg show <iface> endpoints` or
+# `awg show <iface> endpoints` answers for (exit 0), prints one marker line "- <iface>" besides
+# "<ipv4> <iface>" for each peer with an IPv4 endpoint (preferring the first tool with non-empty
+# output). Nothing, and rc 0, for an interface neither tool answers for.
+iftunnel_peer_endpoints() {
+    local ifname tool out answered _key ep ip
+    while IFS= read -r ifname; do
+        [[ -n $ifname ]] || continue
+        out=""
+        answered=0
+        for tool in wg awg; do
+            command -v "$tool" >/dev/null 2>&1 || continue
+            if out="$("$tool" show "$ifname" endpoints 2>/dev/null)"; then
+                answered=1
+                if [[ -n $out ]]; then
+                    break
+                fi
+            fi
+            out=""
+        done
+        (( answered == 1 )) || continue
+        printf '%s %s\n' "-" "$ifname"
+        [[ -n $out ]] || continue
+        while read -r _key ep; do
+            ip="${ep%:*}"
+            [[ -n $ip && $ip != */* ]] || continue
+            is_ipv4_net "$ip" || continue
+            printf '%s %s\n' "$ip" "$ifname"
+        done <<< "$out"
+    done <<< "$(iftunnel_list)"
+    return 0
+}
+
 # iftunnel_is <id> - is <id> a kept interface name?
 iftunnel_is() {
     [[ -n ${1:-} ]] || return 1

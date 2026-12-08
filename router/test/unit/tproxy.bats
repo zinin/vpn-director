@@ -467,7 +467,7 @@ EOF
     assert_success
     assert_output --partial "xray"
     assert_output --partial "user"
-    assert_output --partial "openvpn"
+    assert_output --partial "VPN endpoints"
 }
 
 @test "_tproxy_setup_bypass_ipset: skips empty nvram entries" {

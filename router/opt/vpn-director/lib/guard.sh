@@ -188,11 +188,13 @@ _guard_direct_mark() {
 # of length 0 written as the kernel lists it ("from x/0" as "from all", "to x/0" not at all), a
 # lookup table as rt_table_label prints it (table 111 reads back as "lookup wgc1" on
 # Asuswrt-Merlin). Only a number goes to rt_table_label: it prints a name as given, and each
-# lookup is a process. The locals carry a _gn_ prefix, so none of them can stand in for the
-# caller's <var>.
+# lookup is a process, so the answer is kept per rt_tables file and number for the rest of the
+# run (a listing of VPN-only service routes holds hundreds of "lookup 2001"). The locals carry a
+# _gn_ prefix, so none of them can stand in for the caller's <var>.
+declare -gA _GUARD_RT_LABELS=()
 _guard_norm() {
     local -a _gn_words=()
-    local _gn_w _gn_prev="" _gn_out=""
+    local _gn_w _gn_prev="" _gn_out="" _gn_key
     read -ra _gn_words <<< "$2"
     for _gn_w in ${_gn_words[@]+"${_gn_words[@]}"}; do
         case "$_gn_prev" in
@@ -209,7 +211,13 @@ _guard_norm() {
                 fi
                 ;;
             lookup)
-                [[ ! $_gn_w =~ ^[0-9]+$ ]] || _gn_w=$(rt_table_label "$_gn_w")
+                if [[ $_gn_w =~ ^[0-9]+$ ]]; then
+                    _gn_key="${RT_TABLES_FILE:-/etc/iproute2/rt_tables}|$_gn_w"
+                    if [[ -z ${_GUARD_RT_LABELS[$_gn_key]+x} ]]; then
+                        _GUARD_RT_LABELS[$_gn_key]=$(rt_table_label "$_gn_w")
+                    fi
+                    _gn_w=${_GUARD_RT_LABELS[$_gn_key]}
+                fi
                 ;;
         esac
         _gn_out+="${_gn_out:+ }$_gn_w"

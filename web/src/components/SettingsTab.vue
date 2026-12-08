@@ -1067,6 +1067,8 @@ onUnmounted(() => {
   padding: 0.4rem 0.6rem;
   margin-top: 0.45rem;
   overflow-wrap: anywhere;
+  max-height: 5.5rem;
+  overflow-y: auto;
 }
 
 .vpnonly-layers {

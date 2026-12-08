@@ -4337,7 +4337,7 @@ tun11_and_tun12_addressed() {
     assert_output 'anthropic main -'
 }
 
-@test "tunnel_apply: overlapping CIDRs deduplicate (first service wins) and 128-prefix cap bounds svcroute at 256 rules with ERROR" {
+@test "tunnel_apply: overlapping CIDRs deduplicate (first service wins) and 256-prefix cap bounds svcroute at 512 rules with ERROR" {
     load_tunnel_with_vpnonly '{}' 'svc1 svc2' 'svc1=ovpnc1 svc2=ovpnc2'
     use_stateful_iptables
     tun11_and_tun12_addressed
@@ -4348,10 +4348,10 @@ tun11_and_tun12_addressed() {
         esac
     }
 
-    # Build a synthetic catalog: svc1 has 126 CIDRs, svc2 has 2 overlapping with svc1 + 3 unique = 129 unique total.
+    # Build a synthetic catalog: svc1 has 254 CIDRs, svc2 has 2 overlapping with svc1 + 3 unique = 257 unique total.
     local cat_file="$BATS_TEST_TMPDIR/catalog-cap.json"
     local c1="" c2="" i
-    for (( i = 0; i < 126; i++ )); do
+    for (( i = 0; i < 254; i++ )); do
         c1+="${c1:+,}\"198.51.${i}.0/24\""
     done
     c2="\"198.51.0.0/24\",\"198.51.1.0/24\",\"203.0.113.0/24\",\"203.0.114.0/24\",\"203.0.115.0/24\""
@@ -4364,11 +4364,12 @@ tun11_and_tun12_addressed() {
     assert_equal "$TUNNEL_SVCROUTE_OK" 0
     [ ! -f "$TUN_DIR_HASH" ]
     grep -q "ERROR.*exceed.*cap" "$LOG_FILE"
+    grep -q "ERROR.*excess prefix(es) of svc2 from" "$LOG_FILE"
 
-    # Exactly 128 prefixes x 2 rules = 256 ip rules; overlapping 198.51.0.0/24 routes only to svc1 (table 2000);
-    # 129th prefix (203.0.115.0/24) emits 0 ip rules.
+    # Exactly 256 prefixes x 2 rules = 512 ip rules; overlapping 198.51.0.0/24 routes only to svc1 (table 2000);
+    # 257th prefix (203.0.115.0/24) emits 0 ip rules.
     run guard_list_svcroute
-    assert_equal "${#lines[@]}" 256
+    assert_equal "${#lines[@]}" 512
     assert_line $'16382:\tfrom all to 198.51.0.0/24 lookup 2000'
     refute_line $'16382:\tfrom all to 198.51.0.0/24 lookup 2001'
     assert_line $'16382:\tfrom all to 203.0.113.0/24 lookup 2001'
@@ -4378,6 +4379,35 @@ tun11_and_tun12_addressed() {
     # svc1 succeeded in full (2000); svc2 had a CIDR dropped by cap -> '-' so status reports degraded.
     run cat "$GUARD_STATE_DIR/svcroute.tables"
     assert_output $'svc1 ovpnc1 2000\nsvc2 ovpnc2 -'
+}
+
+@test "tunnel_apply: 256-prefix cap ERROR names the costliest carve-outs when exempt addresses split prefixes" {
+    load_tunnel_with_vpnonly '{}' 'svc1 svc2' 'svc1=ovpnc1 svc2=ovpnc2'
+    use_stateful_iptables
+    tun11_and_tun12_addressed
+    nvram() {
+        case "$*" in
+            "get vpn_client1_rgw"|"get vpn_client2_rgw") printf '2\n' ;;
+            *) command nvram "$@" ;;
+        esac
+    }
+
+    local cat_file="$BATS_TEST_TMPDIR/catalog-cap-exempt.json"
+    local c1="" c2="" i
+    for (( i = 0; i < 254; i++ )); do
+        c1+="${c1:+,}\"198.51.${i}.0/24\""
+    done
+    c2="\"198.51.0.0/24\",\"198.51.1.0/24\",\"203.0.113.0/24\",\"203.0.114.0/24\",\"203.0.115.0/24\""
+    printf '{"version":1,"services":[{"id":"svc1","name":"S1","cidrs":[%s]},{"id":"svc2","name":"S2","cidrs":[%s]}]}\n' \
+        "$c1" "$c2" > "$cat_file"
+    export VPN_ONLY_CATALOG_FILE="$cat_file"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' "198.51.7.9 wgc1 endpoint" > "$VPN_ONLY_EXEMPT_FILE"
+
+    : > "$LOG_FILE"
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 0
+    grep -qF "the carve-outs that cost the most: 198.51.7.9 (wgc1 endpoint, +7) (status vpn-only lists every carve-out)" "$LOG_FILE"
 }
 
 @test "tunnel_apply: pref_base shift by +1, +2, -2, -1 moves svcroute cleanly and cleans old prefs" {
@@ -5486,4 +5516,113 @@ tun11_and_tun12_addressed() {
     run guard_list_svcroute
     refute_line --partial 'lookup 2000'
     assert_line --partial 'from all to 153.61.0.0/16 prohibit'
+}
+
+@test "tunnel_apply: svcroute rules skip an exempt address and the minute check stays quiet" {
+    load_tunnel_with_vpnonly '{}' 'svc1' 'svc1=ovpnc1'
+    use_stateful_iptables
+    use_stateful_ipset
+    tun11_addressed
+    ovpn_mode 1 2
+    local cat_file="$BATS_TEST_TMPDIR/catalog-exempt.json"
+    printf '{"version":2,"services":[{"id":"svc1","name":"S1","cidrs":["198.51.100.0/24","203.0.113.0/24"]}]}\n' > "$cat_file"
+    export VPN_ONLY_CATALOG_FILE="$cat_file"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' "198.51.100.7 vpn endpoint 198.51.100.7" > "$VPN_ONLY_EXEMPT_FILE"
+
+    vpnonly_apply > /dev/null
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+
+    # 198.51.100.0/24 around .7 is 8 pieces, plus the untouched /24: 9 prefixes, 18 rules.
+    run guard_list_svcroute
+    assert_equal "${#lines[@]}" 18
+    refute_line --partial "198.51.100.0/24"
+    refute_line --partial "198.51.100.7"
+    assert_line $'16382:\tfrom all to 198.51.100.128/25 lookup 2000'
+    assert_line $'16382:\tfrom all to 203.0.113.0/24 lookup 2000'
+
+    run vpnonly_routes_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_routes_needs_repair: detects stale svcroute destinations after a carve-out changes FORCED_CIDRS" {
+    load_tunnel_with_vpnonly '{}' 'svc1' 'svc1=ovpnc1'
+    use_stateful_iptables
+    use_stateful_ipset
+    tun11_addressed
+    ovpn_mode 1 2
+    local cat_file="$BATS_TEST_TMPDIR/catalog-exempt-drift.json"
+    printf '{"version":2,"services":[{"id":"svc1","name":"S1","cidrs":["198.51.100.0/24","203.0.113.0/24"]}]}\n' > "$cat_file"
+    export VPN_ONLY_CATALOG_FILE="$cat_file"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+
+    vpnonly_apply > /dev/null
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    printf '%s\n' "198.51.100.7 vpn endpoint 198.51.100.7" > "$VPN_ONLY_EXEMPT_FILE"
+    vpnonly_apply > /dev/null
+
+    run vpnonly_routes_needs_repair
+    assert_success
+
+    tunnel_apply_svcroute_only > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+
+    run vpnonly_routes_needs_repair
+    assert_failure
+}
+
+# Scale: all five catalog services forced (171 prefixes, 342 svcroute rules). The checks run in a
+# clean bash, since bats' DEBUG trap multiplies the cost of every command; each takes the faster of
+# two runs. Before the listings were indexed once, the forced filter check read the whole filter
+# listing once per prefix and status re-read the rules per prefix: 3.4 s and 8.2 s here.
+@test "scale: the minute check and status stay fast with all five catalog services forced" {
+    load_tunnel_with_vpnonly '{}' 'anthropic telegram meta google cloudflare' \
+        'anthropic=ovpnc1 telegram=ovpnc1 meta=ovpnc1 google=ovpnc1 cloudflare=ovpnc1'
+    use_stateful_iptables
+    use_stateful_ipset
+    tun11_addressed
+    ovpn_mode 1 2
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    vpnonly_apply > /dev/null 2>&1
+    tunnel_apply > /dev/null 2>&1
+    assert_equal "$(guard_list_svcroute | wc -l)" 342
+
+    export LIB_DIR
+    run bash -c '
+        source "$LIB_DIR/common.sh" >/dev/null 2>&1
+        source "$LIB_DIR/firewall.sh"
+        source "$LIB_DIR/guard.sh"
+        source "$LIB_DIR/ipset.sh" --source-only
+        source "$LIB_DIR/vpnonly.sh" --source-only
+        source "$LIB_DIR/tunnel.sh" --source-only
+        nvram() { case "$*" in "get vpn_client1_rgw") printf "2\n" ;; *) command nvram "$@" ;; esac; }
+        set +e
+        best() {
+            local t0 t1 ms best_ms=999999 i rc
+            for i in 1 2; do
+                t0=$(date +%s%N); rc=0; "$@" >/dev/null 2>&1 || rc=$?; t1=$(date +%s%N)
+                ms=$(( (t1 - t0) / 1000000 ))
+                (( ms < best_ms )) && best_ms=$ms
+            done
+            printf "%s rc=%s ms=%s\n" "$1" "$rc" "$best_ms"
+        }
+        best vpnonly_needs_repair
+        best vpnonly_routes_needs_repair
+        best vpnonly_status_json
+    '
+    assert_success
+    local needs_ms routes_ms status_ms
+    needs_ms="$(sed -n 's/^vpnonly_needs_repair rc=1 ms=//p' <<< "$output")"
+    routes_ms="$(sed -n 's/^vpnonly_routes_needs_repair rc=1 ms=//p' <<< "$output")"
+    status_ms="$(sed -n 's/^vpnonly_status_json rc=0 ms=//p' <<< "$output")"
+    [[ -n $needs_ms && -n $routes_ms && -n $status_ms ]] || fail "unexpected output: $output"
+    (( needs_ms < 1500 )) || fail "vpnonly_needs_repair took ${needs_ms} ms (healthy, five services forced)"
+    (( routes_ms < 1500 )) || fail "vpnonly_routes_needs_repair took ${routes_ms} ms (healthy, five services forced)"
+    (( status_ms < 3000 )) || fail "vpnonly_status_json took ${status_ms} ms (five services forced)"
 }

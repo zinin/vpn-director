@@ -173,7 +173,7 @@ In `vpn-director.json`:
 | `advanced.xray.fwmark_mask` | `0x100` | Fwmark mask |
 | `advanced.xray.chain` | `XRAY_TPROXY` | mangle chain name |
 | `advanced.xray.clients_ipset` | `XRAY_CLIENTS` | Source clients ipset |
-| `advanced.xray.bypass_ipset` | `TPROXY_BYPASS` | Bypass ipset (servers + user excludes + OpenVPN endpoints) |
+| `advanced.xray.bypass_ipset` | `TPROXY_BYPASS` | Bypass ipset (servers + user excludes + firmware VPN endpoints) |
 
 `advanced.xray.tproxy_port` and `socks_port` are not just read by the firewall
 rules: both generators write them into `config.json` — `xrayconf_generate` takes
@@ -187,7 +187,7 @@ put the inbound back on 12345.
 | Name | Type | Purpose |
 |------|------|---------|
 | `XRAY_CLIENTS_IPSET` | `hash:net` | Source clients |
-| `TPROXY_BYPASS` | `hash:net` | Bypass set (servers + user excludes + OpenVPN endpoints) |
+| `TPROXY_BYPASS` | `hash:net` | Bypass set (servers + user excludes + firmware VPN endpoints) |
 | `VPD_VPN_ONLY_FORCED` | `hash:net` | Forced-tunnel VPN-only CIDRs (`lib/vpnonly.sh` owns its entries; `tproxy.sh` creates with `-exist` and references via Rule 4b; never destroyed at runtime so `fwsnap/mangle.rules` stays restorable) |
 
 ## Chain Structure

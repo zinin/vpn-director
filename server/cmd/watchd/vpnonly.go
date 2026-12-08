@@ -27,8 +27,8 @@ type vpnOnlyDriftMonitor struct {
 }
 
 // vpnOnlyDriftForMode returns nil in --dev mode so development sessions never
-// make external ARIN/RIPEstat network calls, and the daily production monitor
-// otherwise.
+// make external drift-source calls (ARIN RDAP, RIPEstat, published lists), and
+// the daily production monitor otherwise.
 func vpnOnlyDriftForMode(dev bool, configSvc service.ConfigStore, vpnSvc *service.VPNDirectorService, tablesPath string) *vpnOnlyDriftMonitor {
 	if dev {
 		return nil
@@ -122,6 +122,10 @@ func checkVPNOnlyDriftOnce(ctx context.Context, m *vpnOnlyDriftMonitor, queue *n
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			if errors.Is(err, vpnonlydrift.ErrNoDriftSources) {
+				slog.Debug("VPN-only drift check skipped: the catalog names no drift source", "service", spec.ID)
+				continue
 			}
 			slog.Warn("VPN-only drift check failed; keeping previous state", "service", spec.ID, "error", err)
 			continue

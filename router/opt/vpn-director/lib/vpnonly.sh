@@ -20,7 +20,7 @@
 #       jumped to at position 1 of FORWARD and OUTPUT (atomic make-before-break swap via _NEW),
 #       plus hash:net ipset VPD_VPN_ONLY_FORCED (flushed, never destroyed at runtime).
 #     Layer 2 (main-table guard): ip route prohibit <cidr> proto 199 in table main when prefix
-#       count is within advanced.vpn_only.route_max (default 64, 0 disables Layer 2), table main's
+#       count is within advanced.vpn_only.route_max (default 256, 0 disables Layer 2), table main's
 #       default route is not a VPN interface, and no foreign route already exists for that CIDR.
 #
 #   Explicit-disable-only contract (§5.1):
@@ -48,6 +48,7 @@
 #   vpnonly_route_tunnels()      - print unique valid forced tunnel IDs, one per line
 #   vpnonly_forced_entries()     - print "<service> <tunnel> <cidr>" in catalog order, deduplicated
 #   vpnonly_forced_cidrs()       - print unique IPv4 CIDRs of all forced-routed services
+#   vpnonly_exempt_refresh()     - full apply and update: resolve the router's plumbing into VPN_ONLY_EXEMPT_FILE (--no-dns: addresses only)
 #   vpnonly_needs_repair()       - fast check (no jq, no config.sh): rc 0 if L1/L2/forced-bypass drifted, else 1
 #   vpnonly_routes_needs_repair()- fast check (no jq, no config.sh): rc 0 if forced routes drifted
 #   vpnonly_status()             - human-readable status (VPN_ONLY_STATUS_BRIEF=1 for 1-2 lines)
@@ -77,12 +78,15 @@ fi
 VPN_ONLY_CHAIN="VPD_VPN_ONLY"
 VPN_ONLY_IPSET="VPD_VPN_ONLY"
 VPN_ONLY_FORCED_IPSET="VPD_VPN_ONLY_FORCED"
-# Public safety cap for svcroute ip rules (consumed by lib/tunnel.sh; 256 ip rules max)
+# Public safety cap for svcroute ip rules (consumed by lib/tunnel.sh; 512 ip rules max)
 # shellcheck disable=SC2034
-VPN_ONLY_FORCED_MAX_PREFIXES=128
+VPN_ONLY_FORCED_MAX_PREFIXES=256
 VPN_ONLY_ROUTE_PROTO=199
-VPN_ONLY_DEFAULT_ROUTE_MAX=64
+VPN_ONLY_DEFAULT_ROUTE_MAX=256
 VPN_ONLY_STATE_FILE="${VPN_ONLY_STATE_FILE:-/tmp/vpn-director/vpn_only.state}"
+# The router's dedicated plumbing a full apply found inside services: "<ipv4> <reason>" per line
+# (vpnonly_exempt_refresh). Every layer leaves these addresses out (_vpnonly_service_cidrs).
+VPN_ONLY_EXEMPT_FILE="${VPN_ONLY_EXEMPT_FILE:-/tmp/vpn-director/vpn_only.exempt}"
 VPN_ONLY_CATALOG_FILE="${VPN_ONLY_CATALOG_FILE:-${BASH_SOURCE[0]%/*}/vpnonly-services.json}"
 
 # Module-internal Layer 2 sync result (populated by _vpnonly_routes_sync)
@@ -142,13 +146,14 @@ _vpnonly_state_get() {
 }
 
 # _vpnonly_state_write <services> <routes> <route_ifaces> <forced_cidrs> <prefixes> \
-#                      <l1_ok> <l2_active> <l2_cidrs> <last_err> [route_max] [xray_chain] [forced_filter]
+#                      <l1_ok> <l2_active> <l2_cidrs> <last_err> [route_max] [xray_chain] [forced_filter] \
+#                      [xray_inside]
 # Atomically writes VPN_ONLY_STATE_FILE (mktemp + chmod 644 + mv) inside an ensure_owned_dir-vetted
 # directory, refusing symlinks for both the directory and the state file itself.
 _vpnonly_state_write() {
     local services="$1" routes="$2" route_ifaces="$3" forced_cidrs="$4" prefixes="$5"
     local l1_ok="$6" l2_active="$7" l2_cidrs="$8" last_err="$9"
-    local route_max="${10:-}" xray_chain="${11:-}" forced_filter="${12:-}"
+    local route_max="${10:-}" xray_chain="${11:-}" forced_filter="${12:-}" xray_inside="${13:-}"
     local file="$VPN_ONLY_STATE_FILE" dir tmp
 
     dir="${file%/*}"
@@ -181,11 +186,13 @@ _vpnonly_state_write() {
     xray_chain="${xray_chain//$'\r'/ }"
     forced_filter="${forced_filter//$'\n'/ }"
     forced_filter="${forced_filter//$'\r'/ }"
+    xray_inside="${xray_inside//$'\n'/ }"
+    xray_inside="${xray_inside//$'\r'/ }"
 
     if ! {
-        printf 'SERVICES=%s\nROUTES=%s\nROUTE_IFACES=%s\nFORCED_CIDRS=%s\nFORCED_FILTER=%s\nPREFIXES=%s\nROUTE_MAX=%s\nXRAY_CHAIN=%s\nLAYER1_OK=%s\nLAYER2_ACTIVE=%s\nLAYER2_CIDRS=%s\nLAST_ERROR=%s\n' \
+        printf 'SERVICES=%s\nROUTES=%s\nROUTE_IFACES=%s\nFORCED_CIDRS=%s\nFORCED_FILTER=%s\nPREFIXES=%s\nROUTE_MAX=%s\nXRAY_CHAIN=%s\nLAYER1_OK=%s\nLAYER2_ACTIVE=%s\nLAYER2_CIDRS=%s\nLAST_ERROR=%s\nXRAY_INSIDE=%s\n' \
             "$services" "$routes" "$route_ifaces" "$forced_cidrs" "$forced_filter" "$prefixes" \
-            "$route_max" "$xray_chain" "$l1_ok" "$l2_active" "$l2_cidrs" "$last_err" > "$tmp" &&
+            "$route_max" "$xray_chain" "$l1_ok" "$l2_active" "$l2_cidrs" "$last_err" "$xray_inside" > "$tmp" &&
         chmod 644 "$tmp" &&
         mv -f "$tmp" "$file"
     } 2>/dev/null; then
@@ -273,6 +280,232 @@ _vpnonly_catalog_cidrs() {
     done <<< "$raw"
 
     (( found == 1 ))
+}
+
+# _vpnonly_cidr_u32 <cidr|ipv4> - parse into _VPNONLY_U32 and _VPNONLY_PLEN without a fork (a bare
+# address is a /32). Returns 1 for anything that is not an IPv4 address or CIDR.
+_vpnonly_cidr_u32() {
+    local v="${1:-}" ip plen a b c d
+    is_ipv4_net "$v" || return 1
+    if [[ $v == */* ]]; then
+        ip="${v%/*}"
+        plen="${v#*/}"
+    else
+        ip="$v"
+        plen=32
+    fi
+    IFS=. read -r a b c d <<< "$ip"
+    _VPNONLY_U32=$(( ((10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d) & 0xFFFFFFFF ))
+    _VPNONLY_PLEN=$(( 10#$plen ))
+    return 0
+}
+
+# _vpnonly_cidr_carve <cidr> <ipv4>... - print <cidr> minus each address inside it as the fewest
+# CIDRs, sorted by address, a /32 piece with its /32: walking from the prefix to the address, the
+# sibling half of each step stays (a /p around one address becomes 32 - p pieces). Prints <cidr>
+# itself when no address falls inside it and nothing when an address is the whole of it. No fork.
+_vpnonly_cidr_carve() {
+    local cidr="${1:-}" addr x pb pl half i j n tmp
+    shift || true
+    _vpnonly_cidr_u32 "$cidr" || return 1
+    local -a bases=("$(( _VPNONLY_U32 & ~((1 << (32 - _VPNONLY_PLEN)) - 1) & 0xFFFFFFFF ))") plens=("$_VPNONLY_PLEN")
+    local -a nb=() np=()
+    for addr in "$@"; do
+        _vpnonly_cidr_u32 "$addr" || continue
+        (( _VPNONLY_PLEN == 32 )) || continue
+        x=$_VPNONLY_U32
+        nb=()
+        np=()
+        for (( i = 0; i < ${#bases[@]}; i++ )); do
+            pb=${bases[i]}
+            pl=${plens[i]}
+            if ! _vpnonly_cidr_covers "$pb" "$pl" "$x" 32; then
+                nb+=("$pb")
+                np+=("$pl")
+                continue
+            fi
+            while (( pl < 32 )); do
+                pl=$(( pl + 1 ))
+                half=$(( 1 << (32 - pl) ))
+                if (( x >= pb + half )); then
+                    nb+=("$pb")
+                    pb=$(( pb + half ))
+                else
+                    nb+=("$(( pb + half ))")
+                fi
+                np+=("$pl")
+            done
+        done
+        bases=(${nb[@]+"${nb[@]}"})
+        plens=(${np[@]+"${np[@]}"})
+    done
+
+    # Insertion sort by address: the pieces never overlap, and there are few of them.
+    n=${#bases[@]}
+    for (( i = 1; i < n; i++ )); do
+        j=$i
+        while (( j > 0 && bases[j - 1] > bases[j] )); do
+            tmp=${bases[j]}
+            bases[j]=${bases[j - 1]}
+            bases[j - 1]=$tmp
+            tmp=${plens[j]}
+            plens[j]=${plens[j - 1]}
+            plens[j - 1]=$tmp
+            j=$(( j - 1 ))
+        done
+    done
+    for (( i = 0; i < n; i++ )); do
+        pb=${bases[i]}
+        printf '%d.%d.%d.%d/%d\n' "$(( (pb >> 24) & 255 ))" "$(( (pb >> 16) & 255 ))" \
+            "$(( (pb >> 8) & 255 ))" "$(( pb & 255 ))" "${plens[i]}"
+    done
+    return 0
+}
+
+# _vpnonly_exempt_list - print "<ipv4> <reason>" for each valid line of VPN_ONLY_EXEMPT_FILE: a bare
+# IPv4 address first (a CIDR, an IPv6 address or garbage is skipped), the reason after it. A missing
+# file or a symlink prints nothing.
+_vpnonly_exempt_list() {
+    local file="${VPN_ONLY_EXEMPT_FILE:-}" ip reason
+    [[ -n $file && -f $file && ! -L $file && -O $file ]] || return 0
+    while read -r ip reason || [[ -n ${ip:-} ]]; do
+        [[ -n ${ip:-} && $ip != */* ]] || continue
+        is_ipv4_net "$ip" || continue
+        printf '%s %s\n' "$ip" "${reason:-}"
+    done < "$file"
+    return 0
+}
+
+# _vpnonly_service_cidrs <service_id> - the service's effective IPv4 CIDRs, one per line: its catalog
+# CIDRs minus every address of VPN_ONLY_EXEMPT_FILE inside them (_vpnonly_cidr_carve). Apply, status
+# and every drift check take their prefixes from here, so they always agree. Returns 1 if the
+# service is unknown or nothing of it remains.
+_vpnonly_service_cidrs() {
+    local id="${1:-}" raw cidr ip _reason found=0 base plen pieces k
+    local -a ex_ips=() ex_u32=() inside=()
+    raw="$(_vpnonly_catalog_cidrs "$id")" || return 1
+    while read -r ip _reason; do
+        [[ -n ${ip:-} ]] || continue
+        _vpnonly_cidr_u32 "$ip" || continue
+        ex_ips+=("$ip")
+        ex_u32+=("$_VPNONLY_U32")
+    done <<< "$(_vpnonly_exempt_list)"
+
+    while IFS= read -r cidr; do
+        [[ -n $cidr ]] || continue
+        inside=()
+        if (( ${#ex_ips[@]} > 0 )) && _vpnonly_cidr_u32 "$cidr"; then
+            base=$_VPNONLY_U32
+            plen=$_VPNONLY_PLEN
+            for (( k = 0; k < ${#ex_ips[@]}; k++ )); do
+                if _vpnonly_cidr_covers "$base" "$plen" "${ex_u32[k]}" 32; then
+                    inside+=("${ex_ips[k]}")
+                fi
+            done
+        fi
+        if (( ${#inside[@]} == 0 )); then
+            printf '%s\n' "$cidr"
+            found=1
+            continue
+        fi
+        pieces="$(_vpnonly_cidr_carve "$cidr" "${inside[@]}")" || continue
+        if [[ -n $pieces ]]; then
+            printf '%s\n' "$pieces"
+            found=1
+        fi
+    done <<< "$raw"
+
+    (( found == 1 ))
+}
+
+# _vpnonly_xray_inside - one line of space-separated "<ip>=<svc>:<path>": each Xray server
+# (XRAY_SERVERS, addresses) inside an enabled service's effective prefixes, <path> the service's
+# forced tunnel, "invalid" when that tunnel id is no valid forced target, or "refused" for a
+# block-only service. Needs _vpnonly_resolve_config's arrays.
+# Xray servers are never carved out (vpnonly_exempt_refresh says why); this is the warning instead.
+_vpnonly_xray_inside() {
+    local entry e_svc e_path e_cidr svc cidr ip out="" k x
+    local -a servers=() p_svc=() p_path=() p_base=() p_plen=()
+    [[ -n ${XRAY_SERVERS:-} ]] || return 0
+    read -ra servers <<< "$XRAY_SERVERS" || true
+
+    for entry in ${_VPNONLY_RES_FORCED_ENTRIES[@]+"${_VPNONLY_RES_FORCED_ENTRIES[@]}"}; do
+        read -r e_svc e_path e_cidr <<< "$entry"
+        _vpnonly_cidr_u32 "$e_cidr" || continue
+        _vpnonly_tunnel_id_valid "$e_path" || e_path="invalid"
+        p_svc+=("$e_svc")
+        p_path+=("$e_path")
+        p_base+=("$_VPNONLY_U32")
+        p_plen+=("$_VPNONLY_PLEN")
+    done
+    for svc in ${_VPNONLY_RES_BLOCK_ONLY[@]+"${_VPNONLY_RES_BLOCK_ONLY[@]}"}; do
+        while IFS= read -r cidr; do
+            [[ -n $cidr ]] || continue
+            _vpnonly_cidr_u32 "$cidr" || continue
+            p_svc+=("$svc")
+            p_path+=("refused")
+            p_base+=("$_VPNONLY_U32")
+            p_plen+=("$_VPNONLY_PLEN")
+        done <<< "$(_vpnonly_service_cidrs "$svc" 2>/dev/null || true)"
+    done
+
+    # Bucket the prefixes by first octet, so each of hundreds of servers checks only a handful.
+    local -A bucket=()
+    local o o_first o_last
+    for (( k = 0; k < ${#p_svc[@]}; k++ )); do
+        o_first=$(( p_base[k] >> 24 ))
+        o_last=$(( (p_base[k] + (1 << (32 - p_plen[k])) - 1) >> 24 ))
+        for (( o = o_first; o <= o_last; o++ )); do
+            bucket[$o]+=" $k"
+        done
+    done
+    for ip in ${servers[@]+"${servers[@]}"}; do
+        [[ $ip != */* ]] || continue
+        _vpnonly_cidr_u32 "$ip" || continue
+        x=$_VPNONLY_U32
+        for k in ${bucket[$(( x >> 24 ))]:-}; do
+            if _vpnonly_cidr_covers "${p_base[k]}" "${p_plen[k]}" "$x" 32; then
+                out+="${out:+ }${ip}=${p_svc[k]}:${p_path[k]}"
+                break
+            fi
+        done
+    done
+    printf '%s\n' "$out"
+}
+
+# _vpnonly_exempt_in_services <services_str> - "<ip>\x1f<reason>\x1f<svc>" for each address of
+# VPN_ONLY_EXEMPT_FILE that a listed service's catalog prefixes hold, that is, each carve-out in
+# force. Config-independent: reads the catalog and the exempt file only.
+_vpnonly_exempt_in_services() {
+    local services_str="${1:-}" svc raw cidr ip reason k
+    local -a svcs=() ex_ip=() ex_reason=() ex_u32=()
+    [[ -n $services_str ]] || return 0
+    read -ra svcs <<< "$services_str" || true
+    while read -r ip reason; do
+        [[ -n ${ip:-} ]] || continue
+        _vpnonly_cidr_u32 "$ip" || continue
+        ex_ip+=("$ip")
+        ex_reason+=("${reason:-}")
+        ex_u32+=("$_VPNONLY_U32")
+    done <<< "$(_vpnonly_exempt_list)"
+    (( ${#ex_ip[@]} > 0 )) || return 0
+
+    local -a done_ip=()
+    for svc in ${svcs[@]+"${svcs[@]}"}; do
+        raw="$(_vpnonly_catalog_cidrs "$svc" 2>/dev/null)" || continue
+        while IFS= read -r cidr; do
+            [[ -n $cidr ]] || continue
+            _vpnonly_cidr_u32 "$cidr" || continue
+            for (( k = 0; k < ${#ex_ip[@]}; k++ )); do
+                [[ -z ${done_ip[k]:-} ]] || continue
+                if _vpnonly_cidr_covers "$_VPNONLY_U32" "$_VPNONLY_PLEN" "${ex_u32[k]}" 32; then
+                    printf '%s\x1f%s\x1f%s\n' "${ex_ip[k]}" "${ex_reason[k]}" "$svc"
+                    done_ip[k]=1
+                fi
+            done
+        done <<< "$raw"
+    done
+    return 0
 }
 
 # _vpnonly_tunnel_id_valid <tunnel> - returns 0 iff <tunnel> is a syntactically valid forced target
@@ -483,8 +716,12 @@ _vpnonly_resolve_config() {
     local svc_cidrs cidr has_route rt_tun rt_tun_tok
     for cid in ${catalog_ids[@]+"${catalog_ids[@]}"}; do
         [[ $enabled_set == *" $cid "* ]] || continue
-        if ! svc_cidrs="$(_vpnonly_catalog_cidrs "$cid")"; then
-            (( quiet )) || log -l WARN "VPN-only service '$cid' has no valid IPv4 CIDRs in catalog; ignoring"
+        if ! svc_cidrs="$(_vpnonly_service_cidrs "$cid")"; then
+            if _vpnonly_catalog_cidrs "$cid" >/dev/null 2>&1; then
+                (( quiet )) || log -l WARN "VPN-only service '$cid': every prefix of it is carved out for the router's own plumbing (vpn_only.exempt); nothing to enforce for it"
+            else
+                (( quiet )) || log -l WARN "VPN-only service '$cid' has no valid IPv4 CIDRs in catalog; ignoring"
+            fi
             continue
         fi
         _VPNONLY_RES_SERVICES+=("$cid")
@@ -548,7 +785,7 @@ _vpnonly_resolve_config() {
 }
 
 # _vpnonly_route_max [raw] - validate VPN_ONLY_ROUTE_MAX (or explicit [raw]) in 0..1024;
-# logs ERROR and falls back to VPN_ONLY_DEFAULT_ROUTE_MAX (64) on invalid values.
+# logs ERROR and falls back to VPN_ONLY_DEFAULT_ROUTE_MAX (256) on invalid values.
 _vpnonly_route_max() {
     local raw="${1-${VPN_ONLY_ROUTE_MAX:-}}" val
     if [[ -z $raw ]]; then
@@ -1526,6 +1763,57 @@ _vpnonly_xray_has_forced_bypass() {
     return 1
 }
 
+# The index of one filter VPD_VPN_ONLY listing (_vpnonly_filter_index), so a check of N CIDRs reads
+# the listing once instead of N times (each read of a here-string goes byte by byte): line numbers
+# of the first "-d <cidr> -o <iface> -j RETURN" per CIDR and interface (key "<cidr><TAB><iface>",
+# whatever stands between -o and -j as the interface), the interfaces seen per CIDR (newline-
+# separated), the first allow of any interface per CIDR, the first "-d <cidr> -j REJECT..." or
+# "-d <cidr> -j DROP" per CIDR, and the first broad "-o ... -j RETURN". CIDRs are keyed without /32.
+declare -gA _VPNONLY_FIDX_ALLOW=() _VPNONLY_FIDX_IFACES=() _VPNONLY_FIDX_ANY=() _VPNONLY_FIDX_DENY=()
+_VPNONLY_FIDX_BROAD=-1
+_VPNONLY_FIDX_SRC=""
+_VPNONLY_FIDX_BUILT=0
+
+# _vpnonly_filter_index <chain_out> - (re)build the index above unless it already holds <chain_out>.
+_vpnonly_filter_index() {
+    local chain_out="${1:-}" line idx=0 rest c after mid
+    if (( _VPNONLY_FIDX_BUILT == 1 )) && [[ $chain_out == "$_VPNONLY_FIDX_SRC" ]]; then
+        return 0
+    fi
+    _VPNONLY_FIDX_ALLOW=()
+    _VPNONLY_FIDX_IFACES=()
+    _VPNONLY_FIDX_ANY=()
+    _VPNONLY_FIDX_DENY=()
+    _VPNONLY_FIDX_BROAD=-1
+    while IFS= read -r line; do
+        idx=$((idx + 1))
+        if [[ $line == "-A $VPN_ONLY_CHAIN -o "*" -j RETURN" ]]; then
+            (( _VPNONLY_FIDX_BROAD < 0 )) && _VPNONLY_FIDX_BROAD=$idx
+            continue
+        fi
+        [[ $line == "-A $VPN_ONLY_CHAIN -d "* ]] || continue
+        rest="${line#"-A $VPN_ONLY_CHAIN -d "}"
+        c="${rest%% *}"
+        [[ $c != "$rest" ]] || continue
+        after="${rest#* }"
+        c="${c%/32}"
+        if [[ $after == "-o "*" -j RETURN" ]]; then
+            mid="${after#-o }"
+            mid="${mid% -j RETURN}"
+            if [[ -z ${_VPNONLY_FIDX_ALLOW["$c"$'\t'"$mid"]+x} ]]; then
+                _VPNONLY_FIDX_ALLOW["$c"$'\t'"$mid"]=$idx
+                _VPNONLY_FIDX_IFACES[$c]+="$mid"$'\n'
+            fi
+            [[ -n ${_VPNONLY_FIDX_ANY[$c]+x} ]] || _VPNONLY_FIDX_ANY[$c]=$idx
+        elif [[ $after == "-j REJECT"* || $after == "-j DROP" ]]; then
+            [[ -n ${_VPNONLY_FIDX_DENY[$c]+x} ]] || _VPNONLY_FIDX_DENY[$c]=$idx
+        fi
+    done <<< "$chain_out"
+    _VPNONLY_FIDX_SRC="$chain_out"
+    _VPNONLY_FIDX_BUILT=1
+    return 0
+}
+
 # _vpnonly_filter_route_ok <chain_out> <iface> <cidr>... - returns 0 iff filter VPD_VPN_ONLY
 # contains -d <cidr> -o <iface> -j RETURN followed by -d <cidr> -j REJECT|DROP before any broad
 # -o ... -j RETURN rule AND with no stray -d <cidr> -o <other_iface> -j RETURN rule before deny
@@ -1533,36 +1821,22 @@ _vpnonly_xray_has_forced_bypass() {
 _vpnonly_filter_route_ok() {
     local chain_out="$1" iface="$2"
     shift 2
-    local cidr c_alt line idx allow_idx other_allow_idx deny_idx broad_allow_idx
+    local cidr c allow deny other v i
     [[ -n $iface && $# -gt 0 ]] || return 1
+    _vpnonly_filter_index "$chain_out"
     for cidr in "$@"; do
-        allow_idx=-1
-        other_allow_idx=-1
-        deny_idx=-1
-        broad_allow_idx=-1
-        idx=0
-        c_alt="$cidr"
-        [[ $cidr == */* ]] || c_alt="${cidr}/32"
-        while IFS= read -r line; do
-            idx=$((idx + 1))
-            if [[ $line == "-A $VPN_ONLY_CHAIN -o "*" -j RETURN" ]]; then
-                (( broad_allow_idx < 0 )) && broad_allow_idx=$idx
-            elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -o $iface -j RETURN" ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -o $iface -j RETURN" ]]; then
-                (( allow_idx < 0 )) && allow_idx=$idx
-            elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -o "*" -j RETURN" ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -o "*" -j RETURN" ]]; then
-                (( other_allow_idx < 0 )) && other_allow_idx=$idx
-            elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -j REJECT"* ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $cidr -j DROP" ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -j REJECT"* ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -j DROP" ]]; then
-                (( deny_idx < 0 )) && deny_idx=$idx
-            fi
-        done <<< "$chain_out"
-        (( allow_idx > 0 && deny_idx > allow_idx )) || return 1
-        (( other_allow_idx < 0 || other_allow_idx > deny_idx )) || return 1
-        (( broad_allow_idx < 0 || broad_allow_idx > deny_idx )) || return 1
+        c="${cidr%/32}"
+        allow="${_VPNONLY_FIDX_ALLOW["$c"$'\t'"$iface"]:--1}"
+        deny="${_VPNONLY_FIDX_DENY[$c]:--1}"
+        other=-1
+        while IFS= read -r i; do
+            [[ -n $i && $i != "$iface" ]] || continue
+            v="${_VPNONLY_FIDX_ALLOW["$c"$'\t'"$i"]}"
+            (( other < 0 || v < other )) && other=$v
+        done <<< "${_VPNONLY_FIDX_IFACES[$c]:-}"
+        (( allow > 0 && deny > allow )) || return 1
+        (( other < 0 || other > deny )) || return 1
+        (( _VPNONLY_FIDX_BROAD < 0 || _VPNONLY_FIDX_BROAD > deny )) || return 1
     done
     return 0
 }
@@ -1573,29 +1847,19 @@ _vpnonly_filter_route_ok() {
 _vpnonly_filter_route_deny_ok() {
     local chain_out="$1"
     shift
-    local cidr c_alt line idx deny_idx allow_idx
+    local cidr c deny allow any
     [[ $# -gt 0 ]] || return 1
+    _vpnonly_filter_index "$chain_out"
     for cidr in "$@"; do
-        deny_idx=-1
-        allow_idx=-1
-        idx=0
-        c_alt="$cidr"
-        [[ $cidr == */* ]] || c_alt="${cidr}/32"
-        while IFS= read -r line; do
-            idx=$((idx + 1))
-            if [[ $line == "-A $VPN_ONLY_CHAIN -o "*" -j RETURN" ||
-                  $line == "-A $VPN_ONLY_CHAIN -d $cidr -o "*" -j RETURN" ||
-                  $line == "-A $VPN_ONLY_CHAIN -d $c_alt -o "*" -j RETURN" ]]; then
-                (( allow_idx < 0 )) && allow_idx=$idx
-            elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -j REJECT"* ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $cidr -j DROP" ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -j REJECT"* ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -j DROP" ]]; then
-                (( deny_idx < 0 )) && deny_idx=$idx
-            fi
-        done <<< "$chain_out"
-        (( deny_idx > 0 )) || return 1
-        (( allow_idx < 0 || allow_idx > deny_idx )) || return 1
+        c="${cidr%/32}"
+        deny="${_VPNONLY_FIDX_DENY[$c]:--1}"
+        allow=$_VPNONLY_FIDX_BROAD
+        any="${_VPNONLY_FIDX_ANY[$c]:--1}"
+        if (( any > 0 && (allow < 0 || any < allow) )); then
+            allow=$any
+        fi
+        (( deny > 0 )) || return 1
+        (( allow < 0 || allow > deny )) || return 1
     done
     return 0
 }
@@ -1612,11 +1876,16 @@ _vpnonly_preempting_rule() {
     shift 3 2>/dev/null || true
     local -a cidrs=("$@")
     local svc_table_label="" line pref sel tbl catchall_re='^from all lookup ([^ ]+)$'
-    local ln=0 last_svc_ln=0 c cnorm
+    local ln=0 last_svc_ln=0 c dst
+    local -A ours=()
     [[ -n $norm_rules && $active_pref =~ ^[0-9]+$ ]] || return 1
     if [[ -n $svc_table && $svc_table != "-" ]]; then
         svc_table_label="$(rt_table_label "$svc_table" 2>/dev/null || printf '%s' "$svc_table")"
     fi
+
+    for c in ${cidrs[@]+"${cidrs[@]}"}; do
+        ours[${c%/32}]=1
+    done
 
     # Find the latest listing line of our service rules at active_pref so catch-all rules listed
     # earlier on the same priority are detected while catch-all rules listed after them are ignored.
@@ -1624,18 +1893,13 @@ _vpnonly_preempting_rule() {
         ln=$((ln + 1))
         [[ $line == "${active_pref}: "* ]] || continue
         sel="${line#*: }"
+        [[ $sel == "from all to "*" lookup "* || $sel == "from all to "*" prohibit" ]] || continue
         if (( ${#cidrs[@]} > 0 )); then
-            for c in "${cidrs[@]}"; do
-                cnorm="${c%/32}"
-                if [[ -n $svc_table_label && $sel == "from all to ${cnorm} lookup ${svc_table_label}" ]]; then
-                    last_svc_ln=$ln
-                elif [[ $sel == "from all to ${cnorm} lookup "* || $sel == "from all to ${cnorm} prohibit" ]]; then
-                    last_svc_ln=$ln
-                fi
-            done
-        elif [[ $sel == "from all to "*" lookup "* || $sel == "from all to "*" prohibit" ]]; then
-            last_svc_ln=$ln
+            dst="${sel#from all to }"
+            dst="${dst%% *}"
+            [[ -n ${ours[$dst]:-} ]] || continue
         fi
+        last_svc_ln=$ln
     done <<< "$norm_rules"
 
     ln=0
@@ -1727,7 +1991,10 @@ _vpnonly_svcroute_rules_match() {
     local table_label="$1" lines_content="$2" norm_rules="$3" fallback_pref="$4"
     shift 4
     local ok=1 active_pref="" stale_prefs="" cidr cnorm want_cidr live_cidr
-    local rline rpref nline nsel seen_prohibit has_lookup guarded
+    local rline rpref rsel rc nline nsel
+    # svcroute.lines and the live rules grouped by destination in one pass each: a check of N CIDRs
+    # must not read either listing N times.
+    local -A want=() prefs=() has_lookup=() guarded=() seen_prohibit=() live=()
 
     _VPNONLY_MATCH_ACTIVE_PREF=""
     _VPNONLY_MATCH_STALE_PREFS=""
@@ -1742,48 +2009,60 @@ _vpnonly_svcroute_rules_match() {
         return 1
     fi
 
+    while IFS= read -r rline; do
+        [[ $rline == *": from all to "*" "* ]] || continue
+        rsel="${rline#*: from all to }"
+        rc="${rsel%% *}"
+        rpref="${rline%%:*}"
+        want[$rc]+="$rline"$'\n'
+        [[ " ${prefs[$rc]:-} " == *" $rpref "* ]] || prefs[$rc]+=" $rpref"
+        if [[ $rline == *": from all to ${rc} lookup ${table_label}" ]]; then
+            [[ -n ${seen_prohibit[$rc]:-} ]] || has_lookup[$rc]=1
+        elif [[ $rline == *": from all to ${rc} prohibit" ]]; then
+            seen_prohibit[$rc]=1
+            [[ -z ${has_lookup[$rc]:-} ]] || guarded[$rc]=1
+        fi
+    done <<< "$lines_content"
+
+    # The pref of the first CIDR, in the order given, that svcroute.lines lists is the active one.
     for cidr in "$@"; do
         cnorm="${cidr%/32}"
-        want_cidr=""
-        live_cidr=""
-        seen_prohibit=0
-        has_lookup=0
-        guarded=0
-        while IFS= read -r rline; do
-            [[ -n $rline ]] || continue
-            if [[ $rline == *": from all to ${cnorm} "* ]]; then
-                rpref="${rline%%:*}"
-                if [[ -z $active_pref ]]; then
-                    active_pref="$rpref"
-                elif [[ $rpref != "$active_pref" ]]; then
-                    ok=0
-                fi
-                want_cidr+="$rline"$'\n'
-                if [[ $rline == *": from all to ${cnorm} lookup ${table_label}" ]]; then
-                    (( seen_prohibit == 0 )) && has_lookup=1
-                elif [[ $rline == *": from all to ${cnorm} prohibit" ]]; then
-                    seen_prohibit=1
-                    (( has_lookup == 1 )) && guarded=1
-                fi
+        if [[ -n ${want[$cnorm]:-} ]]; then
+            rpref="${want[$cnorm]%%:*}"
+            active_pref="$rpref"
+            break
+        fi
+    done
+
+    if [[ -n $active_pref ]]; then
+        while IFS= read -r nline; do
+            [[ $nline == "${active_pref}: from all to "* ]] || continue
+            nsel="${nline#*: }"
+            rc="${nsel#from all to }"
+            rc="${rc%% *}"
+            if declare -F _guard_is >/dev/null 2>&1; then
+                _guard_is svcroute "$nsel" || continue
+            elif [[ $nsel != "from all to ${rc} lookup "* && $nsel != "from all to ${rc} prohibit" ]]; then
+                continue
             fi
-        done <<< "$lines_content"
+            live[$rc]+="$nline"$'\n'
+        done <<< "$norm_rules"
+    fi
+
+    for cidr in "$@"; do
+        cnorm="${cidr%/32}"
+        want_cidr="${want[$cnorm]:-}"
         # The lookup alone is no forced route: a clear that took the prohibit rules and left the
         # lookups (guard_clear_svcroute keeps those in the journal) sends the service on to the next
         # table once its tunnel loses the route.
-        if [[ -z $want_cidr || $has_lookup -eq 0 || $guarded -eq 0 ]]; then
+        if [[ -z $want_cidr || -z ${has_lookup[$cnorm]:-} || -z ${guarded[$cnorm]:-} ]]; then
             ok=0
             continue
         fi
-        while IFS= read -r nline; do
-            [[ $nline == "${active_pref}: from all to ${cnorm} "* ]] || continue
-            nsel="${nline#*: }"
-            if declare -F _guard_is >/dev/null 2>&1; then
-                _guard_is svcroute "$nsel" || continue
-            elif [[ $nsel != "from all to ${cnorm} lookup "* && $nsel != "from all to ${cnorm} prohibit" ]]; then
-                continue
-            fi
-            live_cidr+="$nline"$'\n'
-        done <<< "$norm_rules"
+        if [[ ${prefs[$cnorm]} != " $active_pref" ]]; then
+            ok=0
+        fi
+        live_cidr="${live[$cnorm]:-}"
         if [[ $live_cidr != "$want_cidr" ]]; then
             ok=0
         fi
@@ -1912,7 +2191,7 @@ _vpnonly_collect_route_statuses() {
             fi
 
             svc_cidrs=()
-            if cat_cidrs="$(_vpnonly_catalog_cidrs "$svc" 2>/dev/null)"; then
+            if cat_cidrs="$(_vpnonly_service_cidrs "$svc" 2>/dev/null)"; then
                 while IFS= read -r cidr; do
                     [[ -n $cidr ]] || continue
                     [[ $claimed_cidrs != *" $cidr "* ]] || continue
@@ -2158,7 +2437,7 @@ _vpnonly_collect_route_statuses() {
             [[ $stale_tun == "-" ]] && stale_tun=""
 
             svc_cidrs=()
-            if cat_cidrs="$(_vpnonly_catalog_cidrs "$stale_svc" 2>/dev/null)"; then
+            if cat_cidrs="$(_vpnonly_service_cidrs "$stale_svc" 2>/dev/null)"; then
                 while IFS= read -r cidr; do
                     [[ -n $cidr ]] || continue
                     [[ $claimed_cidrs != *" $cidr "* ]] || continue
@@ -2308,6 +2587,177 @@ vpnonly_forced_cidrs() {
     for cidr in ${_VPNONLY_RES_FORCED_CIDRS[@]+"${_VPNONLY_RES_FORCED_CIDRS[@]}"}; do
         printf '%s\n' "$cidr"
     done
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# vpnonly_exempt_refresh [--no-dns] - find the router's dedicated plumbing and write VPN_ONLY_EXEMPT_FILE
+# -------------------------------------------------------------------------------------------------
+# Resolves to IPv4 the firmware VPN clients' servers (platform_vpn_endpoints), the time servers
+# (platform_ntp_servers) and the interface tunnels' peers (iftunnel_peer_endpoints), keeps the
+# addresses some catalog service holds, and writes them atomically as "<ipv4> <reason>" lines sorted
+# by address, which _vpnonly_service_cidrs carves out of every service. Sorted and kept to the
+# catalog, the file changes only when the carve-outs do: a resolver's order or a pool server outside
+# every service changes nothing.
+#
+# A full apply and the daily update call it, whether VPN-only is on or not, so a service enabled
+# later by apply vpn-only finds the file. --no-dns, before their early VPN-only apply, resolves
+# nothing: addresses written as such count, and a host keeps the addresses the file held for it.
+# A host that does not resolve, and a source that cannot be listed (RCI silent, an interface tunnel
+# down), keep their previous addresses too. Xray servers are not plumbing here: they are many,
+# change every few minutes, and often share a CDN address with every site behind it (vpnonly_apply
+# warns about them instead). Returns 0 when the file changed, 1 when it is unchanged, 2 when it
+# could not be written.
+# -------------------------------------------------------------------------------------------------
+vpnonly_exempt_refresh() {
+    local no_dns=0
+    [[ ${1:-} == "--no-dns" ]] && no_dns=1
+    local file="$VPN_ONLY_EXEMPT_FILE" dir tmp prev="" new="" entry addr reason resolved ip
+    local prev_ip prev_reason line cidr k u32 keep_all=0 ifname dns_warn_level="DEBUG"
+    local -a sources=() carry=() cat_base=() cat_plen=() lines=()
+    local -A seen=() listed_if=()
+
+    if vpnonly_active; then
+        dns_warn_level="WARN"
+    fi
+
+    if [[ -f $file && ! -L $file && -O $file ]]; then
+        prev="$(cat "$file" 2>/dev/null || true)"
+    fi
+
+    # Sources; one that cannot be listed carries the previous lines of its reasons over.
+    local vpn_out ntp_out peer_out rc
+    rc=0; vpn_out="$(platform_vpn_endpoints 2>/dev/null)" || rc=$?
+    if (( rc != 0 )); then
+        carry+=("vpn endpoint ")
+    fi
+    while IFS= read -r addr; do
+        if [[ -n $addr ]]; then
+            sources+=("$addr"$'\t'"vpn endpoint $addr")
+        fi
+    done <<< "$vpn_out"
+    rc=0; ntp_out="$(platform_ntp_servers 2>/dev/null)" || rc=$?
+    if (( rc != 0 )); then
+        carry+=("ntp ")
+    fi
+    while IFS= read -r addr; do
+        if [[ -n $addr ]]; then
+            sources+=("$addr"$'\t'"ntp $addr")
+        fi
+    done <<< "$ntp_out"
+    if declare -F iftunnel_peer_endpoints >/dev/null 2>&1; then
+        peer_out="$(iftunnel_peer_endpoints 2>/dev/null || true)"
+        while read -r addr ifname; do
+            [[ -n ${addr:-} && -n ${ifname:-} ]] || continue
+            listed_if[$ifname]=1
+            if [[ $addr != "-" ]]; then
+                sources+=("$addr"$'\t'"$ifname peer")
+            fi
+        done <<< "$peer_out"
+        if declare -F iftunnel_list >/dev/null 2>&1; then
+            while IFS= read -r ifname; do
+                [[ -n $ifname && -z ${listed_if[$ifname]:-} ]] || continue
+                carry+=("$ifname peer")
+            done <<< "$(iftunnel_list 2>/dev/null || true)"
+        fi
+    fi
+
+    # The catalog's prefixes: only addresses inside one of them are kept.
+    if _vpnonly_catalog_valid; then
+        while IFS= read -r cidr; do
+            [[ -n $cidr ]] || continue
+            _vpnonly_cidr_u32 "$cidr" || continue
+            cat_base+=("$_VPNONLY_U32")
+            cat_plen+=("$_VPNONLY_PLEN")
+        done <<< "$(jq -r '.services[]?.cidrs[]?' "$VPN_ONLY_CATALOG_FILE" 2>/dev/null || true)"
+    fi
+    (( ${#cat_base[@]} > 0 )) || keep_all=1
+
+    _vpnonly_exempt_keep() {
+        local _ip="$1" _reason="$2" _k
+        [[ -n $_ip && $_ip != */* ]] || return 0
+        is_ipv4_net "$_ip" || return 0
+        [[ -z ${seen[$_ip]:-} ]] || return 0
+        _vpnonly_cidr_u32 "$_ip" || return 0
+        if (( keep_all == 0 )); then
+            for (( _k = 0; _k < ${#cat_base[@]}; _k++ )); do
+                if _vpnonly_cidr_covers "${cat_base[_k]}" "${cat_plen[_k]}" "$_VPNONLY_U32" 32; then
+                    break
+                fi
+            done
+            (( _k < ${#cat_base[@]} )) || return 0
+        fi
+        seen[$_ip]=1
+        lines+=("$_VPNONLY_U32 $_ip $_reason")
+    }
+
+    for entry in ${sources[@]+"${sources[@]}"}; do
+        addr="${entry%%$'\t'*}"
+        reason="${entry#*$'\t'}"
+        resolved=""
+        if [[ $addr == *:* ]]; then
+            continue    # an IPv6 endpoint: nothing of IPv4 to carve
+        elif [[ $addr != */* ]] && is_ipv4_net "$addr"; then
+            resolved="$addr"
+        elif (( no_dns == 0 )); then
+            resolved="$(resolve_ip -a -q "$addr" 2>/dev/null)" || resolved=""
+        fi
+        if [[ -z $resolved ]]; then
+            while read -r prev_ip prev_reason; do
+                if [[ -n ${prev_ip:-} && ${prev_reason:-} == "$reason" ]]; then
+                    resolved+="$prev_ip"$'\n'
+                fi
+            done <<< "$prev"
+            if (( no_dns == 0 )); then
+                if [[ -n $resolved ]]; then
+                    log -l "$dns_warn_level" "VPN-only: cannot resolve $addr; its carve-out keeps the addresses it had"
+                else
+                    log -l "$dns_warn_level" "VPN-only: cannot resolve $addr; nothing of it is carved out of the services"
+                fi
+            fi
+        fi
+        while IFS= read -r ip; do
+            _vpnonly_exempt_keep "$ip" "$reason"
+        done <<< "$resolved"
+    done
+    # The sources that could not be listed keep what they had.
+    for entry in ${carry[@]+"${carry[@]}"}; do
+        while read -r prev_ip prev_reason; do
+            [[ -n ${prev_ip:-} ]] || continue
+            case "$entry" in
+                *" ") [[ ${prev_reason:-} == "$entry"* ]] || continue ;;
+                *) [[ ${prev_reason:-} == "$entry" ]] || continue ;;
+            esac
+            _vpnonly_exempt_keep "$prev_ip" "$prev_reason"
+        done <<< "$prev"
+    done
+    unset -f _vpnonly_exempt_keep
+
+    if (( ${#lines[@]} > 0 )); then
+        new="$(printf '%s\n' "${lines[@]}" | sort -n -k1,1 | while read -r u32 ip line; do
+            printf '%s %s\n' "$ip" "$line"
+        done)"
+        new+=$'\n'
+    fi
+
+    if [[ ${new%$'\n'} == "$prev" ]]; then
+        return 1
+    fi
+
+    dir="${file%/*}"
+    if [[ -z $dir || $dir == "$file" || -L $file ]] || ! ensure_owned_dir "$dir"; then
+        log -l WARN "VPN-only: refusing to write the carve-out list '$file'"
+        return 2
+    fi
+    tmp="$( ( umask 077; mktemp "$dir/.vpn_only.exempt.XXXXXX" ) 2>/dev/null )" || {
+        log -l WARN "VPN-only: failed to create a temp file in '$dir'"
+        return 2
+    }
+    if ! { printf '%s' "$new" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$file"; } 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
+        log -l WARN "VPN-only: failed to write the carve-out list '$file'"
+        return 2
+    fi
     return 0
 }
 
@@ -2557,6 +3007,29 @@ vpnonly_apply() {
     (( ${#_VPNONLY_RES_FORCED_CIDRS[@]} > 0 )) && forced_cidrs_str="${_VPNONLY_RES_FORCED_CIDRS[*]}"
     (( ${#forced_filter_arr[@]} > 0 )) && forced_filter_str="${forced_filter_arr[*]}"
 
+    # Xray servers inside a service stay inside it: warned about, never carved out.
+    local xray_inside_str="" xi xi_ip xi_svc xi_path
+    local -a xi_arr=()
+    xray_inside_str="$(_vpnonly_xray_inside 2>/dev/null || true)"
+    [[ -z $xray_inside_str ]] || read -ra xi_arr <<< "$xray_inside_str" || true
+    for xi in ${xi_arr[@]+"${xi_arr[@]}"}; do
+        xi_ip="${xi%%=*}"
+        xi_svc="${xi#*=}"
+        xi_path="${xi_svc#*:}"
+        xi_svc="${xi_svc%%:*}"
+        case "$xi_path" in
+            refused)
+                log -l WARN "Xray server $xi_ip is inside $xi_svc: refused (block)"
+                ;;
+            invalid)
+                log -l WARN "Xray server $xi_ip is inside $xi_svc: refused (no valid forced tunnel)"
+                ;;
+            *)
+                log -l WARN "Xray server $xi_ip is inside $xi_svc: forced through $xi_path, refused while that tunnel is down or unlisted"
+                ;;
+        esac
+    done
+
     _vpnonly_state_write \
         "${_VPNONLY_RES_SERVICES[*]}" \
         "$routes_str" \
@@ -2569,7 +3042,8 @@ vpnonly_apply() {
         "$last_err" \
         "$route_max" \
         "$xray_chain_val" \
-        "$forced_filter_str" || true
+        "$forced_filter_str" \
+        "$xray_inside_str" || true
 
     local -a l2_arr=()
     [[ -z $_VPNONLY_L2_CIDRS ]] || read -ra l2_arr <<< "$_VPNONLY_L2_CIDRS" || true
@@ -2686,7 +3160,7 @@ _vpnonly_forced_filter_needs_repair() {
         svc="${tok%%=*}"
         iface="$(_vpnonly_kv_get "$ifaces_str" "$svc" || true)"
         cidrs_arr=()
-        if cat_cidrs="$(_vpnonly_catalog_cidrs "$svc" 2>/dev/null)"; then
+        if cat_cidrs="$(_vpnonly_service_cidrs "$svc" 2>/dev/null)"; then
             while IFS= read -r cidr; do
                 [[ -n $cidr ]] || continue
                 [[ $claimed != *" $cidr "* ]] || continue
@@ -2938,7 +3412,8 @@ _vpnonly_target_iface_up_now() {
 #      or the routes files name, or, with none recorded, the one the platform names now, OR
 #   5. $GUARD_STATE_DIR/svcroute.lines is missing/untrusted, the ordered sequence of live svcroute
 #      rules at active_pref differs from svcroute.lines, a lookup in it is not followed by its
-#      prohibit, or stale svcroute prefs linger.
+#      prohibit, its destinations differ from FORCED_CIDRS (capped at VPN_ONLY_FORCED_MAX_PREFIXES),
+#      or stale svcroute prefs linger.
 # Returns 1 when healthy, inactive, or Tunnel Director is stopped.
 # -------------------------------------------------------------------------------------------------
 vpnonly_routes_needs_repair() {
@@ -3119,19 +3594,38 @@ vpnonly_routes_needs_repair() {
     # Every lookup is followed by its prohibit, as _tunnel_svcroute_sync writes them: a clear that
     # took the prohibit rules and left the lookups rewrites the journal with the lookups alone, which
     # the live rules match, and the service would go on to the next table once its tunnel lost the
-    # route.
+    # route. Also collect the live destination set to compare with FORCED_CIDRS below.
     local seq_line seq_sel seq_cidr unguarded=" "
+    local -A seq_dsts=() exp_dsts=()
     while IFS= read -r seq_line; do
         [[ -n $seq_line ]] || continue
         seq_sel="${seq_line#*: }"
         seq_cidr="${seq_sel#from all to }"
         seq_cidr="${seq_cidr%% *}"
+        [[ -n $seq_cidr ]] && seq_dsts[${seq_cidr%/32}]=1
         case "$seq_sel" in
             *" lookup "*) unguarded+="$seq_cidr " ;;
             *" prohibit") unguarded="${unguarded/" $seq_cidr "/ }" ;;
         esac
     done <<< "$want_seq"
     [[ $unguarded == " " ]] || return 0
+
+    # Compare the svcroute destinations (order ignored) with the expected destinations from
+    # FORCED_CIDRS, capped at VPN_ONLY_FORCED_MAX_PREFIXES as _tunnel_svcroute_sync does.
+    local max_prefixes="${VPN_ONLY_FORCED_MAX_PREFIXES:-256}"
+    local exp_count=0 f_cidr f_norm
+    local -a forced_arr=()
+    read -ra forced_arr <<< "$forced_cidrs" || true
+    for f_cidr in ${forced_arr[@]+"${forced_arr[@]}"}; do
+        is_ipv4_net "$f_cidr" || continue
+        f_norm="${f_cidr%/32}"
+        [[ -z ${exp_dsts[$f_norm]+x} ]] || continue
+        (( exp_count < max_prefixes )) || break
+        exp_dsts[$f_norm]=1
+        exp_count=$((exp_count + 1))
+        [[ -n ${seq_dsts[$f_norm]+x} ]] || return 0
+    done
+    (( ${#seq_dsts[@]} == exp_count )) || return 0
 
     if _vpnonly_svcroute_stale_prefs "$norm_rules" "$active_pref" >/dev/null; then
         return 0
@@ -3221,7 +3715,17 @@ vpnonly_status_json() {
     services_json="$(_vpnonly_words_to_json_array "$services_str")"
     prefixes_json="$(_vpnonly_words_to_json_array "$prefixes_str")"
 
-    jq -cn \
+    local exempt_json xray_inside_json xray_inside_raw=""
+    exempt_json="$(_vpnonly_exempt_in_services "$services_str" | jq -R -s -c '
+        split("\n") | map(select(length > 0) | split("\u001f") | {address: .[0], reason: .[1], service: .[2]})')" || exempt_json="[]"
+    if vpnonly_active; then
+        xray_inside_raw="$(_vpnonly_state_get XRAY_INSIDE || true)"
+    fi
+    xray_inside_json="$(printf '%s' "$xray_inside_raw" | jq -R -s -c '
+        split(" ") | map(select(length > 0) | split("=") as $a | ($a[1:] | join("=") | split(":")) as $b
+            | {address: $a[0], service: $b[0], path: ($b[1:] | join(":"))})')" || xray_inside_json="[]"
+
+    printf '%s' "${xray_inside_json:-[]}" | jq -c \
         --argjson active "$active_json" \
         --argjson stopped "$stopped_json" \
         --argjson services "$services_json" \
@@ -3232,7 +3736,8 @@ vpnonly_status_json() {
         --argjson layer2_routes "$l2_count" \
         --argjson ipv6_enabled "$ipv6_json" \
         --arg last_error "$last_error" \
-        '{active:$active,stopped:$stopped,services:$services,routes:$routes,prefixes:$prefixes,layer1_ok:$layer1_ok,layer2_active:$layer2_active,layer2_routes:$layer2_routes,ipv6_enabled:$ipv6_enabled,last_error:$last_error}'
+        --argjson exempt "${exempt_json:-[]}" \
+        '. as $xray_inside | {active:$active,stopped:$stopped,services:$services,routes:$routes,prefixes:$prefixes,layer1_ok:$layer1_ok,layer2_active:$layer2_active,layer2_routes:$layer2_routes,ipv6_enabled:$ipv6_enabled,last_error:$last_error,exempt:$exempt,xray_inside:$xray_inside}'
 }
 
 # -------------------------------------------------------------------------------------------------
@@ -3368,6 +3873,33 @@ vpnonly_status() {
     else
         printf 'Prefixes: none\n'
     fi
+
+    local ex_ip ex_reason ex_svc xi xi_ip xi_svc xi_path
+    while IFS=$'\x1f' read -r ex_ip ex_reason ex_svc; do
+        [[ -n ${ex_ip:-} ]] || continue
+        printf 'Exempt:   %s (%s) from %s\n' "$ex_ip" "$ex_reason" "$ex_svc"
+    done <<< "$(_vpnonly_exempt_in_services "$services_str")"
+    local -a xi_arr=()
+    if vpnonly_active; then
+        read -ra xi_arr <<< "$(_vpnonly_state_get XRAY_INSIDE || true)" || true
+    fi
+    for xi in ${xi_arr[@]+"${xi_arr[@]}"}; do
+        xi_ip="${xi%%=*}"
+        xi_svc="${xi#*=}"
+        xi_path="${xi_svc#*:}"
+        xi_svc="${xi_svc%%:*}"
+        case "$xi_path" in
+            refused)
+                printf 'WARN: Xray server %s is inside %s: refused (block)\n' "$xi_ip" "$xi_svc"
+                ;;
+            invalid)
+                printf 'WARN: Xray server %s is inside %s: refused (no valid forced tunnel)\n' "$xi_ip" "$xi_svc"
+                ;;
+            *)
+                printf 'WARN: Xray server %s is inside %s: forced through %s, refused while that tunnel is down or unlisted\n' "$xi_ip" "$xi_svc" "$xi_path"
+                ;;
+        esac
+    done
 
     local l1_label="broken" fwd_label="missing" out_label="missing"
     (( l1_ok == 1 )) && l1_label="ok"

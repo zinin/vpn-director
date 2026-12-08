@@ -369,9 +369,9 @@ What remains:
 - `/opt/etc/init.d/S99vpn-director restart` stops the service and starts it again, and the clients go out through the WAN in between; `vpn-director.sh restart` rebuilds in place.
 - IPv6 is routed by neither module: where the LAN has IPv6, a client's IPv6 traffic bypasses Xray and Tunnel Director.
 
-### VPN-Only Services (Anthropic)
+### VPN-Only Services
 
-Opt-in direct-WAN IPv4 block for selected services, shipping with **Anthropic** (`AS399358` / ARIN `AP-2440`: `153.61.0.0/16`, `160.79.104.0/21`, `216.73.216.0/22`). When enabled, direct ISP WAN IPv4 traffic to those subnets is rejected from every LAN device (including unlisted, paused, `main`-routed, or excluded clients) and from processes running on the router itself, while clients routed through Xray TPROXY or a VPN tunnel (`wgc+`/`tun1+` on Merlin, `ovpn_br+`/`nwg+` on KeeneticOS, plus `tunnel_director.interfaces`) continue reaching the service normally.
+Opt-in direct-WAN IPv4 block for selected services from a built-in catalog of five, 171 IPv4 prefixes in all: **Anthropic** (`AS399358` / ARIN `AP-2440`: `153.61.0.0/16`, `160.79.104.0/21`, `216.73.216.0/22`), **Telegram**, **Meta** (Facebook, Instagram, WhatsApp, Messenger, Threads), **Google** (Gemini, YouTube and every other Google service) and **Cloudflare** (OpenAI, Grok and every site behind Cloudflare). When enabled, direct ISP WAN IPv4 traffic to those subnets is rejected from every LAN device (including unlisted, paused, `main`-routed, or excluded clients) and from processes running on the router itself, while clients routed through Xray TPROXY or a VPN tunnel (`wgc+`/`tun1+` on Merlin, `ovpn_br+`/`nwg+` on KeeneticOS, plus `tunnel_director.interfaces`) continue reaching the service normally.
 
 How to toggle it:
 
@@ -385,14 +385,15 @@ How to toggle it:
     }
   }
   ```
-  Then run `/opt/vpn-director/vpn-director.sh apply vpn-only`. To disable via config, set `"services": []` and run `apply vpn-only`, or run `/opt/vpn-director/vpn-director.sh stop vpn-only` directly (config-independent). Optional `advanced.vpn_only.route_max` (default `64`, `0` disables Layer 2 `prohibit` routes in `table main` while keeping firewall blocking).
+  Then run `/opt/vpn-director/vpn-director.sh apply vpn-only`. To disable via config, set `"services": []` and run `apply vpn-only`, or run `/opt/vpn-director/vpn-director.sh stop vpn-only` directly (config-independent). Optional `advanced.vpn_only.route_max` (default `256`, `0` disables Layer 2 `prohibit` routes in `table main` while keeping firewall blocking).
 
-Enforcement uses the built-in static IPv4 list (zero network calls during `apply` or firewall hooks) and combines a `filter` chain (`VPD_VPN_ONLY` at position 1 of `FORWARD` and `OUTPUT`, restored from snapshot across firmware firewall rebuilds) with guarded `prohibit` routes (`proto 199`) in `table main`. It stays active across `vpn-director.sh stop`, `S99vpn-director restart`, and firewall rebuilds, and is turned off only by an explicit disable or `stop vpn-only`. While a service is enabled, `vpn-director-watchd` runs a read-only daily check against ARIN RDAP (`AP-2440`) and RIPEstat (`AS399358`) and alerts in Telegram if new IPv4 prefixes appear outside the built-in list.
+Enforcement uses the built-in static IPv4 list (zero network calls during `apply` or firewall hooks) and combines a `filter` chain (`VPD_VPN_ONLY` at position 1 of `FORWARD` and `OUTPUT`, restored from snapshot across firmware firewall rebuilds) with guarded `prohibit` routes (`proto 199`) in `table main`. It stays active across `vpn-director.sh stop`, `S99vpn-director restart`, and firewall rebuilds, and is turned off only by an explicit disable or `stop vpn-only`. While a service is enabled, `vpn-director-watchd` runs a read-only daily check against that service's sources (ARIN RDAP, RIPEstat announced prefixes, Cloudflare's published list) and alerts in Telegram if new IPv4 prefixes appear outside the built-in list.
 
 Known limitations:
 
 - **IPv4 only**: VPN Director neither routes nor blocks IPv6. If IPv6 is enabled on your router, hosts with AAAA records (such as `claude.ai`) can still connect over ISP IPv6; `status`, Web UI, and `/vpnonly` display a warning whenever router IPv6 is enabled.
 - **Already-established connections**: existing direct connections opened before enabling (including flows on hardware/software fast path: `fcache` on Merlin, `fastnat` on KeeneticOS) can persist until apps reconnect or conntrack expires. Reconnect or restart apps after enabling.
+- **Inbound connections from a service's networks**: enforcement looks at the destination only, so hosts of an enabled service cannot open connections to the router or to a port forward: the replies are refused (`block`) or sent into the forced tunnel, where they die (`tunnel`). A site of yours that Cloudflare proxies to this router and a Telegram bot on webhooks stop working while that service is enabled.
 - **Domains outside Anthropic's IP ranges**: third-party cloud asset/updater hosts (such as `a-cdn.anthropic.com` and `downloads.claude.ai` on GCP) and AWS Bedrock / GCP Vertex AI endpoints are outside Anthropic's official IPv4 subnets.
 - **Pre-Entware boot window**: after a router reboot, rules are installed once Entware mounts and `S99vpn-director start` runs.
 - **Firewall rebuilds outside `table main`**: on routing tables that bypass `table main` (Keenetic LTE backup / user policies, Merlin Dual-WAN), there is a brief window during a firmware firewall rebuild before the hook restores the `filter` snapshot.

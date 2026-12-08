@@ -371,10 +371,20 @@ load 'test_helper'
     done
 }
 
-@test "vpnonly-services.json: ships valid static Anthropic catalog" {
+@test "vpnonly-services.json: ships the version 2 catalog of five services" {
     local catalog="$LIB_DIR/vpnonly-services.json"
     [ -f "$catalog" ]
-    run jq -c '{version, services}' "$catalog"
-    assert_success
-    assert_output '{"version":1,"services":[{"id":"anthropic","name":"Anthropic","description":"Official Anthropic IPv4 subnets (AS399358 / ARIN AP-2440)","asn":"AS399358","arin_org":"AP-2440","cidrs":["153.61.0.0/16","160.79.104.0/21","216.73.216.0/22"]}]}'
+    run jq -c '.version' "$catalog"
+    assert_output '2'
+    run jq -r '[.services[].id] | join(" ")' "$catalog"
+    assert_output 'anthropic telegram meta google cloudflare'
+    run jq -c '.services[0]' "$catalog"
+    assert_output '{"id":"anthropic","name":"Anthropic","description":"Official Anthropic IPv4 subnets (AS399358 / ARIN AP-2440)","asn":"AS399358","drift":{"ripestat_asns":["AS399358"],"arin_orgs":["AP-2440"]},"cidrs":["153.61.0.0/16","160.79.104.0/21","216.73.216.0/22"]}'
+    # Every service carries the same keys, and every drift object at least one source.
+    run jq -c '[.services[] | keys] | unique' "$catalog"
+    assert_output '[["asn","cidrs","description","drift","id","name"]]'
+    run jq -c '[.services[] | .drift | ((.ripestat_asns // []) + (.arin_orgs // []) + (.list_urls // []) | length > 0)] | all' "$catalog"
+    assert_output 'true'
+    run jq -c '[.services[].cidrs[]] | length' "$catalog"
+    assert_output '171'
 }

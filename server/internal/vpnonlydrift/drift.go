@@ -1,6 +1,6 @@
 // Package vpnonlydrift performs read-only prefix drift detection for cataloged
-// VPN-only services against ARIN RDAP and RIPEstat. It never mutates router
-// config, ipsets, firewall rules, or routes.
+// VPN-only services against ARIN RDAP, RIPEstat, and the providers' published
+// lists. It never mutates router config, ipsets, firewall rules, or routes.
 package vpnonlydrift
 
 import (
@@ -190,7 +190,7 @@ func getBody(ctx context.Context, client *http.Client, rawURL string) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/rdap+json, application/json")
+	req.Header.Set("Accept", "application/rdap+json, application/json, text/plain;q=0.9")
 	req.Header.Set("User-Agent", "vpn-director-watchd")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -290,21 +290,63 @@ func refusePrivatePeer(conn net.Conn, err error) (net.Conn, error) {
 	return conn, nil
 }
 
-// CheckService queries ARIN RDAP (spec.ARINOrg) and RIPEstat (spec.ASN) via
-// fetch and returns any valid public IPv4 prefixes not covered by spec.CIDRs.
-// Returns an error when CheckedSources == 0 so callers preserve prior drift state.
+// ErrNoDriftSources reports a service whose catalog entry names no drift
+// source: there is nothing to compare its prefixes with, which is not a
+// failure of any source.
+var ErrNoDriftSources = errors.New("vpnonlydrift: no drift sources configured")
+
+// driftSource is one upstream document a service's drift check reads.
+type driftSource struct {
+	label string
+	url   string
+	parse func([]byte) ([]netip.Prefix, error)
+}
+
+// driftSources lists the service's sources in a fixed order: ARIN
+// organizations, RIPEstat ASNs, then published lists.
+func driftSources(spec vpnconfig.VPNOnlyServiceSpec) []driftSource {
+	var out []driftSource
+	for _, org := range spec.Drift.ARINOrgs {
+		out = append(out, driftSource{label: "arin (" + org + ")", url: arinEntityURL(org), parse: parseARINEntity})
+	}
+	for _, asn := range spec.Drift.RIPEStatASNs {
+		out = append(out, driftSource{label: "ripestat (" + asn + ")", url: ripeStatPrefixesURL(asn), parse: parseRIPEStatPrefixes})
+	}
+	for _, u := range spec.Drift.ListURLs {
+		out = append(out, driftSource{label: "list (" + u + ")", url: u, parse: parseCIDRList})
+	}
+	return out
+}
+
+// parseIPv4Prefixes parses raw CIDRs, keeping the valid IPv4 ones masked.
+func parseIPv4Prefixes(raw []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, r := range raw {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(r)); err == nil && p.Addr().Is4() {
+			out = append(out, p.Masked())
+		}
+	}
+	return out
+}
+
+// CheckService reads every drift source the catalog names for the service
+// (spec.Drift: ARIN RDAP organizations, RIPEstat ASNs, published lists) via
+// fetch and returns the valid public IPv4 prefixes that neither spec.CIDRs nor
+// spec.Drift.Ignore covers. ConfiguredSources and CheckedSources count single
+// sources. It returns ErrNoDriftSources for a service without sources, and an
+// error when no source could be read, so callers keep their prior drift state.
 func CheckService(ctx context.Context, spec vpnconfig.VPNOnlyServiceSpec, fetch FetchFunc) (Result, error) {
 	if fetch == nil {
 		return Result{}, errors.New("vpnonlydrift: fetch function is nil")
 	}
-	staticPrefixes := make([]netip.Prefix, 0, len(spec.CIDRs))
-	for _, raw := range spec.CIDRs {
-		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Addr().Is4() {
-			staticPrefixes = append(staticPrefixes, p.Masked())
-		}
+	sources := driftSources(spec)
+	if len(sources) == 0 {
+		return Result{}, ErrNoDriftSources
 	}
+	staticPrefixes := parseIPv4Prefixes(spec.CIDRs)
+	ignorePrefixes := parseIPv4Prefixes(spec.Drift.Ignore)
 
-	configuredSources := 0
+	configuredSources := len(sources)
 	checkedSources := 0
 	uncoveredSet := make(map[netip.Prefix]struct{})
 	var errs []error
@@ -315,71 +357,43 @@ func CheckService(ctx context.Context, spec vpnconfig.VPNOnlyServiceSpec, fetch 
 			if !ok {
 				continue
 			}
-			if !isCovered(norm, staticPrefixes) {
+			if !isCovered(norm, staticPrefixes) && !isCovered(norm, ignorePrefixes) {
 				uncoveredSet[norm] = struct{}{}
 			}
 		}
 	}
 
-	if spec.ARINOrg != "" {
-		configuredSources++
+	for _, src := range sources {
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
 		srcCtx, cancel := context.WithTimeout(ctx, sourceBudget)
-		body, err := fetch(srcCtx, arinEntityURL(spec.ARINOrg))
+		body, err := fetch(srcCtx, src.url)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
 			}
-			errs = append(errs, fmt.Errorf("arin (%s): %w", spec.ARINOrg, err))
-		} else {
-			prefixes, parseErr := parseARINEntity(body)
-			if parseErr != nil {
-				errs = append(errs, fmt.Errorf("arin (%s): %w", spec.ARINOrg, parseErr))
-			} else {
-				checkedSources++
-				collect(prefixes)
-			}
+			errs = append(errs, fmt.Errorf("%s: %w", src.label, err))
+			continue
 		}
-	}
-
-	if spec.ASN != "" {
-		configuredSources++
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
+		prefixes, parseErr := src.parse(body)
+		if parseErr != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", src.label, parseErr))
+			continue
 		}
-		srcCtx, cancel := context.WithTimeout(ctx, sourceBudget)
-		body, err := fetch(srcCtx, ripeStatPrefixesURL(spec.ASN))
-		cancel()
-		if err != nil {
-			if ctx.Err() != nil {
-				return Result{}, ctx.Err()
-			}
-			errs = append(errs, fmt.Errorf("ripestat (%s): %w", spec.ASN, err))
-		} else {
-			prefixes, parseErr := parseRIPEStatPrefixes(body)
-			if parseErr != nil {
-				errs = append(errs, fmt.Errorf("ripestat (%s): %w", spec.ASN, parseErr))
-			} else {
-				checkedSources++
-				collect(prefixes)
-			}
-		}
+		checkedSources++
+		collect(prefixes)
 	}
 
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
 	if checkedSources == 0 {
-		if len(errs) == 0 {
-			return Result{}, errors.New("vpnonlydrift: no drift sources configured")
-		}
 		return Result{ConfiguredSources: configuredSources, CheckedSources: 0}, errors.Join(errs...)
 	}
 	if len(errs) > 0 {
-		slog.Debug("VPN-only drift source failed; continuing with remaining source", "service", spec.ID, "checked_sources", checkedSources, "error", errors.Join(errs...))
+		slog.Debug("VPN-only drift source failed; continuing with remaining sources", "service", spec.ID, "checked_sources", checkedSources, "error", errors.Join(errs...))
 	}
 
 	var uncovered []string
@@ -394,6 +408,31 @@ func CheckService(ctx context.Context, spec vpnconfig.VPNOnlyServiceSpec, fetch 
 		}
 	}
 	return Result{ConfiguredSources: configuredSources, CheckedSources: checkedSources, Uncovered: uncovered}, nil
+}
+
+// parseCIDRList reads a provider's published plain-text list: one CIDR per
+// line, '#' comments and blank lines skipped, IPv6 lines skipped. A line that
+// is not a CIDR fails the whole list, and so does a list without one IPv4
+// prefix: a page that changed shape must not read as "nothing announced".
+func parseCIDRList(data []byte) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for i, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		p, err := netip.ParsePrefix(line)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %q is not a CIDR", i+1, line)
+		}
+		if p.Addr().Is4() {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no IPv4 CIDR in the list")
+	}
+	return out, nil
 }
 
 func arinEntityURL(org string) string {

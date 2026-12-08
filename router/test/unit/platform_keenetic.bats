@@ -620,3 +620,10 @@ EOF
     assert_failure
     refute_output
 }
+
+@test "platform_ntp_servers: prints nothing while RCI's NTP schema is unverified" {
+    load_platform
+    run platform_ntp_servers
+    assert_success
+    refute_output
+}

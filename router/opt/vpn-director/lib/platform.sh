@@ -49,7 +49,10 @@
 #                                          (a WAN coming up) and guard.sh's fuse at pref 0 is
 #                                          to refuse the protected clients after it; prints
 #                                          nothing
-#   platform_vpn_endpoints                 firmware VPN server hosts, one per line
+#   platform_vpn_endpoints                 firmware VPN server hosts (OpenVPN servers,
+#                                          WireGuard peers), one per line
+#   platform_ntp_servers                   the router's time servers (hosts or addresses),
+#                                          one per line; may print nothing
 #   platform_vpn_iface_patterns            iptables -o interface patterns for firmware VPN
 #                                          client tunnels, one per line
 #   platform_load_module <name>            load a kernel module

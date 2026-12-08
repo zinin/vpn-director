@@ -26,6 +26,7 @@ setup() {
     export GUARD_STATE_DIR="$BATS_TEST_TMPDIR/guards"
     export FWSNAP_DIR="$BATS_TEST_TMPDIR/fwsnap"
     export VPN_ONLY_STATE_FILE="$BATS_TEST_TMPDIR/vpn_only.state"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
     export TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/tun_stopped"
     export TUN_DIR_STARTED_FILE="$BATS_TEST_TMPDIR/tun_started"
     # And the firmware's shared hooks (Asuswrt-Merlin): `hooks` and the full
@@ -4588,4 +4589,132 @@ EOF
     assert_line $'20510:\tfrom all fwmark 0x200/0x200 lookup main'
     assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2001'
     refute_line --regexp '^16[0-9]{3}:'
+}
+
+@test "vpn-director: a full apply carves a WireGuard endpoint written as an address before its first VPN-only apply" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg '.vpn_only.services = ["cloudflare"]'
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/nvram" <<EOS
+#!/bin/bash
+[[ "\$*" == "get wgc1_ep_addr" ]] && { echo 162.159.195.4; exit 0; }
+exec "$TEST_ROOT/mocks/nvram" "\$@"
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bin/nvram"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+
+    run_cli apply
+    assert_success
+    refute_output --partial "applying VPN-only again"
+    run grep -Fx "162.159.195.4 vpn endpoint 162.159.195.4" "$VPN_ONLY_EXEMPT_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+    run ipset test VPD_VPN_ONLY 162.159.195.5
+    assert_success
+}
+
+@test "vpn-director: a full apply carves a WireGuard endpoint known by name once DNS answers, and applies vpn-only again only then" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg '.vpn_only.services = ["cloudflare"]'
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/nvram" <<EOS
+#!/bin/bash
+[[ "\$*" == "get wgc1_ep_addr" ]] && { echo warp.example.net; exit 0; }
+exec "$TEST_ROOT/mocks/nvram" "\$@"
+EOS
+    cat > "$BATS_TEST_TMPDIR/bin/nslookup" <<EOS
+#!/bin/bash
+if [[ "\$1" == "warp.example.net" ]]; then
+    printf 'Server: 8.8.8.8\nAddress: 8.8.8.8#53\n\nName: warp.example.net\nAddress: 162.159.195.4\n'
+    exit 0
+fi
+exec "$TEST_ROOT/mocks/nslookup" "\$@"
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bin/nvram" "$BATS_TEST_TMPDIR/bin/nslookup"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+
+    run_cli apply
+    assert_success
+    assert_output --partial "applying VPN-only again"
+    run grep -Fx "162.159.195.4 vpn endpoint warp.example.net" "$VPN_ONLY_EXEMPT_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+
+    # The next full apply finds the same plumbing: VPN-only runs once.
+    run_cli apply
+    assert_success
+    refute_output --partial "applying VPN-only again"
+}
+
+@test "vpn-director: a full apply writes the carve-out list while VPN-only is off, so apply vpn-only carves at once" {
+    use_stateful_iptables
+    use_stateful_ipset
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/nvram" <<EOS
+#!/bin/bash
+[[ "\$*" == "get wgc1_ep_addr" ]] && { echo 162.159.195.4; exit 0; }
+exec "$TEST_ROOT/mocks/nvram" "\$@"
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bin/nvram"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+
+    run_cli apply
+    assert_success
+    run grep -Fx "162.159.195.4 vpn endpoint 162.159.195.4" "$VPN_ONLY_EXEMPT_FILE"
+    assert_success
+
+    vpnonly_cfg '.vpn_only.services = ["cloudflare"]'
+    run_cli_nolock apply vpn-only
+    assert_success
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+    run ipset test VPD_VPN_ONLY 162.159.195.5
+    assert_success
+}
+
+@test "vpn-director: an escalated apply tunnel refreshes carve-outs before applying VPN-only" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg '.vpn_only.services = ["cloudflare"]'
+
+    # Initial full apply without the WireGuard endpoint configured yet.
+    run_cli apply
+    assert_success
+    run grep -Fx "162.159.195.4 vpn endpoint warp.example.net" "$VPN_ONLY_EXEMPT_FILE"
+    assert_failure
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_success
+
+    # Configure a hostname endpoint inside Cloudflare and blow the fuse so apply tunnel runs in full.
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/nvram" <<EOS
+#!/bin/bash
+[[ "\$*" == "get wgc1_ep_addr" ]] && { echo warp.example.net; exit 0; }
+exec "$TEST_ROOT/mocks/nvram" "\$@"
+EOS
+    cat > "$BATS_TEST_TMPDIR/bin/nslookup" <<EOS
+#!/bin/bash
+if [[ "\$1" == "warp.example.net" ]]; then
+    printf 'Server: 8.8.8.8\nAddress: 8.8.8.8#53\n\nName: warp.example.net\nAddress: 162.159.195.4\n'
+    exit 0
+fi
+exec "$TEST_ROOT/mocks/nslookup" "\$@"
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bin/nvram" "$BATS_TEST_TMPDIR/bin/nslookup"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    ip rule flush
+
+    run_cli apply tunnel
+    assert_success
+    assert_output --partial "this apply runs in full"
+    run grep -Fx "162.159.195.4 vpn endpoint warp.example.net" "$VPN_ONLY_EXEMPT_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+    run ipset test VPD_VPN_ONLY 162.159.195.5
+    assert_success
 }

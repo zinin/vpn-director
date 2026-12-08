@@ -367,7 +367,7 @@ EOF
 # VPN_ONLY_ROUTE_MAX validation and Layer 2 disabling / capping
 # ============================================================================
 
-@test "vpnonly_apply: invalid VPN_ONLY_ROUTE_MAX logs ERROR, falls back to 64, and enforces both layers" {
+@test "vpnonly_apply: invalid VPN_ONLY_ROUTE_MAX logs ERROR, falls back to 256, and enforces both layers" {
     setup_vpnonly_stateful
     disable_ipv6
     VPN_ONLY_CONFIG_PRESENT=1
@@ -380,6 +380,7 @@ EOF
         assert_success
         run grep -E "ERROR.*route_max" "$LOG_FILE"
         assert_success
+        assert_equal "$(_vpnonly_route_max "$bad" 2>/dev/null)" 256
         run iptables -t filter -S VPD_VPN_ONLY
         assert_success
         [ "$(ip -4 route show table main proto 199 | grep -c '^prohibit ')" -eq 3 ]
@@ -4433,4 +4434,628 @@ EOF
     }
     run vpnonly_routes_needs_repair
     assert_success
+}
+
+# ============================================================================
+# The shipped catalog
+# ============================================================================
+
+@test "vpnonly catalog: every service id and CIDR is valid" {
+    load_vpnonly_module --no-config
+
+    run _vpnonly_catalog_ids
+    assert_success
+    assert_output "$(printf '%s\n' anthropic telegram meta google cloudflare)"
+
+    local id total=0 n
+    : > "$LOG_FILE"
+    for id in anthropic telegram meta google cloudflare; do
+        n="$(_vpnonly_catalog_cidrs "$id" | wc -l)"
+        total=$((total + n))
+    done
+    assert_equal "$total" 171
+    assert_equal "$(jq '[.services[].cidrs[]] | length' "$VPN_ONLY_CATALOG_FILE")" 171
+    run grep -c "ignoring invalid IPv4 CIDR" "$LOG_FILE"
+    assert_output "0"
+}
+
+@test "vpnonly: the five catalog services forced fit the caps" {
+    load_vpnonly_module --no-config
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic telegram meta google cloudflare"
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_ROUTES="anthropic=ovpnc4 telegram=ovpnc4 meta=ovpnc4 google=ovpnc4 cloudflare=ovpnc4"
+
+    assert_equal "$VPN_ONLY_FORCED_MAX_PREFIXES" 256
+    run _vpnonly_route_max ""
+    assert_output "256"
+    assert_equal "$(vpnonly_forced_cidrs | wc -l)" 171
+}
+
+# ============================================================================
+# Carve-outs: the router's dedicated plumbing inside a service
+# ============================================================================
+
+# Helper: write VPN_ONLY_EXEMPT_FILE (one "<ipv4> <reason>" line per argument).
+write_exempt_file() {
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' "$@" > "$VPN_ONLY_EXEMPT_FILE"
+}
+
+# Helper: over ${lines[@]}, assert the pieces are sorted, hold none of the given addresses,
+# and together hold <want_total> addresses.
+assert_pieces_exclude() {
+    local want_total="$1" line u32 plen prev=-1 total=0 addr x
+    shift
+    for line in "${lines[@]}"; do
+        read -r u32 plen <<< "$(_vpnonly_cidr_parse "$line")"
+        (( u32 > prev )) || fail "pieces are not sorted at $line"
+        prev=$u32
+        for addr in "$@"; do
+            read -r x _ <<< "$(_vpnonly_cidr_parse "$addr")"
+            if _vpnonly_cidr_covers "$u32" "$plen" "$x" 32; then
+                fail "$line holds $addr"
+            fi
+        done
+        total=$(( total + (1 << (32 - plen)) ))
+    done
+    assert_equal "$total" "$want_total"
+}
+
+@test "_vpnonly_cidr_carve: one address in a /15 gives 17 sorted pieces" {
+    load_vpnonly_module --no-config
+    run _vpnonly_cidr_carve 162.158.0.0/15 162.159.195.4
+    assert_success
+    assert_equal "${#lines[@]}" 17
+    assert_equal "${lines[0]}" "162.158.0.0/16"
+    assert_line "162.159.195.5/32"
+    assert_pieces_exclude "$(( (1 << 17) - 1 ))" 162.159.195.4
+}
+
+@test "_vpnonly_cidr_carve: four addresses in one /19 give 17 sorted pieces" {
+    load_vpnonly_module --no-config
+    run _vpnonly_cidr_carve 216.239.32.0/19 216.239.35.0 216.239.35.4 216.239.35.8 216.239.35.12
+    assert_success
+    assert_equal "${#lines[@]}" 17
+    assert_pieces_exclude "$(( (1 << 13) - 4 ))" 216.239.35.0 216.239.35.4 216.239.35.8 216.239.35.12
+}
+
+@test "_vpnonly_cidr_carve: an address outside leaves the CIDR as is" {
+    load_vpnonly_module --no-config
+    run _vpnonly_cidr_carve 198.51.100.0/24 203.0.113.9
+    assert_success
+    assert_output "198.51.100.0/24"
+}
+
+@test "_vpnonly_cidr_carve: a /32 equal to the address leaves nothing" {
+    load_vpnonly_module --no-config
+    run _vpnonly_cidr_carve 203.0.113.9/32 203.0.113.9
+    assert_success
+    assert_output ""
+}
+
+@test "_vpnonly_service_cidrs carves exempt addresses and ignores malformed exempt lines" {
+    load_vpnonly_module --no-config
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4" "garbage line" \
+        "10.0.0.0/8 a CIDR is not an address" "2001:db8::1 an IPv6 address" "192.0.2.1 ntp outside every service"
+
+    run _vpnonly_service_cidrs cloudflare
+    assert_success
+    assert_equal "${#lines[@]}" 31
+    refute_line "162.158.0.0/15"
+    assert_line "162.158.0.0/16"
+    assert_line "104.16.0.0/13"
+
+    run _vpnonly_service_cidrs anthropic
+    assert_success
+    assert_output "$(_vpnonly_catalog_cidrs anthropic)"
+}
+
+@test "vpnonly_apply: block mode with an exempt address keeps it out of every layer" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+    run ipset test VPD_VPN_ONLY 162.159.195.5
+    assert_success
+    run ip -4 route show table main proto 199
+    refute_output --partial "162.158.0.0/15"
+    assert_output --partial "162.158.0.0/16"
+    assert_equal "$(ip -4 route show table main proto 199 | grep -c '^prohibit ')" 31
+    run grep '^PREFIXES=' "$VPN_ONLY_STATE_FILE"
+    refute_output --partial "162.158.0.0/15"
+    assert_output --partial "162.158.0.0/16"
+
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_apply: tunnel mode with an exempt address keeps it out of every layer" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES="cloudflare=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+
+    run ipset test VPD_VPN_ONLY_FORCED 162.159.195.4
+    assert_failure
+    run ipset test VPD_VPN_ONLY_FORCED 162.159.195.5
+    assert_success
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+    run iptables -t filter -S VPD_VPN_ONLY
+    refute_output --partial "162.158.0.0/15"
+    assert_output --partial "-d 162.158.0.0/16 -o tun11 -j RETURN"
+    run ip -4 route show table main proto 199
+    refute_output --partial "162.158.0.0/15"
+    run grep '^FORCED_CIDRS=' "$VPN_ONLY_STATE_FILE"
+    refute_output --partial "162.158.0.0/15"
+    assert_output --partial "162.158.0.0/16"
+    local forced
+    forced="$(_vpnonly_state_get FORCED_CIDRS)"
+    assert_equal "$(wc -w <<< "$forced")" 31
+
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+@test "vpnonly_apply: an exempt address outside every enabled service changes nothing" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES="anthropic=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+
+    run vpnonly_apply
+    assert_success
+    cp "$VPN_ONLY_STATE_FILE" "$BATS_TEST_TMPDIR/state.without"
+
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4"
+    run vpnonly_apply
+    assert_success
+    run diff "$BATS_TEST_TMPDIR/state.without" "$VPN_ONLY_STATE_FILE"
+    assert_success
+}
+
+# Helper: the plumbing a full apply finds, with resolve_ip answering from a table.
+stub_exempt_sources() {
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    platform_vpn_endpoints() { printf '%s\n' 162.159.195.4 vpn.example.net; }
+    platform_ntp_servers() { printf '%s\n' time.google.com; }
+    iftunnel_peer_endpoints() { printf '%s\n' "104.16.0.9 awg1"; }
+    resolve_ip() {
+        case "${*: -1}" in
+            vpn.example.net) printf '%s\n' 104.16.0.5 203.0.113.5 ;;
+            time.google.com)
+                [[ ${NTP_DOWN:-0} == 1 ]] && return 1
+                printf '%s\n' 216.239.35.0 216.239.35.4
+                ;;
+            *) return 1 ;;
+        esac
+    }
+}
+
+@test "vpnonly_exempt_refresh: writes the resolved plumbing with reasons, then reports no change" {
+    load_vpnonly_module --no-config
+    stub_exempt_sources
+
+    run vpnonly_exempt_refresh
+    assert_success
+    # Inside the catalog only (203.0.113.5 is in no service), sorted by address.
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output "$(printf '%s\n' \
+        '104.16.0.5 vpn endpoint vpn.example.net' \
+        '104.16.0.9 awg1 peer' \
+        '162.159.195.4 vpn endpoint 162.159.195.4' \
+        '216.239.35.0 ntp time.google.com' \
+        '216.239.35.4 ntp time.google.com')"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+}
+
+@test "vpnonly_exempt_refresh: a name that stops resolving keeps its previous addresses" {
+    load_vpnonly_module --no-config
+    stub_exempt_sources
+    run vpnonly_exempt_refresh
+    assert_success
+
+    NTP_DOWN=1 run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run grep -c ' ntp time.google.com$' "$VPN_ONLY_EXEMPT_FILE"
+    assert_output "2"
+}
+
+# ============================================================================
+# Xray servers inside a service: a warning, never a carve-out
+# ============================================================================
+
+@test "vpnonly_apply: an Xray server inside a forced service is warned about and recorded, not carved" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES="cloudflare=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="104.16.0.10 192.0.2.9"
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -c "WARN.*Xray server" "$LOG_FILE"
+    assert_output "1"
+    run grep -F "Xray server 104.16.0.10 is inside cloudflare: forced through ovpnc1, refused while that tunnel is down or unlisted" "$LOG_FILE"
+    assert_success
+    run grep -Fx "XRAY_INSIDE=104.16.0.10=cloudflare:ovpnc1" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 104.16.0.10
+    assert_success
+}
+
+@test "vpnonly_apply: an Xray server inside a block-only service is refused, and says so" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="104.16.0.10"
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -F "Xray server 104.16.0.10 is inside cloudflare: refused (block)" "$LOG_FILE"
+    assert_success
+    run grep -Fx "XRAY_INSIDE=104.16.0.10=cloudflare:refused" "$VPN_ONLY_STATE_FILE"
+    assert_success
+}
+
+@test "vpnonly_apply: no Xray server inside a service, no warning" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="192.0.2.9"
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -c "Xray server" "$LOG_FILE"
+    assert_output "0"
+    run grep -Fx "XRAY_INSIDE=" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(jq -c '.exempt' <<< "$output")" "[]"
+    assert_equal "$(jq -c '.xray_inside' <<< "$output")" "[]"
+}
+
+@test "vpnonly_status: lists the carve-outs and the Xray servers inside a service, text and JSON" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4" "192.0.2.1 ntp outside every service"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES="cloudflare=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="104.16.0.10"
+    run vpnonly_apply
+    assert_success
+
+    run vpnonly_status
+    assert_success
+    assert_output --partial "Exempt:   162.159.195.4 (vpn endpoint 162.159.195.4) from cloudflare"
+    refute_output --partial "192.0.2.1"
+    assert_output --partial "WARN: Xray server 104.16.0.10 is inside cloudflare: forced through ovpnc1, refused while that tunnel is down or unlisted"
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(jq -c '.exempt' <<< "$output")" \
+        '[{"address":"162.159.195.4","reason":"vpn endpoint 162.159.195.4","service":"cloudflare"}]'
+    assert_equal "$(jq -c '.xray_inside' <<< "$output")" \
+        '[{"address":"104.16.0.10","service":"cloudflare","path":"ovpnc1"}]'
+}
+
+@test "vpnonly_apply: an Xray server inside a service with an invalid forced tunnel warns and records path invalid" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES="cloudflare=main"
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="104.16.0.10"
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -F "Xray server 104.16.0.10 is inside cloudflare: refused (no valid forced tunnel)" "$LOG_FILE"
+    assert_success
+    run grep -Fx "XRAY_INSIDE=104.16.0.10=cloudflare:invalid" "$VPN_ONLY_STATE_FILE"
+    assert_success
+
+    run vpnonly_status
+    assert_success
+    assert_output --partial "WARN: Xray server 104.16.0.10 is inside cloudflare: refused (no valid forced tunnel)"
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(jq -c '.xray_inside' <<< "$output")" \
+        '[{"address":"104.16.0.10","service":"cloudflare","path":"invalid"}]'
+}
+
+# ============================================================================
+# Final review fixes: the carve-out list
+# ============================================================================
+
+@test "vpnonly_exempt_refresh: a resolver's order and addresses outside every service change nothing" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    platform_vpn_endpoints() { :; }
+    platform_ntp_servers() { printf '%s\n' time.google.com pool.example.org; }
+    iftunnel_peer_endpoints() { :; }
+    resolve_ip() {
+        case "${*: -1}" in
+            time.google.com)
+                if [[ ${FLIP:-0} == 1 ]]; then printf '%s\n' 216.239.35.4 216.239.35.0
+                else printf '%s\n' 216.239.35.0 216.239.35.4; fi ;;
+            pool.example.org)
+                if [[ ${FLIP:-0} == 1 ]]; then printf '192.0.2.77\n'; else printf '192.0.2.50\n'; fi ;;
+            *) return 1 ;;
+        esac
+    }
+    run vpnonly_exempt_refresh
+    assert_success
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output $'216.239.35.0 ntp time.google.com\n216.239.35.4 ntp time.google.com'
+
+    FLIP=1 run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+}
+
+@test "vpnonly_exempt_refresh --no-dns: carves addresses written as such and keeps the hosts' previous ones" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' '216.239.35.0 ntp time.google.com' > "$VPN_ONLY_EXEMPT_FILE"
+    platform_vpn_endpoints() { printf '%s\n' 162.159.195.4; }
+    platform_ntp_servers() { printf '%s\n' time.google.com; }
+    iftunnel_peer_endpoints() { :; }
+    resolve_ip() { echo "resolve_ip called for $*" >> "$BATS_TEST_TMPDIR/dns"; return 1; }
+
+    run vpnonly_exempt_refresh --no-dns
+    assert_success
+    [ ! -e "$BATS_TEST_TMPDIR/dns" ]
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output $'162.159.195.4 vpn endpoint 162.159.195.4\n216.239.35.0 ntp time.google.com'
+}
+
+@test "vpnonly_exempt_refresh: a source that cannot be listed keeps its carve-outs, an IPv6 endpoint is skipped quietly" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' '104.16.0.9 awg1 peer' '162.159.195.4 vpn endpoint 162.159.195.4' > "$VPN_ONLY_EXEMPT_FILE"
+    platform_vpn_endpoints() { printf '%s\n' '2001:db8::1'; return 1; }
+    platform_ntp_servers() { :; }
+    iftunnel_list() { printf '%s\n' awg1; }
+    iftunnel_peer_endpoints() { :; }
+    resolve_ip() { return 1; }
+    : > "$LOG_FILE"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output $'104.16.0.9 awg1 peer\n162.159.195.4 vpn endpoint 162.159.195.4'
+    run grep -c "2001:db8::1" "$LOG_FILE"
+    assert_output "0"
+}
+
+@test "_vpnonly_exempt_list: ignores a list it does not own" {
+    load_vpnonly_module --no-config
+    [[ -f /etc/hosts && ! -O /etc/hosts ]] || skip "needs a readable /etc/hosts owned by another user"
+    grep -qE '^127\.0\.0\.1[[:space:]]' /etc/hosts || skip "/etc/hosts holds no 127.0.0.1 line"
+    VPN_ONLY_EXEMPT_FILE=/etc/hosts run _vpnonly_exempt_list
+    assert_success
+    refute_output
+}
+
+@test "vpnonly_status: a carve-out without a reason keeps its service in place" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    write_exempt_file "162.159.195.4"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+    run vpnonly_apply
+    assert_success
+    run vpnonly_status
+    assert_output --partial "Exempt:   162.159.195.4 () from cloudflare"
+}
+
+@test "vpnonly_apply: a service whose every prefix is carved out says so, and the others stay enforced" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    local cat_file="$BATS_TEST_TMPDIR/catalog-carved.json"
+    printf '{"version":2,"services":[{"id":"svca","name":"A","cidrs":["203.0.113.9/32"]},{"id":"svcb","name":"B","cidrs":["198.51.100.0/24"]}]}\n' > "$cat_file"
+    VPN_ONLY_CATALOG_FILE="$cat_file"
+    write_exempt_file "203.0.113.9 vpn endpoint 203.0.113.9"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="svca svcb"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -F "VPN-only service 'svca': every prefix of it is carved out" "$LOG_FILE"
+    assert_success
+    run grep -Fx "SERVICES=svcb" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+# Scale: an Xray server check over a thousand subscription addresses, in a clean bash (bats' DEBUG
+# trap would multiply every command's cost). Checking every server against every prefix took over a
+# second; bucketed by first octet it checks a handful.
+@test "scale: _vpnonly_xray_inside over a thousand Xray servers stays fast" {
+    export LIB_DIR
+    run bash -c '
+        source "$LIB_DIR/common.sh" >/dev/null 2>&1
+        source "$LIB_DIR/vpnonly.sh" --source-only
+        VPN_ONLY_CONFIG_PRESENT=1 VPN_ONLY_ROUTES_PRESENT=1
+        VPN_ONLY_SERVICES="anthropic telegram meta google cloudflare"
+        VPN_ONLY_ROUTES="google=ovpnc1 cloudflare=ovpnc1"
+        _vpnonly_resolve_config --quiet || exit 3
+        s=""
+        for (( i = 0; i < 1000; i++ )); do s+="104.$(( 16 + i % 8 )).$(( i / 8 )).1 "; done
+        XRAY_SERVERS="$s"
+        best=999999
+        for r in 1 2; do
+            t0=$(date +%s%N); out="$(_vpnonly_xray_inside)"; t1=$(date +%s%N)
+            ms=$(( (t1 - t0) / 1000000 )); (( ms < best )) && best=$ms
+        done
+        echo "ms=$best n=$(wc -w <<< "$out")"
+    '
+    assert_success
+    assert_output --partial "n=1000"
+    local ms
+    ms="$(sed -n 's/^ms=\([0-9]*\) .*/\1/p' <<< "$output")"
+    [[ -n $ms ]] || fail "unexpected output: $output"
+    echo "# _vpnonly_xray_inside: ${ms} ms" >&3
+    (( ms < 600 )) || fail "_vpnonly_xray_inside took ${ms} ms over 1000 servers"
+}
+
+@test "vpnonly_status_json: handles XRAY_INSIDE past 128 KiB via stdin without E2BIG" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    local i xray_inside=""
+    for (( i = 0; i < 2500; i++ )); do
+        xray_inside+="104.16.$(( i / 250 )).$(( i % 250 + 1 ))=cloudflare:ovpnc1 "
+    done
+    xray_inside="${xray_inside% }"
+    _vpnonly_state_write "cloudflare" "" "" "" "104.16.0.0/13" 1 0 "" "" 256 "XRAY_TPROXY" "" "$xray_inside"
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(jq '.xray_inside | length' <<< "$output")" 2500
+}
+
+@test "vpnonly_exempt_refresh: drops stale peer carve-out when tool answered with no IPv4 peers, keeps when no tool answered" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' '104.16.0.9 awg1 peer' > "$VPN_ONLY_EXEMPT_FILE"
+    platform_vpn_endpoints() { :; }
+    platform_ntp_servers() { :; }
+    iftunnel_list() { printf '%s\n' awg1; }
+
+    # No tool answered: keep previous line.
+    iftunnel_peer_endpoints() { :; }
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output '104.16.0.9 awg1 peer'
+
+    # Tool answered with marker only (no IPv4 peers): drop stale line.
+    iftunnel_peer_endpoints() { printf '%s\n' '- awg1'; }
+    run vpnonly_exempt_refresh
+    assert_success
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    refute_output
+}
+
+@test "vpnonly_exempt_refresh: an unresolvable host logs no WARN when VPN-only is inactive" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_STATE_FILE="$BATS_TEST_TMPDIR/vpn_only.state"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    rm -f "$VPN_ONLY_STATE_FILE"
+    platform_vpn_endpoints() { :; }
+    platform_ntp_servers() { printf '%s\n' unresolvable.example.invalid; }
+    iftunnel_peer_endpoints() { :; }
+    resolve_ip() { return 1; }
+    : > "$LOG_FILE"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run grep -c "WARN" "$LOG_FILE"
+    assert_output "0"
+
+    printf 'SERVICES=cloudflare\n' > "$VPN_ONLY_STATE_FILE"
+    : > "$LOG_FILE"
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run grep -c "WARN.*cannot resolve unresolvable.example.invalid" "$LOG_FILE"
+    assert_output "1"
+}
+
+@test "vpnonly_exempt_refresh: returns 2 and refuses to write when the directory is a symlink" {
+    load_vpnonly_module --no-config
+    local real_dir="$BATS_TEST_TMPDIR/real_exempt"
+    mkdir -p "$real_dir"
+    ln -s "$real_dir" "$BATS_TEST_TMPDIR/sym_exempt"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/sym_exempt/vpn_only.exempt"
+    platform_vpn_endpoints() { printf '%s\n' 162.159.195.4; }
+    platform_ntp_servers() { :; }
+    iftunnel_peer_endpoints() { :; }
+    : > "$LOG_FILE"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 2
+    run grep -F "WARN" "$LOG_FILE"
+    assert_output --partial "refusing to write the carve-out list"
+    [ ! -e "$real_dir/vpn_only.exempt" ]
+}
+
+@test "vpnonly_exempt_refresh: returns 2 and keeps the previous file when mktemp fails" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' '216.239.35.0 ntp time.google.com' > "$VPN_ONLY_EXEMPT_FILE"
+    platform_vpn_endpoints() { printf '%s\n' 162.159.195.4; }
+    platform_ntp_servers() { :; }
+    iftunnel_peer_endpoints() { :; }
+    mktemp() { return 1; }
+    : > "$LOG_FILE"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 2
+    run grep -F "WARN" "$LOG_FILE"
+    assert_output --partial "failed to create a temp file"
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output '216.239.35.0 ntp time.google.com'
 }
