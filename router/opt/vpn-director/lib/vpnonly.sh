@@ -146,13 +146,14 @@ _vpnonly_state_get() {
 }
 
 # _vpnonly_state_write <services> <routes> <route_ifaces> <forced_cidrs> <prefixes> \
-#                      <l1_ok> <l2_active> <l2_cidrs> <last_err> [route_max] [xray_chain] [forced_filter]
+#                      <l1_ok> <l2_active> <l2_cidrs> <last_err> [route_max] [xray_chain] [forced_filter] \
+#                      [xray_inside]
 # Atomically writes VPN_ONLY_STATE_FILE (mktemp + chmod 644 + mv) inside an ensure_owned_dir-vetted
 # directory, refusing symlinks for both the directory and the state file itself.
 _vpnonly_state_write() {
     local services="$1" routes="$2" route_ifaces="$3" forced_cidrs="$4" prefixes="$5"
     local l1_ok="$6" l2_active="$7" l2_cidrs="$8" last_err="$9"
-    local route_max="${10:-}" xray_chain="${11:-}" forced_filter="${12:-}"
+    local route_max="${10:-}" xray_chain="${11:-}" forced_filter="${12:-}" xray_inside="${13:-}"
     local file="$VPN_ONLY_STATE_FILE" dir tmp
 
     dir="${file%/*}"
@@ -185,11 +186,13 @@ _vpnonly_state_write() {
     xray_chain="${xray_chain//$'\r'/ }"
     forced_filter="${forced_filter//$'\n'/ }"
     forced_filter="${forced_filter//$'\r'/ }"
+    xray_inside="${xray_inside//$'\n'/ }"
+    xray_inside="${xray_inside//$'\r'/ }"
 
     if ! {
-        printf 'SERVICES=%s\nROUTES=%s\nROUTE_IFACES=%s\nFORCED_CIDRS=%s\nFORCED_FILTER=%s\nPREFIXES=%s\nROUTE_MAX=%s\nXRAY_CHAIN=%s\nLAYER1_OK=%s\nLAYER2_ACTIVE=%s\nLAYER2_CIDRS=%s\nLAST_ERROR=%s\n' \
+        printf 'SERVICES=%s\nROUTES=%s\nROUTE_IFACES=%s\nFORCED_CIDRS=%s\nFORCED_FILTER=%s\nPREFIXES=%s\nROUTE_MAX=%s\nXRAY_CHAIN=%s\nLAYER1_OK=%s\nLAYER2_ACTIVE=%s\nLAYER2_CIDRS=%s\nLAST_ERROR=%s\nXRAY_INSIDE=%s\n' \
             "$services" "$routes" "$route_ifaces" "$forced_cidrs" "$forced_filter" "$prefixes" \
-            "$route_max" "$xray_chain" "$l1_ok" "$l2_active" "$l2_cidrs" "$last_err" > "$tmp" &&
+            "$route_max" "$xray_chain" "$l1_ok" "$l2_active" "$l2_cidrs" "$last_err" "$xray_inside" > "$tmp" &&
         chmod 644 "$tmp" &&
         mv -f "$tmp" "$file"
     } 2>/dev/null; then
@@ -413,6 +416,84 @@ _vpnonly_service_cidrs() {
     done <<< "$raw"
 
     (( found == 1 ))
+}
+
+# _vpnonly_xray_inside - one line of space-separated "<ip>=<svc>:<path>": each Xray server
+# (XRAY_SERVERS, addresses) inside an enabled service's effective prefixes, <path> the service's
+# forced tunnel, or "refused" for a block-only service. Needs _vpnonly_resolve_config's arrays.
+# Xray servers are never carved out (vpnonly_exempt_refresh says why); this is the warning instead.
+_vpnonly_xray_inside() {
+    local entry e_svc e_path e_cidr svc cidr ip out="" k x
+    local -a servers=() p_svc=() p_path=() p_base=() p_plen=()
+    [[ -n ${XRAY_SERVERS:-} ]] || return 0
+    read -ra servers <<< "$XRAY_SERVERS" || true
+
+    for entry in ${_VPNONLY_RES_FORCED_ENTRIES[@]+"${_VPNONLY_RES_FORCED_ENTRIES[@]}"}; do
+        read -r e_svc e_path e_cidr <<< "$entry"
+        _vpnonly_cidr_u32 "$e_cidr" || continue
+        p_svc+=("$e_svc")
+        p_path+=("$e_path")
+        p_base+=("$_VPNONLY_U32")
+        p_plen+=("$_VPNONLY_PLEN")
+    done
+    for svc in ${_VPNONLY_RES_BLOCK_ONLY[@]+"${_VPNONLY_RES_BLOCK_ONLY[@]}"}; do
+        while IFS= read -r cidr; do
+            [[ -n $cidr ]] || continue
+            _vpnonly_cidr_u32 "$cidr" || continue
+            p_svc+=("$svc")
+            p_path+=("refused")
+            p_base+=("$_VPNONLY_U32")
+            p_plen+=("$_VPNONLY_PLEN")
+        done <<< "$(_vpnonly_service_cidrs "$svc" 2>/dev/null || true)"
+    done
+
+    for ip in ${servers[@]+"${servers[@]}"}; do
+        [[ $ip != */* ]] || continue
+        _vpnonly_cidr_u32 "$ip" || continue
+        x=$_VPNONLY_U32
+        for (( k = 0; k < ${#p_svc[@]}; k++ )); do
+            if _vpnonly_cidr_covers "${p_base[k]}" "${p_plen[k]}" "$x" 32; then
+                out+="${out:+ }${ip}=${p_svc[k]}:${p_path[k]}"
+                break
+            fi
+        done
+    done
+    printf '%s\n' "$out"
+}
+
+# _vpnonly_exempt_in_services <services_str> - "<ip>\t<reason>\t<svc>" for each address of
+# VPN_ONLY_EXEMPT_FILE that a listed service's catalog prefixes hold, that is, each carve-out in
+# force. Config-independent: reads the catalog and the exempt file only.
+_vpnonly_exempt_in_services() {
+    local services_str="${1:-}" svc raw cidr ip reason k
+    local -a svcs=() ex_ip=() ex_reason=() ex_u32=()
+    [[ -n $services_str ]] || return 0
+    read -ra svcs <<< "$services_str" || true
+    while read -r ip reason; do
+        [[ -n ${ip:-} ]] || continue
+        _vpnonly_cidr_u32 "$ip" || continue
+        ex_ip+=("$ip")
+        ex_reason+=("${reason:-}")
+        ex_u32+=("$_VPNONLY_U32")
+    done <<< "$(_vpnonly_exempt_list)"
+    (( ${#ex_ip[@]} > 0 )) || return 0
+
+    local -a done_ip=()
+    for svc in ${svcs[@]+"${svcs[@]}"}; do
+        raw="$(_vpnonly_catalog_cidrs "$svc" 2>/dev/null)" || continue
+        while IFS= read -r cidr; do
+            [[ -n $cidr ]] || continue
+            _vpnonly_cidr_u32 "$cidr" || continue
+            for (( k = 0; k < ${#ex_ip[@]}; k++ )); do
+                [[ -z ${done_ip[k]:-} ]] || continue
+                if _vpnonly_cidr_covers "$_VPNONLY_U32" "$_VPNONLY_PLEN" "${ex_u32[k]}" 32; then
+                    printf '%s\t%s\t%s\n' "${ex_ip[k]}" "${ex_reason[k]}" "$svc"
+                    done_ip[k]=1
+                fi
+            done
+        done <<< "$raw"
+    done
+    return 0
 }
 
 # _vpnonly_tunnel_id_valid <tunnel> - returns 0 iff <tunnel> is a syntactically valid forced target
@@ -2787,6 +2868,23 @@ vpnonly_apply() {
     (( ${#_VPNONLY_RES_FORCED_CIDRS[@]} > 0 )) && forced_cidrs_str="${_VPNONLY_RES_FORCED_CIDRS[*]}"
     (( ${#forced_filter_arr[@]} > 0 )) && forced_filter_str="${forced_filter_arr[*]}"
 
+    # Xray servers inside a service stay inside it: warned about, never carved out.
+    local xray_inside_str="" xi xi_ip xi_svc xi_path
+    local -a xi_arr=()
+    xray_inside_str="$(_vpnonly_xray_inside 2>/dev/null || true)"
+    [[ -z $xray_inside_str ]] || read -ra xi_arr <<< "$xray_inside_str" || true
+    for xi in ${xi_arr[@]+"${xi_arr[@]}"}; do
+        xi_ip="${xi%%=*}"
+        xi_svc="${xi#*=}"
+        xi_path="${xi_svc#*:}"
+        xi_svc="${xi_svc%%:*}"
+        if [[ $xi_path == refused ]]; then
+            log -l WARN "Xray server $xi_ip is inside $xi_svc: refused (block)"
+        else
+            log -l WARN "Xray server $xi_ip is inside $xi_svc: the router reaches it through $xi_path"
+        fi
+    done
+
     _vpnonly_state_write \
         "${_VPNONLY_RES_SERVICES[*]}" \
         "$routes_str" \
@@ -2799,7 +2897,8 @@ vpnonly_apply() {
         "$last_err" \
         "$route_max" \
         "$xray_chain_val" \
-        "$forced_filter_str" || true
+        "$forced_filter_str" \
+        "$xray_inside_str" || true
 
     local -a l2_arr=()
     [[ -z $_VPNONLY_L2_CIDRS ]] || read -ra l2_arr <<< "$_VPNONLY_L2_CIDRS" || true
@@ -3451,6 +3550,16 @@ vpnonly_status_json() {
     services_json="$(_vpnonly_words_to_json_array "$services_str")"
     prefixes_json="$(_vpnonly_words_to_json_array "$prefixes_str")"
 
+    local exempt_json xray_inside_json xray_inside_raw=""
+    exempt_json="$(_vpnonly_exempt_in_services "$services_str" | jq -R -s -c '
+        split("\n") | map(select(length > 0) | split("\t") | {address: .[0], reason: .[1], service: .[2]})')" || exempt_json="[]"
+    if vpnonly_active; then
+        xray_inside_raw="$(_vpnonly_state_get XRAY_INSIDE || true)"
+    fi
+    xray_inside_json="$(printf '%s' "$xray_inside_raw" | jq -R -s -c '
+        split(" ") | map(select(length > 0) | split("=") as $a | ($a[1:] | join("=") | split(":")) as $b
+            | {address: $a[0], service: $b[0], path: ($b[1:] | join(":"))})')" || xray_inside_json="[]"
+
     jq -cn \
         --argjson active "$active_json" \
         --argjson stopped "$stopped_json" \
@@ -3462,7 +3571,9 @@ vpnonly_status_json() {
         --argjson layer2_routes "$l2_count" \
         --argjson ipv6_enabled "$ipv6_json" \
         --arg last_error "$last_error" \
-        '{active:$active,stopped:$stopped,services:$services,routes:$routes,prefixes:$prefixes,layer1_ok:$layer1_ok,layer2_active:$layer2_active,layer2_routes:$layer2_routes,ipv6_enabled:$ipv6_enabled,last_error:$last_error}'
+        --argjson exempt "${exempt_json:-[]}" \
+        --argjson xray_inside "${xray_inside_json:-[]}" \
+        '{active:$active,stopped:$stopped,services:$services,routes:$routes,prefixes:$prefixes,layer1_ok:$layer1_ok,layer2_active:$layer2_active,layer2_routes:$layer2_routes,ipv6_enabled:$ipv6_enabled,last_error:$last_error,exempt:$exempt,xray_inside:$xray_inside}'
 }
 
 # -------------------------------------------------------------------------------------------------
@@ -3598,6 +3709,27 @@ vpnonly_status() {
     else
         printf 'Prefixes: none\n'
     fi
+
+    local ex_ip ex_reason ex_svc xi xi_ip xi_svc xi_path
+    while IFS=$'\t' read -r ex_ip ex_reason ex_svc; do
+        [[ -n ${ex_ip:-} ]] || continue
+        printf 'Exempt:   %s (%s) from %s\n' "$ex_ip" "$ex_reason" "$ex_svc"
+    done <<< "$(_vpnonly_exempt_in_services "$services_str")"
+    local -a xi_arr=()
+    if vpnonly_active; then
+        read -ra xi_arr <<< "$(_vpnonly_state_get XRAY_INSIDE || true)" || true
+    fi
+    for xi in ${xi_arr[@]+"${xi_arr[@]}"}; do
+        xi_ip="${xi%%=*}"
+        xi_svc="${xi#*=}"
+        xi_path="${xi_svc#*:}"
+        xi_svc="${xi_svc%%:*}"
+        if [[ $xi_path == refused ]]; then
+            printf 'WARN: Xray server %s is inside %s: refused (block)\n' "$xi_ip" "$xi_svc"
+        else
+            printf 'WARN: Xray server %s is inside %s: the router reaches it through %s\n' "$xi_ip" "$xi_svc" "$xi_path"
+        fi
+    done
 
     local l1_label="broken" fwd_label="missing" out_label="missing"
     (( l1_ok == 1 )) && l1_label="ok"

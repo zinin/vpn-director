@@ -4685,3 +4685,103 @@ stub_exempt_sources() {
     run grep -c ' ntp time.google.com$' "$VPN_ONLY_EXEMPT_FILE"
     assert_output "2"
 }
+
+# ============================================================================
+# Xray servers inside a service: a warning, never a carve-out
+# ============================================================================
+
+@test "vpnonly_apply: an Xray server inside a forced service is warned about and recorded, not carved" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES="cloudflare=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="104.16.0.10 192.0.2.9"
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -c "WARN.*Xray server" "$LOG_FILE"
+    assert_output "1"
+    run grep -F "Xray server 104.16.0.10 is inside cloudflare: the router reaches it through ovpnc1" "$LOG_FILE"
+    assert_success
+    run grep -Fx "XRAY_INSIDE=104.16.0.10=cloudflare:ovpnc1" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY_FORCED 104.16.0.10
+    assert_success
+}
+
+@test "vpnonly_apply: an Xray server inside a block-only service is refused, and says so" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="104.16.0.10"
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -F "Xray server 104.16.0.10 is inside cloudflare: refused (block)" "$LOG_FILE"
+    assert_success
+    run grep -Fx "XRAY_INSIDE=104.16.0.10=cloudflare:refused" "$VPN_ONLY_STATE_FILE"
+    assert_success
+}
+
+@test "vpnonly_apply: no Xray server inside a service, no warning" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="anthropic"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="192.0.2.9"
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -c "Xray server" "$LOG_FILE"
+    assert_output "0"
+    run grep -Fx "XRAY_INSIDE=" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(jq -c '.exempt' <<< "$output")" "[]"
+    assert_equal "$(jq -c '.xray_inside' <<< "$output")" "[]"
+}
+
+@test "vpnonly_status: lists the carve-outs and the Xray servers inside a service, text and JSON" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    write_exempt_file "162.159.195.4 vpn endpoint 162.159.195.4" "192.0.2.1 ntp outside every service"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES="cloudflare=ovpnc1"
+    VPN_ONLY_ROUTE_MAX=""
+    XRAY_SERVERS="104.16.0.10"
+    run vpnonly_apply
+    assert_success
+
+    run vpnonly_status
+    assert_success
+    assert_output --partial "Exempt:   162.159.195.4 (vpn endpoint 162.159.195.4) from cloudflare"
+    refute_output --partial "192.0.2.1"
+    assert_output --partial "WARN: Xray server 104.16.0.10 is inside cloudflare: the router reaches it through ovpnc1"
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(jq -c '.exempt' <<< "$output")" \
+        '[{"address":"162.159.195.4","reason":"vpn endpoint 162.159.195.4","service":"cloudflare"}]'
+    assert_equal "$(jq -c '.xray_inside' <<< "$output")" \
+        '[{"address":"104.16.0.10","service":"cloudflare","path":"ovpnc1"}]'
+}
