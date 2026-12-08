@@ -4619,3 +4619,29 @@ EOS
     assert_success
     refute_output --partial "applying VPN-only again"
 }
+
+@test "vpn-director: a full apply writes the carve-out list while VPN-only is off, so apply vpn-only carves at once" {
+    use_stateful_iptables
+    use_stateful_ipset
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/nvram" <<EOS
+#!/bin/bash
+[[ "\$*" == "get wgc1_ep_addr" ]] && { echo 162.159.195.4; exit 0; }
+exec "$TEST_ROOT/mocks/nvram" "\$@"
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bin/nvram"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+
+    run_cli apply
+    assert_success
+    run grep -Fx "162.159.195.4 vpn endpoint 162.159.195.4" "$VPN_ONLY_EXEMPT_FILE"
+    assert_success
+
+    vpnonly_cfg '.vpn_only.services = ["cloudflare"]'
+    run_cli_nolock apply vpn-only
+    assert_success
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+    run ipset test VPD_VPN_ONLY 162.159.195.5
+    assert_success
+}

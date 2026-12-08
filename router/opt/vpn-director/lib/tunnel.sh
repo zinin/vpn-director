@@ -1352,7 +1352,13 @@ _tunnel_svcroute_sync() {
     done <<< "$entries"
 
     if (( cap_exceeded == 1 )); then
-        log -l ERROR "Tunnel Director: forced VPN-only route prefixes ($total_unique) exceed safety cap ($max_prefixes); omitted $((total_unique - max_prefixes)) excess prefix(es) from svcroute ip rules"
+        local capped_names="" ci
+        for (( ci = 0; ci < ${#svc_order[@]}; ci++ )); do
+            if (( svc_capped[ci] == 1 )); then
+                capped_names+="${capped_names:+, }${svc_order[ci]}"
+            fi
+        done
+        log -l ERROR "Tunnel Director: forced VPN-only route prefixes ($total_unique) exceed safety cap ($max_prefixes); omitted $((total_unique - max_prefixes)) excess prefix(es) of ${capped_names:-?} from svcroute ip rules (the router's carve-outs split prefixes too: status vpn-only lists them)"
     fi
 
     if [[ -z $rule_lines ]]; then

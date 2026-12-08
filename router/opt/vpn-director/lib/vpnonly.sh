@@ -367,7 +367,7 @@ _vpnonly_cidr_carve() {
 # file or a symlink prints nothing.
 _vpnonly_exempt_list() {
     local file="${VPN_ONLY_EXEMPT_FILE:-}" ip reason
-    [[ -n $file && -f $file && ! -L $file ]] || return 0
+    [[ -n $file && -f $file && ! -L $file && -O $file ]] || return 0
     while read -r ip reason || [[ -n ${ip:-} ]]; do
         [[ -n ${ip:-} && $ip != */* ]] || continue
         is_ipv4_net "$ip" || continue
@@ -447,11 +447,21 @@ _vpnonly_xray_inside() {
         done <<< "$(_vpnonly_service_cidrs "$svc" 2>/dev/null || true)"
     done
 
+    # Bucket the prefixes by first octet, so each of hundreds of servers checks only a handful.
+    local -A bucket=()
+    local o o_first o_last
+    for (( k = 0; k < ${#p_svc[@]}; k++ )); do
+        o_first=$(( p_base[k] >> 24 ))
+        o_last=$(( (p_base[k] + (1 << (32 - p_plen[k])) - 1) >> 24 ))
+        for (( o = o_first; o <= o_last; o++ )); do
+            bucket[$o]+=" $k"
+        done
+    done
     for ip in ${servers[@]+"${servers[@]}"}; do
         [[ $ip != */* ]] || continue
         _vpnonly_cidr_u32 "$ip" || continue
         x=$_VPNONLY_U32
-        for (( k = 0; k < ${#p_svc[@]}; k++ )); do
+        for k in ${bucket[$(( x >> 24 ))]:-}; do
             if _vpnonly_cidr_covers "${p_base[k]}" "${p_plen[k]}" "$x" 32; then
                 out+="${out:+ }${ip}=${p_svc[k]}:${p_path[k]}"
                 break
@@ -461,7 +471,7 @@ _vpnonly_xray_inside() {
     printf '%s\n' "$out"
 }
 
-# _vpnonly_exempt_in_services <services_str> - "<ip>\t<reason>\t<svc>" for each address of
+# _vpnonly_exempt_in_services <services_str> - "<ip>\x1f<reason>\x1f<svc>" for each address of
 # VPN_ONLY_EXEMPT_FILE that a listed service's catalog prefixes hold, that is, each carve-out in
 # force. Config-independent: reads the catalog and the exempt file only.
 _vpnonly_exempt_in_services() {
@@ -487,7 +497,7 @@ _vpnonly_exempt_in_services() {
             for (( k = 0; k < ${#ex_ip[@]}; k++ )); do
                 [[ -z ${done_ip[k]:-} ]] || continue
                 if _vpnonly_cidr_covers "$_VPNONLY_U32" "$_VPNONLY_PLEN" "${ex_u32[k]}" 32; then
-                    printf '%s\t%s\t%s\n' "${ex_ip[k]}" "${ex_reason[k]}" "$svc"
+                    printf '%s\x1f%s\x1f%s\n' "${ex_ip[k]}" "${ex_reason[k]}" "$svc"
                     done_ip[k]=1
                 fi
             done
@@ -705,7 +715,11 @@ _vpnonly_resolve_config() {
     for cid in ${catalog_ids[@]+"${catalog_ids[@]}"}; do
         [[ $enabled_set == *" $cid "* ]] || continue
         if ! svc_cidrs="$(_vpnonly_service_cidrs "$cid")"; then
-            (( quiet )) || log -l WARN "VPN-only service '$cid' has no valid IPv4 CIDRs in catalog; ignoring"
+            if _vpnonly_catalog_cidrs "$cid" >/dev/null 2>&1; then
+                (( quiet )) || log -l WARN "VPN-only service '$cid': every prefix of it is carved out for the router's own plumbing (vpn_only.exempt); nothing to enforce for it"
+            else
+                (( quiet )) || log -l WARN "VPN-only service '$cid' has no valid IPv4 CIDRs in catalog; ignoring"
+            fi
             continue
         fi
         _VPNONLY_RES_SERVICES+=("$cid")
@@ -2575,58 +2589,118 @@ vpnonly_forced_cidrs() {
 }
 
 # -------------------------------------------------------------------------------------------------
-# vpnonly_exempt_refresh - find the router's dedicated plumbing and write VPN_ONLY_EXEMPT_FILE
+# vpnonly_exempt_refresh [--no-dns] - find the router's dedicated plumbing and write VPN_ONLY_EXEMPT_FILE
 # -------------------------------------------------------------------------------------------------
 # Resolves to IPv4 the firmware VPN clients' servers (platform_vpn_endpoints), the time servers
-# (platform_ntp_servers) and the interface tunnels' peers (iftunnel_peer_endpoints), and writes them
-# atomically as "<ipv4> <reason>" lines, which _vpnonly_service_cidrs carves out of every service.
-# Only a full apply calls it: it may resolve names, which apply vpn-only, ensure-routes and status
-# never do. A name that does not resolve keeps the addresses the previous file held for it. Xray
-# servers are not plumbing here: they are many, change every few minutes, and often share a CDN
-# address with every site behind it (vpnonly_apply warns about them instead). Returns 0 when the
-# file changed, 1 when it is unchanged, 2 when it could not be written.
+# (platform_ntp_servers) and the interface tunnels' peers (iftunnel_peer_endpoints), keeps the
+# addresses some catalog service holds, and writes them atomically as "<ipv4> <reason>" lines sorted
+# by address, which _vpnonly_service_cidrs carves out of every service. Sorted and kept to the
+# catalog, the file changes only when the carve-outs do: a resolver's order or a pool server outside
+# every service changes nothing.
+#
+# A full apply and the daily update call it, whether VPN-only is on or not, so a service enabled
+# later by apply vpn-only finds the file. --no-dns, before their early VPN-only apply, resolves
+# nothing: addresses written as such count, and a host keeps the addresses the file held for it.
+# A host that does not resolve, and a source that cannot be listed (RCI silent, an interface tunnel
+# down), keep their previous addresses too. Xray servers are not plumbing here: they are many,
+# change every few minutes, and often share a CDN address with every site behind it (vpnonly_apply
+# warns about them instead). Returns 0 when the file changed, 1 when it is unchanged, 2 when it
+# could not be written.
 # -------------------------------------------------------------------------------------------------
 vpnonly_exempt_refresh() {
+    local no_dns=0
+    [[ ${1:-} == "--no-dns" ]] && no_dns=1
     local file="$VPN_ONLY_EXEMPT_FILE" dir tmp prev="" new="" entry addr reason resolved ip
-    local seen=" " prev_ip prev_reason
-    local -a sources=()
+    local prev_ip prev_reason line cidr k u32 keep_all=0 ifname
+    local -a sources=() carry=() cat_base=() cat_plen=() lines=()
+    local -A seen=() listed_if=()
 
-    if [[ -f $file && ! -L $file ]]; then
+    if [[ -f $file && ! -L $file && -O $file ]]; then
         prev="$(cat "$file" 2>/dev/null || true)"
     fi
 
+    # Sources; one that cannot be listed carries the previous lines of its reasons over.
+    local vpn_out ntp_out peer_out rc
+    rc=0; vpn_out="$(platform_vpn_endpoints 2>/dev/null)" || rc=$?
+    if (( rc != 0 )); then
+        carry+=("vpn endpoint ")
+    fi
     while IFS= read -r addr; do
         if [[ -n $addr ]]; then
             sources+=("$addr"$'\t'"vpn endpoint $addr")
         fi
-    done <<< "$(platform_vpn_endpoints 2>/dev/null || true)"
+    done <<< "$vpn_out"
+    rc=0; ntp_out="$(platform_ntp_servers 2>/dev/null)" || rc=$?
+    if (( rc != 0 )); then
+        carry+=("ntp ")
+    fi
     while IFS= read -r addr; do
         if [[ -n $addr ]]; then
             sources+=("$addr"$'\t'"ntp $addr")
         fi
-    done <<< "$(platform_ntp_servers 2>/dev/null || true)"
+    done <<< "$ntp_out"
     if declare -F iftunnel_peer_endpoints >/dev/null 2>&1; then
-        while read -r addr reason; do
-            if [[ -n ${addr:-} ]]; then
-                sources+=("$addr"$'\t'"${reason:-?} peer")
-            fi
-        done <<< "$(iftunnel_peer_endpoints 2>/dev/null || true)"
+        peer_out="$(iftunnel_peer_endpoints 2>/dev/null || true)"
+        while read -r addr ifname; do
+            [[ -n ${addr:-} && -n ${ifname:-} ]] || continue
+            sources+=("$addr"$'\t'"$ifname peer")
+            listed_if[$ifname]=1
+        done <<< "$peer_out"
+        if declare -F iftunnel_list >/dev/null 2>&1; then
+            while IFS= read -r ifname; do
+                [[ -n $ifname && -z ${listed_if[$ifname]:-} ]] || continue
+                carry+=("$ifname peer")
+            done <<< "$(iftunnel_list 2>/dev/null || true)"
+        fi
     fi
+
+    # The catalog's prefixes: only addresses inside one of them are kept.
+    if _vpnonly_catalog_valid; then
+        while IFS= read -r cidr; do
+            [[ -n $cidr ]] || continue
+            _vpnonly_cidr_u32 "$cidr" || continue
+            cat_base+=("$_VPNONLY_U32")
+            cat_plen+=("$_VPNONLY_PLEN")
+        done <<< "$(jq -r '.services[]?.cidrs[]?' "$VPN_ONLY_CATALOG_FILE" 2>/dev/null || true)"
+    fi
+    (( ${#cat_base[@]} > 0 )) || keep_all=1
+
+    _vpnonly_exempt_keep() {
+        local _ip="$1" _reason="$2" _k
+        [[ -n $_ip && $_ip != */* ]] || return 0
+        is_ipv4_net "$_ip" || return 0
+        [[ -z ${seen[$_ip]:-} ]] || return 0
+        _vpnonly_cidr_u32 "$_ip" || return 0
+        if (( keep_all == 0 )); then
+            for (( _k = 0; _k < ${#cat_base[@]}; _k++ )); do
+                if _vpnonly_cidr_covers "${cat_base[_k]}" "${cat_plen[_k]}" "$_VPNONLY_U32" 32; then
+                    break
+                fi
+            done
+            (( _k < ${#cat_base[@]} )) || return 0
+        fi
+        seen[$_ip]=1
+        lines+=("$_VPNONLY_U32 $_ip $_reason")
+    }
 
     for entry in ${sources[@]+"${sources[@]}"}; do
         addr="${entry%%$'\t'*}"
         reason="${entry#*$'\t'}"
         resolved=""
-        if [[ $addr != */* ]] && is_ipv4_net "$addr"; then
+        if [[ $addr == *:* ]]; then
+            continue    # an IPv6 endpoint: nothing of IPv4 to carve
+        elif [[ $addr != */* ]] && is_ipv4_net "$addr"; then
             resolved="$addr"
-        else
+        elif (( no_dns == 0 )); then
             resolved="$(resolve_ip -a -q "$addr" 2>/dev/null)" || resolved=""
-            if [[ -z $resolved ]]; then
-                while read -r prev_ip prev_reason; do
-                    if [[ -n ${prev_ip:-} && ${prev_reason:-} == "$reason" ]]; then
-                        resolved+="$prev_ip"$'\n'
-                    fi
-                done <<< "$prev"
+        fi
+        if [[ -z $resolved ]]; then
+            while read -r prev_ip prev_reason; do
+                if [[ -n ${prev_ip:-} && ${prev_reason:-} == "$reason" ]]; then
+                    resolved+="$prev_ip"$'\n'
+                fi
+            done <<< "$prev"
+            if (( no_dns == 0 )); then
                 if [[ -n $resolved ]]; then
                     log -l WARN "VPN-only: cannot resolve $addr; its carve-out keeps the addresses it had"
                 else
@@ -2635,13 +2709,28 @@ vpnonly_exempt_refresh() {
             fi
         fi
         while IFS= read -r ip; do
-            [[ -n $ip && $ip != */* ]] || continue
-            is_ipv4_net "$ip" || continue
-            [[ $seen != *" $ip "* ]] || continue
-            seen+="$ip "
-            new+="$ip $reason"$'\n'
+            _vpnonly_exempt_keep "$ip" "$reason"
         done <<< "$resolved"
     done
+    # The sources that could not be listed keep what they had.
+    for entry in ${carry[@]+"${carry[@]}"}; do
+        while read -r prev_ip prev_reason; do
+            [[ -n ${prev_ip:-} ]] || continue
+            case "$entry" in
+                *" ") [[ ${prev_reason:-} == "$entry"* ]] || continue ;;
+                *) [[ ${prev_reason:-} == "$entry" ]] || continue ;;
+            esac
+            _vpnonly_exempt_keep "$prev_ip" "$prev_reason"
+        done <<< "$prev"
+    done
+    unset -f _vpnonly_exempt_keep
+
+    if (( ${#lines[@]} > 0 )); then
+        new="$(printf '%s\n' "${lines[@]}" | sort -n -k1,1 | while read -r u32 ip line; do
+            printf '%s %s\n' "$ip" "$line"
+        done)"
+        new+=$'\n'
+    fi
 
     if [[ ${new%$'\n'} == "$prev" ]]; then
         return 1
@@ -3594,7 +3683,7 @@ vpnonly_status_json() {
 
     local exempt_json xray_inside_json xray_inside_raw=""
     exempt_json="$(_vpnonly_exempt_in_services "$services_str" | jq -R -s -c '
-        split("\n") | map(select(length > 0) | split("\t") | {address: .[0], reason: .[1], service: .[2]})')" || exempt_json="[]"
+        split("\n") | map(select(length > 0) | split("\u001f") | {address: .[0], reason: .[1], service: .[2]})')" || exempt_json="[]"
     if vpnonly_active; then
         xray_inside_raw="$(_vpnonly_state_get XRAY_INSIDE || true)"
     fi
@@ -3753,7 +3842,7 @@ vpnonly_status() {
     fi
 
     local ex_ip ex_reason ex_svc xi xi_ip xi_svc xi_path
-    while IFS=$'\t' read -r ex_ip ex_reason ex_svc; do
+    while IFS=$'\x1f' read -r ex_ip ex_reason ex_svc; do
         [[ -n ${ex_ip:-} ]] || continue
         printf 'Exempt:   %s (%s) from %s\n' "$ex_ip" "$ex_reason" "$ex_svc"
     done <<< "$(_vpnonly_exempt_in_services "$services_str")"

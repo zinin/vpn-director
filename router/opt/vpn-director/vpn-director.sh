@@ -401,15 +401,25 @@ _ensure_xray_forced_bypass_rule() {
 # _refresh_vpnonly_exempt - after the boot wait of a full apply or update: find the router's own
 # plumbing inside the VPN-only services - its VPN clients' servers, its time servers - which every
 # layer carves out (vpnonly_exempt_refresh; finding it may take DNS, ready only after the wait).
-# When it changed, the early VPN-only apply runs again with it.
+# It runs whether VPN-only is on or not, so a service enabled later by apply vpn-only (the Web UI,
+# the bot) finds the file. When the carve-outs changed while VPN-only is on, the early VPN-only
+# apply runs again with them.
 _refresh_vpnonly_exempt() {
-    vpnonly_active || return 0
     local rc=0
     vpnonly_exempt_refresh || rc=$?
-    if [[ $rc -eq 0 ]]; then
+    if [[ $rc -eq 0 ]] && vpnonly_active; then
         log "VPN-only: the router's plumbing inside the services changed; applying VPN-only again"
         _apply_vpnonly_soft
     fi
+    return 0
+}
+
+# _refresh_vpnonly_exempt_early - before the early VPN-only apply of a full apply or update, which
+# comes ahead of the boot wait: the plumbing written as addresses (a WireGuard endpoint) is carved
+# out at once, while a host keeps what the file held for it until _refresh_vpnonly_exempt resolves
+# it. No DNS.
+_refresh_vpnonly_exempt_early() {
+    vpnonly_exempt_refresh --no-dns || true
     return 0
 }
 
@@ -840,6 +850,7 @@ cmd_apply() {
                   "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
             # Static catalog (zero network calls): enforce direct-WAN block ahead of boot wait
             # and ahead of country ipset downloads/checks.
+            _refresh_vpnonly_exempt_early
             _apply_vpnonly_soft
             vpnonly_applied=1
             ;;
@@ -1188,6 +1199,7 @@ cmd_update() {
 
     # Static catalog (zero network calls): enforce direct-WAN block ahead of boot wait and
     # ahead of country list downloads / IPSET_MISSING abort.
+    _refresh_vpnonly_exempt_early
     _apply_vpnonly_soft
 
     # Wait for network if system just booted (before any downloads)

@@ -4364,6 +4364,7 @@ tun11_and_tun12_addressed() {
     assert_equal "$TUNNEL_SVCROUTE_OK" 0
     [ ! -f "$TUN_DIR_HASH" ]
     grep -q "ERROR.*exceed.*cap" "$LOG_FILE"
+    grep -q "ERROR.*excess prefix(es) of svc2 from" "$LOG_FILE"
 
     # Exactly 256 prefixes x 2 rules = 512 ip rules; overlapping 198.51.0.0/24 routes only to svc1 (table 2000);
     # 257th prefix (203.0.115.0/24) emits 0 ip rules.

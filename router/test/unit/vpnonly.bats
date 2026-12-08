@@ -4785,3 +4785,148 @@ stub_exempt_sources() {
     assert_equal "$(jq -c '.xray_inside' <<< "$output")" \
         '[{"address":"104.16.0.10","service":"cloudflare","path":"ovpnc1"}]'
 }
+
+# ============================================================================
+# Final review fixes: the carve-out list
+# ============================================================================
+
+@test "vpnonly_exempt_refresh: a resolver's order and addresses outside every service change nothing" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    platform_vpn_endpoints() { :; }
+    platform_ntp_servers() { printf '%s\n' time.google.com pool.example.org; }
+    iftunnel_peer_endpoints() { :; }
+    resolve_ip() {
+        case "${*: -1}" in
+            time.google.com)
+                if [[ ${FLIP:-0} == 1 ]]; then printf '%s\n' 216.239.35.4 216.239.35.0
+                else printf '%s\n' 216.239.35.0 216.239.35.4; fi ;;
+            pool.example.org)
+                if [[ ${FLIP:-0} == 1 ]]; then printf '192.0.2.77\n'; else printf '192.0.2.50\n'; fi ;;
+            *) return 1 ;;
+        esac
+    }
+    run vpnonly_exempt_refresh
+    assert_success
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output $'216.239.35.0 ntp time.google.com\n216.239.35.4 ntp time.google.com'
+
+    FLIP=1 run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+}
+
+@test "vpnonly_exempt_refresh --no-dns: carves addresses written as such and keeps the hosts' previous ones" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' '216.239.35.0 ntp time.google.com' > "$VPN_ONLY_EXEMPT_FILE"
+    platform_vpn_endpoints() { printf '%s\n' 162.159.195.4; }
+    platform_ntp_servers() { printf '%s\n' time.google.com; }
+    iftunnel_peer_endpoints() { :; }
+    resolve_ip() { echo "resolve_ip called for $*" >> "$BATS_TEST_TMPDIR/dns"; return 1; }
+
+    run vpnonly_exempt_refresh --no-dns
+    assert_success
+    [ ! -e "$BATS_TEST_TMPDIR/dns" ]
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output $'162.159.195.4 vpn endpoint 162.159.195.4\n216.239.35.0 ntp time.google.com'
+}
+
+@test "vpnonly_exempt_refresh: a source that cannot be listed keeps its carve-outs, an IPv6 endpoint is skipped quietly" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' '104.16.0.9 awg1 peer' '162.159.195.4 vpn endpoint 162.159.195.4' > "$VPN_ONLY_EXEMPT_FILE"
+    platform_vpn_endpoints() { printf '%s\n' '2001:db8::1'; return 1; }
+    platform_ntp_servers() { :; }
+    iftunnel_list() { printf '%s\n' awg1; }
+    iftunnel_peer_endpoints() { :; }
+    resolve_ip() { return 1; }
+    : > "$LOG_FILE"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output $'104.16.0.9 awg1 peer\n162.159.195.4 vpn endpoint 162.159.195.4'
+    run grep -c "2001:db8::1" "$LOG_FILE"
+    assert_output "0"
+}
+
+@test "_vpnonly_exempt_list: ignores a list it does not own" {
+    load_vpnonly_module --no-config
+    [[ -f /etc/hosts && ! -O /etc/hosts ]] || skip "needs a readable /etc/hosts owned by another user"
+    grep -qE '^127\.0\.0\.1[[:space:]]' /etc/hosts || skip "/etc/hosts holds no 127.0.0.1 line"
+    VPN_ONLY_EXEMPT_FILE=/etc/hosts run _vpnonly_exempt_list
+    assert_success
+    refute_output
+}
+
+@test "vpnonly_status: a carve-out without a reason keeps its service in place" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    write_exempt_file "162.159.195.4"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="cloudflare"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+    run vpnonly_apply
+    assert_success
+    run vpnonly_status
+    assert_output --partial "Exempt:   162.159.195.4 () from cloudflare"
+}
+
+@test "vpnonly_apply: a service whose every prefix is carved out says so, and the others stay enforced" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    local cat_file="$BATS_TEST_TMPDIR/catalog-carved.json"
+    printf '{"version":2,"services":[{"id":"svca","name":"A","cidrs":["203.0.113.9/32"]},{"id":"svcb","name":"B","cidrs":["198.51.100.0/24"]}]}\n' > "$cat_file"
+    VPN_ONLY_CATALOG_FILE="$cat_file"
+    write_exempt_file "203.0.113.9 vpn endpoint 203.0.113.9"
+    VPN_ONLY_CONFIG_PRESENT=1
+    VPN_ONLY_ROUTES_PRESENT=1
+    VPN_ONLY_SERVICES="svca svcb"
+    VPN_ONLY_ROUTES=""
+    VPN_ONLY_ROUTE_MAX=""
+    : > "$LOG_FILE"
+
+    run vpnonly_apply
+    assert_success
+    run grep -F "VPN-only service 'svca': every prefix of it is carved out" "$LOG_FILE"
+    assert_success
+    run grep -Fx "SERVICES=svcb" "$VPN_ONLY_STATE_FILE"
+    assert_success
+    run vpnonly_needs_repair
+    assert_failure
+}
+
+# Scale: an Xray server check over a thousand subscription addresses, in a clean bash (bats' DEBUG
+# trap would multiply every command's cost). Checking every server against every prefix took over a
+# second; bucketed by first octet it checks a handful.
+@test "scale: _vpnonly_xray_inside over a thousand Xray servers stays fast" {
+    export LIB_DIR
+    run bash -c '
+        source "$LIB_DIR/common.sh" >/dev/null 2>&1
+        source "$LIB_DIR/vpnonly.sh" --source-only
+        VPN_ONLY_CONFIG_PRESENT=1 VPN_ONLY_ROUTES_PRESENT=1
+        VPN_ONLY_SERVICES="anthropic telegram meta google cloudflare"
+        VPN_ONLY_ROUTES="google=ovpnc1 cloudflare=ovpnc1"
+        _vpnonly_resolve_config --quiet || exit 3
+        s=""
+        for (( i = 0; i < 1000; i++ )); do s+="104.$(( 16 + i % 8 )).$(( i / 8 )).1 "; done
+        XRAY_SERVERS="$s"
+        best=999999
+        for r in 1 2; do
+            t0=$(date +%s%N); out="$(_vpnonly_xray_inside)"; t1=$(date +%s%N)
+            ms=$(( (t1 - t0) / 1000000 )); (( ms < best )) && best=$ms
+        done
+        echo "ms=$best n=$(wc -w <<< "$out")"
+    '
+    assert_success
+    assert_output --partial "n=1000"
+    local ms
+    ms="$(sed -n 's/^ms=\([0-9]*\) .*/\1/p' <<< "$output")"
+    [[ -n $ms ]] || fail "unexpected output: $output"
+    echo "# _vpnonly_xray_inside: ${ms} ms" >&3
+    (( ms < 600 )) || fail "_vpnonly_xray_inside took ${ms} ms over 1000 servers"
+}

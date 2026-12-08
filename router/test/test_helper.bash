@@ -43,10 +43,11 @@ setup() {
     # guard.sh records where its rules went in, under /tmp/vpn-director/guards
     # unless told otherwise: each test keeps a record of its own. So do
     # fwsnap.sh (snapshot under /tmp/vpn-director/fwsnap) and vpnonly.sh
-    # (state file under /tmp/vpn-director/vpn_only.state).
+    # (state file and carve-out list under /tmp/vpn-director).
     export GUARD_STATE_DIR="$BATS_TEST_TMPDIR/guards"
     export FWSNAP_DIR="$BATS_TEST_TMPDIR/fwsnap"
     export VPN_ONLY_STATE_FILE="$BATS_TEST_TMPDIR/vpn_only.state"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
 
     # platform_hooks_install (Asuswrt-Merlin) writes the firmware's shared
     # hooks under /jffs/scripts unless told otherwise, and the line it puts in
