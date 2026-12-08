@@ -4381,6 +4381,35 @@ tun11_and_tun12_addressed() {
     assert_output $'svc1 ovpnc1 2000\nsvc2 ovpnc2 -'
 }
 
+@test "tunnel_apply: 256-prefix cap ERROR names the costliest carve-outs when exempt addresses split prefixes" {
+    load_tunnel_with_vpnonly '{}' 'svc1 svc2' 'svc1=ovpnc1 svc2=ovpnc2'
+    use_stateful_iptables
+    tun11_and_tun12_addressed
+    nvram() {
+        case "$*" in
+            "get vpn_client1_rgw"|"get vpn_client2_rgw") printf '2\n' ;;
+            *) command nvram "$@" ;;
+        esac
+    }
+
+    local cat_file="$BATS_TEST_TMPDIR/catalog-cap-exempt.json"
+    local c1="" c2="" i
+    for (( i = 0; i < 254; i++ )); do
+        c1+="${c1:+,}\"198.51.${i}.0/24\""
+    done
+    c2="\"198.51.0.0/24\",\"198.51.1.0/24\",\"203.0.113.0/24\",\"203.0.114.0/24\",\"203.0.115.0/24\""
+    printf '{"version":1,"services":[{"id":"svc1","name":"S1","cidrs":[%s]},{"id":"svc2","name":"S2","cidrs":[%s]}]}\n' \
+        "$c1" "$c2" > "$cat_file"
+    export VPN_ONLY_CATALOG_FILE="$cat_file"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' "198.51.7.9 wgc1 endpoint" > "$VPN_ONLY_EXEMPT_FILE"
+
+    : > "$LOG_FILE"
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 0
+    grep -qF "the carve-outs that cost the most: 198.51.7.9 (wgc1 endpoint, +7) (status vpn-only lists every carve-out)" "$LOG_FILE"
+}
+
 @test "tunnel_apply: pref_base shift by +1, +2, -2, -1 moves svcroute cleanly and cleans old prefs" {
     load_tunnel_with_vpnonly '{"wgc1":{"clients":["192.168.1.5"]}}' 'anthropic' 'anthropic=ovpnc1'
     use_stateful_iptables

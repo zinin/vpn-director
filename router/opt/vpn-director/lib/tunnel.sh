@@ -1352,13 +1352,58 @@ _tunnel_svcroute_sync() {
     done <<< "$entries"
 
     if (( cap_exceeded == 1 )); then
-        local capped_names="" ci
+        local capped_names="" ci costliest=""
         for (( ci = 0; ci < ${#svc_order[@]}; ci++ )); do
             if (( svc_capped[ci] == 1 )); then
                 capped_names+="${capped_names:+, }${svc_order[ci]}"
             fi
         done
-        log -l ERROR "Tunnel Director: forced VPN-only route prefixes ($total_unique) exceed safety cap ($max_prefixes); omitted $((total_unique - max_prefixes)) excess prefix(es) of ${capped_names:-?} from svcroute ip rules (the router's carve-outs split prefixes too: status vpn-only lists them)"
+        if declare -F _vpnonly_exempt_in_services _vpnonly_catalog_cidrs _vpnonly_cidr_u32 _vpnonly_cidr_covers >/dev/null 2>&1; then
+            local ex_ip ex_reason ex_svc ex_u32 cat_cidr ex_cost pick best_k best_c k
+            local -a ex_costs=() ex_labels=() ex_used=()
+            local -A svc_cat_cidrs=()
+            while IFS=$'\x1f' read -r ex_ip ex_reason ex_svc; do
+                [[ -n ${ex_ip:-} && -n ${ex_svc:-} ]] || continue
+                _vpnonly_cidr_u32 "$ex_ip" || continue
+                ex_u32="$_VPNONLY_U32"
+                if [[ -z ${svc_cat_cidrs[$ex_svc]+x} ]]; then
+                    svc_cat_cidrs[$ex_svc]="$(_vpnonly_catalog_cidrs "$ex_svc" 2>/dev/null || true)"
+                fi
+                ex_cost=0
+                while IFS= read -r cat_cidr; do
+                    [[ -n $cat_cidr ]] || continue
+                    _vpnonly_cidr_u32 "$cat_cidr" || continue
+                    if _vpnonly_cidr_covers "$_VPNONLY_U32" "$_VPNONLY_PLEN" "$ex_u32" 32; then
+                        ex_cost=$((31 - _VPNONLY_PLEN))
+                        break
+                    fi
+                done <<< "${svc_cat_cidrs[$ex_svc]}"
+                if (( ex_cost > 0 )); then
+                    ex_costs+=("$ex_cost")
+                    ex_labels+=("${ex_ip} (${ex_reason}, +${ex_cost})")
+                    ex_used+=(0)
+                fi
+            done <<< "$(_vpnonly_exempt_in_services "${svc_order[*]}" 2>/dev/null || true)"
+            for (( pick = 0; pick < 3 && pick < ${#ex_costs[@]}; pick++ )); do
+                best_k=-1
+                best_c=-1
+                for (( k = 0; k < ${#ex_costs[@]}; k++ )); do
+                    (( ex_used[k] == 0 )) || continue
+                    if (( ex_costs[k] > best_c )); then
+                        best_c=${ex_costs[k]}
+                        best_k=$k
+                    fi
+                done
+                (( best_k >= 0 )) || break
+                ex_used[best_k]=1
+                costliest+="${costliest:+, }${ex_labels[best_k]}"
+            done
+        fi
+        local cap_tail=" (the router's carve-outs split prefixes too: status vpn-only lists them)"
+        if [[ -n $costliest ]]; then
+            cap_tail="; the carve-outs that cost the most: $costliest (status vpn-only lists every carve-out)"
+        fi
+        log -l ERROR "Tunnel Director: forced VPN-only route prefixes ($total_unique) exceed safety cap ($max_prefixes); omitted $((total_unique - max_prefixes)) excess prefix(es) of ${capped_names:-?} from svcroute ip rules${cap_tail}"
     fi
 
     if [[ -z $rule_lines ]]; then
