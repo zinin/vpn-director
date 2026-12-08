@@ -62,8 +62,8 @@ func TestHandleGetVPNOnly_HealthyEnabled(t *testing.T) {
 	if resp.LastError != "" {
 		t.Errorf("last_error = %q, want empty", resp.LastError)
 	}
-	if len(resp.Services) != 1 {
-		t.Fatalf("len(services) = %d, want 1", len(resp.Services))
+	if want := len(vpnconfig.KnownVPNOnlyServices()); len(resp.Services) != want {
+		t.Fatalf("len(services) = %d, want %d (one per catalog service)", len(resp.Services), want)
 	}
 	svc := resp.Services[0]
 	if svc.ID != "anthropic" || svc.Name != "Anthropic" || svc.ASN != "AS399358" {
@@ -129,8 +129,8 @@ func TestHandleGetVPNOnly_DegradedWithIPv6(t *testing.T) {
 	if resp.LastError != "iptables filter chain VPD_VPN_ONLY missing" {
 		t.Errorf("last_error = %q, want preserved error", resp.LastError)
 	}
-	if len(resp.Services) != 1 {
-		t.Fatalf("len(services) = %d, want 1", len(resp.Services))
+	if want := len(vpnconfig.KnownVPNOnlyServices()); len(resp.Services) != want {
+		t.Fatalf("len(services) = %d, want %d (one per catalog service)", len(resp.Services), want)
 	}
 	if !resp.Services[0].Configured {
 		t.Errorf("configured = false, want true")
@@ -170,8 +170,8 @@ func TestHandleGetVPNOnly_ServiceNotInRuntimeServicesIsNotActive(t *testing.T) {
 	if !resp.RuntimeKnown {
 		t.Errorf("runtime_known = false, want true")
 	}
-	if len(resp.Services) != 1 {
-		t.Fatalf("len(services) = %d, want 1", len(resp.Services))
+	if want := len(vpnconfig.KnownVPNOnlyServices()); len(resp.Services) != want {
+		t.Fatalf("len(services) = %d, want %d (one per catalog service)", len(resp.Services), want)
 	}
 	if !resp.Services[0].Configured {
 		t.Errorf("configured = false, want true")
@@ -216,8 +216,8 @@ func TestHandleGetVPNOnly_RuntimeStatusErrorNeverFakesActive(t *testing.T) {
 	if resp.Layer1OK || resp.Layer2Active || resp.Layer2Routes != 0 || resp.IPv6Enabled {
 		t.Errorf("runtime fields must be zeroed when runtime_known is false: %+v", resp)
 	}
-	if len(resp.Services) != 1 {
-		t.Fatalf("len(services) = %d, want 1", len(resp.Services))
+	if want := len(vpnconfig.KnownVPNOnlyServices()); len(resp.Services) != want {
+		t.Fatalf("len(services) = %d, want %d (one per catalog service)", len(resp.Services), want)
 	}
 	if !resp.Services[0].Configured {
 		t.Errorf("configured = false, want true")
@@ -626,12 +626,18 @@ func assertVPNOnlyServiceWireKeys(t *testing.T, body []byte) {
 		t.Fatalf("decode raw response: %v", err)
 	}
 	rawServices, ok := raw["services"].([]interface{})
-	if !ok || len(rawServices) != 1 {
-		t.Fatalf("raw services = %T (%v), want 1-element array", raw["services"], raw["services"])
+	if !ok || len(rawServices) != len(vpnconfig.KnownVPNOnlyServices()) {
+		t.Fatalf("raw services = %T (%d entries), want one entry per catalog service", raw["services"], len(rawServices))
 	}
-	rawSvc, ok := rawServices[0].(map[string]interface{})
-	if !ok {
-		t.Fatalf("raw services[0] = %T, want object", rawServices[0])
+	var rawSvc map[string]interface{}
+	for _, entry := range rawServices {
+		if obj, isObj := entry.(map[string]interface{}); isObj && obj["id"] == "anthropic" {
+			rawSvc = obj
+			break
+		}
+	}
+	if rawSvc == nil {
+		t.Fatalf("raw services hold no anthropic object")
 	}
 	for _, key := range []string{
 		"mode", "tunnel", "runtime_mode", "runtime_tunnel",
@@ -849,8 +855,8 @@ func TestHandleGetVPNOnly_ModesAndStates(t *testing.T) {
 			if resp.Stopped != tc.wantStopped {
 				t.Errorf("stopped = %v, want %v", resp.Stopped, tc.wantStopped)
 			}
-			if len(resp.Services) != 1 {
-				t.Fatalf("len(services) = %d, want 1", len(resp.Services))
+			if want := len(vpnconfig.KnownVPNOnlyServices()); len(resp.Services) != want {
+				t.Fatalf("len(services) = %d, want %d (one per catalog service)", len(resp.Services), want)
 			}
 			svc := resp.Services[0]
 			if svc.Mode != tc.wantMode || svc.Tunnel != tc.wantTunnel ||

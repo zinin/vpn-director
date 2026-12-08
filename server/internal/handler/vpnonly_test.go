@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/zinin/vpn-director/server/internal/service"
@@ -2564,5 +2565,85 @@ func TestVPNOnlyHandler_TunnelDirectorInterfacesAvailableWithoutPlatform(t *test
 	}
 	if vpn.applyVPNOnlyCalls != 1 {
 		t.Errorf("applyVPNOnlyCalls = %d, want 1", vpn.applyVPNOnlyCalls)
+	}
+}
+
+func TestVPNOnlyHandler_OverviewFitsWithFiveServices(t *testing.T) {
+	specs := vpnconfig.KnownVPNOnlyServices()
+	if len(specs) != 5 {
+		t.Fatalf("catalog holds %d services, want 5", len(specs))
+	}
+	tunnel := "ovpnc4"
+	var services, prefixes []string
+	routes := map[string]string{}
+	runtimeRoutes := map[string]vpnconfig.VPNOnlyRouteRuntimeStatus{}
+	for _, spec := range specs {
+		services = append(services, spec.ID)
+		prefixes = append(prefixes, spec.CIDRs...)
+		routes[spec.ID] = tunnel
+		runtimeRoutes[spec.ID] = vpnconfig.VPNOnlyRouteRuntimeStatus{
+			Tunnel:          tunnel,
+			ConfirmedTunnel: vpnconfig.ConfirmedTunnelPtr(tunnel),
+			Iface:           "tun14",
+			State:           "active",
+			RulesOK:         true,
+			RouteOK:         true,
+			BypassOK:        true,
+		}
+	}
+	sender := &vpnOnlyTestSender{}
+	cfg := &vpnOnlyTestConfig{
+		vpnConfig: &vpnconfig.VPNDirectorConfig{
+			VPNOnly: &vpnconfig.VPNOnlyConfig{Services: services, Routes: routes},
+		},
+	}
+	vpn := &vpnOnlyTestDirector{
+		platform: vpnconfig.PlatformInfo{
+			Platform: "merlin",
+			Tunnels: []vpnconfig.PlatformTunnel{
+				{ID: "ovpnc2", Iface: "tun12", Type: "openvpn", Connected: true},
+				{ID: "ovpnc3", Iface: "tun13", Type: "openvpn", Connected: true},
+				{ID: "ovpnc4", Iface: "tun14", Type: "openvpn", Connected: true},
+				{ID: "ovpnc5", Iface: "tun15", Type: "openvpn", Connected: true},
+				{ID: "wgc1", Iface: "wgc1", Type: "wireguard", Connected: false},
+			},
+		},
+		status: vpnconfig.VPNOnlyRuntimeStatus{
+			Active:       true,
+			Services:     services,
+			Routes:       runtimeRoutes,
+			Prefixes:     prefixes,
+			Layer1OK:     true,
+			Layer2Active: true,
+			Layer2Routes: len(prefixes),
+		},
+	}
+	h := NewVPNOnlyHandler(&Deps{Sender: sender, Config: cfg, VPN: vpn})
+
+	h.HandleVPNOnly(vpnOnlyCommandMsg(900, "/vpnonly"))
+	if len(sender.kbTexts) != 1 {
+		t.Fatalf("expected one overview message, got %d", len(sender.kbTexts))
+	}
+	text := sender.kbTexts[0]
+	assertValidMarkdownV2(t, text)
+	if n := utf8.RuneCountInString(text); n >= 4096 {
+		t.Errorf("overview is %d characters, want under 4096", n)
+	}
+	for _, spec := range specs {
+		if !strings.Contains(text, spec.Name) {
+			t.Errorf("overview misses %s:\n%s", spec.Name, text)
+		}
+	}
+	markups := []tgbotapi.InlineKeyboardMarkup{sender.kbMarkups[0]}
+	for _, spec := range specs {
+		_, kb := h.buildServiceMenu(cfg.vpnConfig, spec, "")
+		markups = append(markups, kb)
+	}
+	for _, kb := range markups {
+		for _, data := range collectCallbackData(kb) {
+			if len(data) > 64 {
+				t.Errorf("callback_data %q is %d bytes, want at most 64", data, len(data))
+			}
+		}
 	}
 }

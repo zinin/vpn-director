@@ -290,7 +290,7 @@ func refusePrivatePeer(conn net.Conn, err error) (net.Conn, error) {
 	return conn, nil
 }
 
-// CheckService queries ARIN RDAP (spec.ARINOrg) and RIPEstat (spec.ASN) via
+// CheckService queries ARIN RDAP (arinOrg) and RIPEstat (spec.ASN) via
 // fetch and returns any valid public IPv4 prefixes not covered by spec.CIDRs.
 // Returns an error when CheckedSources == 0 so callers preserve prior drift state.
 func CheckService(ctx context.Context, spec vpnconfig.VPNOnlyServiceSpec, fetch FetchFunc) (Result, error) {
@@ -302,6 +302,14 @@ func CheckService(ctx context.Context, spec vpnconfig.VPNOnlyServiceSpec, fetch 
 		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Addr().Is4() {
 			staticPrefixes = append(staticPrefixes, p.Masked())
 		}
+	}
+
+	var arinOrg, asn string
+	if len(spec.Drift.ARINOrgs) > 0 {
+		arinOrg = spec.Drift.ARINOrgs[0]
+	}
+	if len(spec.Drift.RIPEStatASNs) > 0 {
+		asn = spec.Drift.RIPEStatASNs[0]
 	}
 
 	configuredSources := 0
@@ -321,23 +329,23 @@ func CheckService(ctx context.Context, spec vpnconfig.VPNOnlyServiceSpec, fetch 
 		}
 	}
 
-	if spec.ARINOrg != "" {
+	if arinOrg != "" {
 		configuredSources++
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
 		srcCtx, cancel := context.WithTimeout(ctx, sourceBudget)
-		body, err := fetch(srcCtx, arinEntityURL(spec.ARINOrg))
+		body, err := fetch(srcCtx, arinEntityURL(arinOrg))
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
 			}
-			errs = append(errs, fmt.Errorf("arin (%s): %w", spec.ARINOrg, err))
+			errs = append(errs, fmt.Errorf("arin (%s): %w", arinOrg, err))
 		} else {
 			prefixes, parseErr := parseARINEntity(body)
 			if parseErr != nil {
-				errs = append(errs, fmt.Errorf("arin (%s): %w", spec.ARINOrg, parseErr))
+				errs = append(errs, fmt.Errorf("arin (%s): %w", arinOrg, parseErr))
 			} else {
 				checkedSources++
 				collect(prefixes)
@@ -345,23 +353,23 @@ func CheckService(ctx context.Context, spec vpnconfig.VPNOnlyServiceSpec, fetch 
 		}
 	}
 
-	if spec.ASN != "" {
+	if asn != "" {
 		configuredSources++
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
 		srcCtx, cancel := context.WithTimeout(ctx, sourceBudget)
-		body, err := fetch(srcCtx, ripeStatPrefixesURL(spec.ASN))
+		body, err := fetch(srcCtx, ripeStatPrefixesURL(asn))
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
 			}
-			errs = append(errs, fmt.Errorf("ripestat (%s): %w", spec.ASN, err))
+			errs = append(errs, fmt.Errorf("ripestat (%s): %w", asn, err))
 		} else {
 			prefixes, parseErr := parseRIPEStatPrefixes(body)
 			if parseErr != nil {
-				errs = append(errs, fmt.Errorf("ripestat (%s): %w", spec.ASN, parseErr))
+				errs = append(errs, fmt.Errorf("ripestat (%s): %w", asn, parseErr))
 			} else {
 				checkedSources++
 				collect(prefixes)

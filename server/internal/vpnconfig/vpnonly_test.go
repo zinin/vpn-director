@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -66,8 +67,8 @@ func TestKnownVPNOnlyServices_ParityWithRouterCatalog(t *testing.T) {
 	if err := dec.Decode(&catalog); err != nil {
 		t.Fatalf("unmarshal router catalog: %v", err)
 	}
-	if catalog.Version != 1 {
-		t.Fatalf("catalog version = %d, want 1", catalog.Version)
+	if catalog.Version != 2 {
+		t.Fatalf("catalog version = %d, want 2", catalog.Version)
 	}
 
 	got := KnownVPNOnlyServices()
@@ -79,6 +80,78 @@ func TestKnownVPNOnlyServices_ParityWithRouterCatalog(t *testing.T) {
 	}
 	if err := validateCatalogPrefixes(got); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestKnownVPNOnlyServices_Catalog(t *testing.T) {
+	services := KnownVPNOnlyServices()
+	wantIDs := []string{"anthropic", "telegram", "meta", "google", "cloudflare"}
+	wantCounts := map[string]int{"anthropic": 3, "telegram": 8, "meta": 79, "google": 66, "cloudflare": 15}
+	var gotIDs []string
+	asnRe := regexp.MustCompile(`^AS[0-9]+$`)
+	total := 0
+	for _, svc := range services {
+		gotIDs = append(gotIDs, svc.ID)
+		if got := len(svc.CIDRs); got != wantCounts[svc.ID] {
+			t.Errorf("%s: %d CIDRs, want %d", svc.ID, got, wantCounts[svc.ID])
+		}
+		total += len(svc.CIDRs)
+		if !asnRe.MatchString(svc.ASN) {
+			t.Errorf("%s: ASN %q does not match AS<digits>", svc.ID, svc.ASN)
+		}
+		for _, asn := range svc.Drift.RIPEStatASNs {
+			if !asnRe.MatchString(asn) {
+				t.Errorf("%s: drift ASN %q does not match AS<digits>", svc.ID, asn)
+			}
+		}
+		for _, u := range svc.Drift.ListURLs {
+			if !strings.HasPrefix(u, "https://") {
+				t.Errorf("%s: drift list URL %q is not https", svc.ID, u)
+			}
+		}
+		for _, raw := range svc.Drift.Ignore {
+			ign, err := netip.ParsePrefix(raw)
+			if err != nil {
+				t.Errorf("%s: drift ignore %q: %v", svc.ID, raw, err)
+				continue
+			}
+			for _, c := range svc.CIDRs {
+				if p := netip.MustParsePrefix(c); p.Overlaps(ign) {
+					t.Errorf("%s: drift ignore %s overlaps catalog CIDR %s", svc.ID, raw, c)
+				}
+			}
+		}
+	}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("catalog IDs = %v, want %v", gotIDs, wantIDs)
+	}
+	if total != 171 {
+		t.Errorf("catalog holds %d CIDRs, want 171", total)
+	}
+
+	byID := func(id string) VPNOnlyServiceSpec {
+		spec, ok := FindVPNOnlyService(id)
+		if !ok {
+			t.Fatalf("FindVPNOnlyService(%q) = false", id)
+		}
+		return spec
+	}
+	if got := byID("google").Drift.Ignore; !reflect.DeepEqual(got, []string{"8.8.4.0/24", "8.8.8.0/24"}) {
+		t.Errorf("google drift ignore = %v", got)
+	}
+	if got := byID("anthropic").Drift; !reflect.DeepEqual(got, VPNOnlyDriftSources{RIPEStatASNs: []string{"AS399358"}, ARINOrgs: []string{"AP-2440"}}) {
+		t.Errorf("anthropic drift = %+v", got)
+	}
+	if got := byID("cloudflare").Drift.ListURLs; !reflect.DeepEqual(got, []string{"https://www.cloudflare.com/ips-v4"}) {
+		t.Errorf("cloudflare drift list URLs = %v", got)
+	}
+	for _, c := range byID("google").CIDRs {
+		p := netip.MustParsePrefix(c)
+		for _, dns := range []string{"8.8.8.8", "8.8.4.4"} {
+			if p.Contains(netip.MustParseAddr(dns)) {
+				t.Errorf("google CIDR %s covers Google Public DNS %s", c, dns)
+			}
+		}
 	}
 }
 
@@ -143,6 +216,18 @@ func TestKnownVPNOnlyServices_DefensiveCopy(t *testing.T) {
 		t.Errorf("catalog CIDRs mutated: got %q, want %q", second[0].CIDRs[0], origCIDR)
 	}
 
+	google, ok := FindVPNOnlyService("google")
+	if !ok || len(google.Drift.Ignore) == 0 || len(google.Drift.RIPEStatASNs) == 0 {
+		t.Fatalf("FindVPNOnlyService(google) = %+v, %v; want drift sources", google, ok)
+	}
+	origIgnore, origASN := google.Drift.Ignore[0], google.Drift.RIPEStatASNs[0]
+	google.Drift.Ignore[0] = "0.0.0.0/0"
+	google.Drift.RIPEStatASNs[0] = "AS0"
+	googleAgain, _ := FindVPNOnlyService("google")
+	if googleAgain.Drift.Ignore[0] != origIgnore || googleAgain.Drift.RIPEStatASNs[0] != origASN {
+		t.Errorf("FindVPNOnlyService leaked mutable drift sources: got %+v", googleAgain.Drift)
+	}
+
 	found, ok := FindVPNOnlyService(origID)
 	if !ok {
 		t.Fatalf("FindVPNOnlyService(%q) = false", origID)
@@ -163,7 +248,8 @@ func TestFindAndIsKnownVPNOnlyService(t *testing.T) {
 		t.Error("expected Anthropic (case-insensitive) to be known")
 	}
 	spec, ok := FindVPNOnlyService("Anthropic")
-	if !ok || spec.ID != "anthropic" || spec.ASN != "AS399358" || spec.ARINOrg != "AP-2440" {
+	if !ok || spec.ID != "anthropic" || spec.ASN != "AS399358" ||
+		!reflect.DeepEqual(spec.Drift, VPNOnlyDriftSources{RIPEStatASNs: []string{"AS399358"}, ARINOrgs: []string{"AP-2440"}}) {
 		t.Errorf("FindVPNOnlyService(Anthropic) = %+v, %v", spec, ok)
 	}
 

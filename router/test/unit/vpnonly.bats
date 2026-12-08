@@ -4434,3 +4434,26 @@ EOF
     run vpnonly_routes_needs_repair
     assert_success
 }
+
+# ============================================================================
+# The shipped catalog
+# ============================================================================
+
+@test "vpnonly catalog: every service id and CIDR is valid" {
+    load_vpnonly_module --no-config
+
+    run _vpnonly_catalog_ids
+    assert_success
+    assert_output "$(printf '%s\n' anthropic telegram meta google cloudflare)"
+
+    local id total=0 n
+    : > "$LOG_FILE"
+    for id in anthropic telegram meta google cloudflare; do
+        n="$(_vpnonly_catalog_cidrs "$id" | wc -l)"
+        total=$((total + n))
+    done
+    assert_equal "$total" 171
+    assert_equal "$(jq '[.services[].cidrs[]] | length' "$VPN_ONLY_CATALOG_FILE")" 171
+    run grep -c "ignoring invalid IPv4 CIDR" "$LOG_FILE"
+    assert_output "0"
+}
