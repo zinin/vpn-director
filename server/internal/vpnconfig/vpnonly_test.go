@@ -14,6 +14,20 @@ import (
 	"testing"
 )
 
+// catalogBogons are the private, shared, loopback, link-local, multicast and reserved ranges no
+// catalog prefix may touch (the drift checker drops the same ranges from what upstream announces).
+var catalogBogons = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
 func validateCatalogPrefixes(services []VPNOnlyServiceSpec) error {
 	type seenPrefix struct {
 		serviceID string
@@ -38,6 +52,11 @@ func validateCatalogPrefixes(services []VPNOnlyServiceSpec) error {
 			}
 			if pfx != pfx.Masked() || pfx.String() != rawCIDR {
 				return fmt.Errorf("service %q CIDR %q is not canonical (masked=%s)", svc.ID, rawCIDR, pfx.Masked())
+			}
+			for _, b := range catalogBogons {
+				if b.Overlaps(pfx) {
+					return fmt.Errorf("service %q CIDR %q overlaps bogon %s", svc.ID, rawCIDR, b)
+				}
 			}
 			for _, prev := range seen {
 				if prev.prefix.Overlaps(pfx) {
@@ -168,8 +187,8 @@ func TestValidateCatalogPrefixes(t *testing.T) {
 
 	t.Run("rejects overlapping cross-service prefixes", func(t *testing.T) {
 		svcs := []VPNOnlyServiceSpec{
-			{ID: "svc_a", CIDRs: []string{"10.0.0.0/8"}},
-			{ID: "svc_b", CIDRs: []string{"10.1.0.0/16"}},
+			{ID: "svc_a", CIDRs: []string{"203.0.0.0/8"}},
+			{ID: "svc_b", CIDRs: []string{"203.0.113.0/24"}},
 		}
 		err := validateCatalogPrefixes(svcs)
 		if err == nil || !strings.Contains(err.Error(), "overlapping") {
@@ -184,6 +203,16 @@ func TestValidateCatalogPrefixes(t *testing.T) {
 		err := validateCatalogPrefixes(svcs)
 		if err == nil || !strings.Contains(err.Error(), "overlapping") {
 			t.Fatalf("expected overlap error, got %v", err)
+		}
+	})
+
+	t.Run("rejects bogon prefixes", func(t *testing.T) {
+		for _, bad := range []string{"10.0.0.0/24", "192.168.1.0/24", "100.64.0.0/16", "127.0.0.0/8", "224.0.0.0/8"} {
+			svcs := []VPNOnlyServiceSpec{{ID: "svc_bogon", CIDRs: []string{bad}}}
+			err := validateCatalogPrefixes(svcs)
+			if err == nil || !strings.Contains(err.Error(), "bogon") {
+				t.Errorf("validateCatalogPrefixes(%q) = %v, want a bogon error", bad, err)
+			}
 		}
 	})
 
