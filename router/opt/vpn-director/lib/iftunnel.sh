@@ -156,6 +156,32 @@ iftunnel_list() {
     printf '%s\n' "${valid[@]}"
 }
 
+# iftunnel_peer_endpoints - "<ipv4> <iface>" for each IPv4 endpoint of each kept interface's
+# WireGuard or AmneziaWG peers (`wg show <iface> endpoints`, else `awg show <iface> endpoints`).
+# Nothing, and rc 0, where neither tool answers or a peer has no IPv4 endpoint.
+iftunnel_peer_endpoints() {
+    local ifname tool out _key ep ip
+    while IFS= read -r ifname; do
+        [[ -n $ifname ]] || continue
+        out=""
+        for tool in wg awg; do
+            command -v "$tool" >/dev/null 2>&1 || continue
+            if out="$("$tool" show "$ifname" endpoints 2>/dev/null)" && [[ -n $out ]]; then
+                break
+            fi
+            out=""
+        done
+        [[ -n $out ]] || continue
+        while read -r _key ep; do
+            ip="${ep%:*}"
+            [[ -n $ip && $ip != */* ]] || continue
+            is_ipv4_net "$ip" || continue
+            printf '%s %s\n' "$ip" "$ifname"
+        done <<< "$out"
+    done <<< "$(iftunnel_list)"
+    return 0
+}
+
 # iftunnel_is <id> - is <id> a kept interface name?
 iftunnel_is() {
     [[ -n ${1:-} ]] || return 1

@@ -321,6 +321,13 @@ platform_vpn_endpoints() {
         else empty end' 2>/dev/null
 }
 
+# The router's time servers: nothing yet. RCI's NTP schema was never checked
+# on hardware, and a guess could carve the wrong addresses out of a VPN-only
+# service; a time server inside one follows the service's route meanwhile.
+platform_ntp_servers() {
+    return 0
+}
+
 # iptables -o interface patterns for firmware VPN client tunnels: OpenVPN
 # clients (ovpn_brN) and WireGuard clients (nwgN). Pure static patterns so
 # callers succeed even when NDM's RCI does not answer.

@@ -4637,3 +4637,51 @@ assert_pieces_exclude() {
     run diff "$BATS_TEST_TMPDIR/state.without" "$VPN_ONLY_STATE_FILE"
     assert_success
 }
+
+# Helper: the plumbing a full apply finds, with resolve_ip answering from a table.
+stub_exempt_sources() {
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    platform_vpn_endpoints() { printf '%s\n' 162.159.195.4 vpn.example.net; }
+    platform_ntp_servers() { printf '%s\n' time.google.com; }
+    iftunnel_peer_endpoints() { printf '%s\n' "198.51.100.20 awg1"; }
+    resolve_ip() {
+        case "${*: -1}" in
+            vpn.example.net) printf '203.0.113.5\n' ;;
+            time.google.com)
+                [[ ${NTP_DOWN:-0} == 1 ]] && return 1
+                printf '%s\n' 216.239.35.0 216.239.35.4
+                ;;
+            *) return 1 ;;
+        esac
+    }
+}
+
+@test "vpnonly_exempt_refresh: writes the resolved plumbing with reasons, then reports no change" {
+    load_vpnonly_module --no-config
+    stub_exempt_sources
+
+    run vpnonly_exempt_refresh
+    assert_success
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output "$(printf '%s\n' \
+        '162.159.195.4 vpn endpoint 162.159.195.4' \
+        '203.0.113.5 vpn endpoint vpn.example.net' \
+        '216.239.35.0 ntp time.google.com' \
+        '216.239.35.4 ntp time.google.com' \
+        '198.51.100.20 awg1 peer')"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+}
+
+@test "vpnonly_exempt_refresh: a name that stops resolving keeps its previous addresses" {
+    load_vpnonly_module --no-config
+    stub_exempt_sources
+    run vpnonly_exempt_refresh
+    assert_success
+
+    NTP_DOWN=1 run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run grep -c ' ntp time.google.com$' "$VPN_ONLY_EXEMPT_FILE"
+    assert_output "2"
+}

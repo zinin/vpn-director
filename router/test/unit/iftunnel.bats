@@ -780,3 +780,31 @@ platform_calls() {
     assert_failure
     refute_output
 }
+
+# ============================================================================
+# The peers' endpoints (the VPN-only carve-out)
+# ============================================================================
+
+@test "iftunnel_peer_endpoints: the IPv4 endpoints of each kept interface's peers" {
+    load_iftunnel "awg1 wg0"
+    awg() {
+        [[ $* == "show awg1 endpoints" ]] || return 1
+        printf 'key1=\t198.51.100.20:51820\nkey2=\t(none)\nkey3=\t[2001:db8::1]:51820\n'
+    }
+    wg() {
+        [[ $* == "show wg0 endpoints" ]] || return 1
+        printf 'key4=\t203.0.113.30:443\n'
+    }
+    run iftunnel_peer_endpoints
+    assert_success
+    assert_output $'198.51.100.20 awg1\n203.0.113.30 wg0'
+}
+
+@test "iftunnel_peer_endpoints: nothing, and success, when no tool answers" {
+    load_iftunnel "awg1"
+    wg() { return 1; }
+    awg() { return 1; }
+    run iftunnel_peer_endpoints
+    assert_success
+    refute_output
+}

@@ -362,10 +362,28 @@ platform_rule_fuse() {
     return 0
 }
 
+# Hosts the firmware's own tunnels talk to: each OpenVPN client's server, then each WireGuard
+# client's endpoint, configured or not running (TPROXY never captures them; the VPN-only carve-out
+# keeps them out of every service).
 platform_vpn_endpoints() {
     local slot addr
     for slot in 1 2 3 4 5; do
         addr="$(nvram get "vpn_client${slot}_addr" 2>/dev/null || true)"
+        [[ -n $addr ]] || continue
+        printf '%s\n' "$addr"
+    done
+    for slot in 1 2 3 4 5; do
+        addr="$(nvram get "wgc${slot}_ep_addr" 2>/dev/null || true)"
+        [[ -n $addr ]] || continue
+        printf '%s\n' "$addr"
+    done
+}
+
+# The router's time servers (System > Basic Config): nvram ntp_server0, then ntp_server1.
+platform_ntp_servers() {
+    local slot addr
+    for slot in 0 1; do
+        addr="$(nvram get "ntp_server${slot}" 2>/dev/null || true)"
         [[ -n $addr ]] || continue
         printf '%s\n' "$addr"
     done

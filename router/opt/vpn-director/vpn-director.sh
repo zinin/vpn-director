@@ -398,6 +398,21 @@ _ensure_xray_forced_bypass_rule() {
     return "$rc"
 }
 
+# _refresh_vpnonly_exempt - after the boot wait of a full apply or update: find the router's own
+# plumbing inside the VPN-only services - its VPN clients' servers, its time servers - which every
+# layer carves out (vpnonly_exempt_refresh; finding it may take DNS, ready only after the wait).
+# When it changed, the early VPN-only apply runs again with it.
+_refresh_vpnonly_exempt() {
+    vpnonly_active || return 0
+    local rc=0
+    vpnonly_exempt_refresh || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        log "VPN-only: the router's plumbing inside the services changed; applying VPN-only again"
+        _apply_vpnonly_soft
+    fi
+    return 0
+}
+
 # _apply_vpnonly_soft - apply VPN-only direct block with soft failure for full apply/restart/update
 # and tunnel apply. Zero network calls, so full apply/update/tunnel run this (plus Rule 4b repair
 # on active Xray chains) before _ipset_boot_wait and before country ipset downloads/checks. Syncs
@@ -836,6 +851,10 @@ cmd_apply() {
     # Wait for network if system just booted (before any downloads)
     _ipset_boot_wait
 
+    if [[ $vpnonly_applied -eq 1 ]]; then
+        _refresh_vpnonly_exempt
+    fi
+
     # Handle --force: pass to ipset module - download every list. The size check stays: only
     # update --force accepts a list that shrank, after the owner has looked at it.
     if [[ $FORCE -eq 1 ]]; then
@@ -1173,6 +1192,8 @@ cmd_update() {
 
     # Wait for network if system just booted (before any downloads)
     _ipset_boot_wait
+
+    _refresh_vpnonly_exempt
 
     # --force accepts a country list that shrank by more than the size check allows.
     if [[ $FORCE -eq 1 ]]; then

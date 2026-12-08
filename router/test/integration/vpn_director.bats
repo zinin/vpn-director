@@ -26,6 +26,7 @@ setup() {
     export GUARD_STATE_DIR="$BATS_TEST_TMPDIR/guards"
     export FWSNAP_DIR="$BATS_TEST_TMPDIR/fwsnap"
     export VPN_ONLY_STATE_FILE="$BATS_TEST_TMPDIR/vpn_only.state"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
     export TUN_DIR_STOPPED_FILE="$BATS_TEST_TMPDIR/tun_stopped"
     export TUN_DIR_STARTED_FILE="$BATS_TEST_TMPDIR/tun_started"
     # And the firmware's shared hooks (Asuswrt-Merlin): `hooks` and the full
@@ -4588,4 +4589,33 @@ EOF
     assert_line $'20510:\tfrom all fwmark 0x200/0x200 lookup main'
     assert_line $'19998:\tfrom all to 153.61.0.0/16 lookup 2001'
     refute_line --regexp '^16[0-9]{3}:'
+}
+
+@test "vpn-director: a full apply carves a WireGuard endpoint out of an enabled service and applies vpn-only again" {
+    use_stateful_iptables
+    use_stateful_ipset
+    vpnonly_cfg '.vpn_only.services = ["cloudflare"]'
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/nvram" <<EOS
+#!/bin/bash
+[[ "\$*" == "get wgc1_ep_addr" ]] && { echo 162.159.195.4; exit 0; }
+exec "$TEST_ROOT/mocks/nvram" "\$@"
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bin/nvram"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+
+    run_cli apply
+    assert_success
+    assert_output --partial "applying VPN-only again"
+    run grep -Fx "162.159.195.4 vpn endpoint 162.159.195.4" "$VPN_ONLY_EXEMPT_FILE"
+    assert_success
+    run ipset test VPD_VPN_ONLY 162.159.195.4
+    assert_failure
+    run ipset test VPD_VPN_ONLY 162.159.195.5
+    assert_success
+
+    # The next full apply finds the same plumbing: VPN-only runs once.
+    run_cli apply
+    assert_success
+    refute_output --partial "applying VPN-only again"
 }

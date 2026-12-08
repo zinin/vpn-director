@@ -48,6 +48,7 @@
 #   vpnonly_route_tunnels()      - print unique valid forced tunnel IDs, one per line
 #   vpnonly_forced_entries()     - print "<service> <tunnel> <cidr>" in catalog order, deduplicated
 #   vpnonly_forced_cidrs()       - print unique IPv4 CIDRs of all forced-routed services
+#   vpnonly_exempt_refresh()     - full apply only: resolve the router's plumbing into VPN_ONLY_EXEMPT_FILE
 #   vpnonly_needs_repair()       - fast check (no jq, no config.sh): rc 0 if L1/L2/forced-bypass drifted, else 1
 #   vpnonly_routes_needs_repair()- fast check (no jq, no config.sh): rc 0 if forced routes drifted
 #   vpnonly_status()             - human-readable status (VPN_ONLY_STATUS_BRIEF=1 for 1-2 lines)
@@ -2447,6 +2448,96 @@ vpnonly_forced_cidrs() {
     for cidr in ${_VPNONLY_RES_FORCED_CIDRS[@]+"${_VPNONLY_RES_FORCED_CIDRS[@]}"}; do
         printf '%s\n' "$cidr"
     done
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# vpnonly_exempt_refresh - find the router's dedicated plumbing and write VPN_ONLY_EXEMPT_FILE
+# -------------------------------------------------------------------------------------------------
+# Resolves to IPv4 the firmware VPN clients' servers (platform_vpn_endpoints), the time servers
+# (platform_ntp_servers) and the interface tunnels' peers (iftunnel_peer_endpoints), and writes them
+# atomically as "<ipv4> <reason>" lines, which _vpnonly_service_cidrs carves out of every service.
+# Only a full apply calls it: it may resolve names, which apply vpn-only, ensure-routes and status
+# never do. A name that does not resolve keeps the addresses the previous file held for it. Xray
+# servers are not plumbing here: they are many, change every few minutes, and often share a CDN
+# address with every site behind it (vpnonly_apply warns about them instead). Returns 0 when the
+# file changed, 1 when it is unchanged, 2 when it could not be written.
+# -------------------------------------------------------------------------------------------------
+vpnonly_exempt_refresh() {
+    local file="$VPN_ONLY_EXEMPT_FILE" dir tmp prev="" new="" entry addr reason resolved ip
+    local seen=" " prev_ip prev_reason
+    local -a sources=()
+
+    if [[ -f $file && ! -L $file ]]; then
+        prev="$(cat "$file" 2>/dev/null || true)"
+    fi
+
+    while IFS= read -r addr; do
+        if [[ -n $addr ]]; then
+            sources+=("$addr"$'\t'"vpn endpoint $addr")
+        fi
+    done <<< "$(platform_vpn_endpoints 2>/dev/null || true)"
+    while IFS= read -r addr; do
+        if [[ -n $addr ]]; then
+            sources+=("$addr"$'\t'"ntp $addr")
+        fi
+    done <<< "$(platform_ntp_servers 2>/dev/null || true)"
+    if declare -F iftunnel_peer_endpoints >/dev/null 2>&1; then
+        while read -r addr reason; do
+            if [[ -n ${addr:-} ]]; then
+                sources+=("$addr"$'\t'"${reason:-?} peer")
+            fi
+        done <<< "$(iftunnel_peer_endpoints 2>/dev/null || true)"
+    fi
+
+    for entry in ${sources[@]+"${sources[@]}"}; do
+        addr="${entry%%$'\t'*}"
+        reason="${entry#*$'\t'}"
+        resolved=""
+        if [[ $addr != */* ]] && is_ipv4_net "$addr"; then
+            resolved="$addr"
+        else
+            resolved="$(resolve_ip -a -q "$addr" 2>/dev/null)" || resolved=""
+            if [[ -z $resolved ]]; then
+                while read -r prev_ip prev_reason; do
+                    if [[ -n ${prev_ip:-} && ${prev_reason:-} == "$reason" ]]; then
+                        resolved+="$prev_ip"$'\n'
+                    fi
+                done <<< "$prev"
+                if [[ -n $resolved ]]; then
+                    log -l WARN "VPN-only: cannot resolve $addr; its carve-out keeps the addresses it had"
+                else
+                    log -l WARN "VPN-only: cannot resolve $addr; nothing of it is carved out of the services"
+                fi
+            fi
+        fi
+        while IFS= read -r ip; do
+            [[ -n $ip && $ip != */* ]] || continue
+            is_ipv4_net "$ip" || continue
+            [[ $seen != *" $ip "* ]] || continue
+            seen+="$ip "
+            new+="$ip $reason"$'\n'
+        done <<< "$resolved"
+    done
+
+    if [[ ${new%$'\n'} == "$prev" ]]; then
+        return 1
+    fi
+
+    dir="${file%/*}"
+    if [[ -z $dir || $dir == "$file" || -L $file ]] || ! ensure_owned_dir "$dir"; then
+        log -l WARN "VPN-only: refusing to write the carve-out list '$file'"
+        return 2
+    fi
+    tmp="$( ( umask 077; mktemp "$dir/.vpn_only.exempt.XXXXXX" ) 2>/dev/null )" || {
+        log -l WARN "VPN-only: failed to create a temp file in '$dir'"
+        return 2
+    }
+    if ! { printf '%s' "$new" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$file"; } 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
+        log -l WARN "VPN-only: failed to write the carve-out list '$file'"
+        return 2
+    fi
     return 0
 }
 

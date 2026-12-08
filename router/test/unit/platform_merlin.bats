@@ -893,3 +893,31 @@ $VPD_JFFS_SCRIPTS_DIR/nat-start: no vpn-director line; run vpn-director.sh hooks
 $VPD_JFFS_SCRIPTS_DIR/openvpn-event: no vpn-director line; run vpn-director.sh hooks
 $VPD_JFFS_SCRIPTS_DIR/wgclient-start: no vpn-director line; run vpn-director.sh hooks"
 }
+
+@test "platform_vpn_endpoints: the WireGuard clients' endpoints follow the OpenVPN servers" {
+    load_platform
+    nvram() {
+        case "$*" in
+            "get wgc1_ep_addr") echo "162.159.195.4" ;;
+            "get wgc3_ep_addr") echo "wg.example.net" ;;
+            *) command nvram "$@" ;;
+        esac
+    }
+    run platform_vpn_endpoints
+    assert_success
+    assert_output $'openvpn1.example.com\nexample.com\n162.159.195.4\nwg.example.net'
+}
+
+@test "platform_ntp_servers: ntp_server0 and ntp_server1, one per line, the empty ones left out" {
+    load_platform
+    nvram() {
+        case "$*" in
+            "get ntp_server0") echo "time.google.com" ;;
+            "get ntp_server1") echo "" ;;
+            *) command nvram "$@" ;;
+        esac
+    }
+    run platform_ntp_servers
+    assert_success
+    assert_output "time.google.com"
+}
