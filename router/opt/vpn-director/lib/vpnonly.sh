@@ -1747,6 +1747,57 @@ _vpnonly_xray_has_forced_bypass() {
     return 1
 }
 
+# The index of one filter VPD_VPN_ONLY listing (_vpnonly_filter_index), so a check of N CIDRs reads
+# the listing once instead of N times (each read of a here-string goes byte by byte): line numbers
+# of the first "-d <cidr> -o <iface> -j RETURN" per CIDR and interface (key "<cidr><TAB><iface>",
+# whatever stands between -o and -j as the interface), the interfaces seen per CIDR (newline-
+# separated), the first allow of any interface per CIDR, the first "-d <cidr> -j REJECT..." or
+# "-d <cidr> -j DROP" per CIDR, and the first broad "-o ... -j RETURN". CIDRs are keyed without /32.
+declare -gA _VPNONLY_FIDX_ALLOW=() _VPNONLY_FIDX_IFACES=() _VPNONLY_FIDX_ANY=() _VPNONLY_FIDX_DENY=()
+_VPNONLY_FIDX_BROAD=-1
+_VPNONLY_FIDX_SRC=""
+_VPNONLY_FIDX_BUILT=0
+
+# _vpnonly_filter_index <chain_out> - (re)build the index above unless it already holds <chain_out>.
+_vpnonly_filter_index() {
+    local chain_out="${1:-}" line idx=0 rest c after mid
+    if (( _VPNONLY_FIDX_BUILT == 1 )) && [[ $chain_out == "$_VPNONLY_FIDX_SRC" ]]; then
+        return 0
+    fi
+    _VPNONLY_FIDX_ALLOW=()
+    _VPNONLY_FIDX_IFACES=()
+    _VPNONLY_FIDX_ANY=()
+    _VPNONLY_FIDX_DENY=()
+    _VPNONLY_FIDX_BROAD=-1
+    while IFS= read -r line; do
+        idx=$((idx + 1))
+        if [[ $line == "-A $VPN_ONLY_CHAIN -o "*" -j RETURN" ]]; then
+            (( _VPNONLY_FIDX_BROAD < 0 )) && _VPNONLY_FIDX_BROAD=$idx
+            continue
+        fi
+        [[ $line == "-A $VPN_ONLY_CHAIN -d "* ]] || continue
+        rest="${line#"-A $VPN_ONLY_CHAIN -d "}"
+        c="${rest%% *}"
+        [[ $c != "$rest" ]] || continue
+        after="${rest#* }"
+        c="${c%/32}"
+        if [[ $after == "-o "*" -j RETURN" ]]; then
+            mid="${after#-o }"
+            mid="${mid% -j RETURN}"
+            if [[ -z ${_VPNONLY_FIDX_ALLOW["$c"$'\t'"$mid"]+x} ]]; then
+                _VPNONLY_FIDX_ALLOW["$c"$'\t'"$mid"]=$idx
+                _VPNONLY_FIDX_IFACES[$c]+="$mid"$'\n'
+            fi
+            [[ -n ${_VPNONLY_FIDX_ANY[$c]+x} ]] || _VPNONLY_FIDX_ANY[$c]=$idx
+        elif [[ $after == "-j REJECT"* || $after == "-j DROP" ]]; then
+            [[ -n ${_VPNONLY_FIDX_DENY[$c]+x} ]] || _VPNONLY_FIDX_DENY[$c]=$idx
+        fi
+    done <<< "$chain_out"
+    _VPNONLY_FIDX_SRC="$chain_out"
+    _VPNONLY_FIDX_BUILT=1
+    return 0
+}
+
 # _vpnonly_filter_route_ok <chain_out> <iface> <cidr>... - returns 0 iff filter VPD_VPN_ONLY
 # contains -d <cidr> -o <iface> -j RETURN followed by -d <cidr> -j REJECT|DROP before any broad
 # -o ... -j RETURN rule AND with no stray -d <cidr> -o <other_iface> -j RETURN rule before deny
@@ -1754,36 +1805,22 @@ _vpnonly_xray_has_forced_bypass() {
 _vpnonly_filter_route_ok() {
     local chain_out="$1" iface="$2"
     shift 2
-    local cidr c_alt line idx allow_idx other_allow_idx deny_idx broad_allow_idx
+    local cidr c allow deny other v i
     [[ -n $iface && $# -gt 0 ]] || return 1
+    _vpnonly_filter_index "$chain_out"
     for cidr in "$@"; do
-        allow_idx=-1
-        other_allow_idx=-1
-        deny_idx=-1
-        broad_allow_idx=-1
-        idx=0
-        c_alt="$cidr"
-        [[ $cidr == */* ]] || c_alt="${cidr}/32"
-        while IFS= read -r line; do
-            idx=$((idx + 1))
-            if [[ $line == "-A $VPN_ONLY_CHAIN -o "*" -j RETURN" ]]; then
-                (( broad_allow_idx < 0 )) && broad_allow_idx=$idx
-            elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -o $iface -j RETURN" ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -o $iface -j RETURN" ]]; then
-                (( allow_idx < 0 )) && allow_idx=$idx
-            elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -o "*" -j RETURN" ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -o "*" -j RETURN" ]]; then
-                (( other_allow_idx < 0 )) && other_allow_idx=$idx
-            elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -j REJECT"* ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $cidr -j DROP" ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -j REJECT"* ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -j DROP" ]]; then
-                (( deny_idx < 0 )) && deny_idx=$idx
-            fi
-        done <<< "$chain_out"
-        (( allow_idx > 0 && deny_idx > allow_idx )) || return 1
-        (( other_allow_idx < 0 || other_allow_idx > deny_idx )) || return 1
-        (( broad_allow_idx < 0 || broad_allow_idx > deny_idx )) || return 1
+        c="${cidr%/32}"
+        allow="${_VPNONLY_FIDX_ALLOW["$c"$'\t'"$iface"]:--1}"
+        deny="${_VPNONLY_FIDX_DENY[$c]:--1}"
+        other=-1
+        while IFS= read -r i; do
+            [[ -n $i && $i != "$iface" ]] || continue
+            v="${_VPNONLY_FIDX_ALLOW["$c"$'\t'"$i"]}"
+            (( other < 0 || v < other )) && other=$v
+        done <<< "${_VPNONLY_FIDX_IFACES[$c]:-}"
+        (( allow > 0 && deny > allow )) || return 1
+        (( other < 0 || other > deny )) || return 1
+        (( _VPNONLY_FIDX_BROAD < 0 || _VPNONLY_FIDX_BROAD > deny )) || return 1
     done
     return 0
 }
@@ -1794,29 +1831,19 @@ _vpnonly_filter_route_ok() {
 _vpnonly_filter_route_deny_ok() {
     local chain_out="$1"
     shift
-    local cidr c_alt line idx deny_idx allow_idx
+    local cidr c deny allow any
     [[ $# -gt 0 ]] || return 1
+    _vpnonly_filter_index "$chain_out"
     for cidr in "$@"; do
-        deny_idx=-1
-        allow_idx=-1
-        idx=0
-        c_alt="$cidr"
-        [[ $cidr == */* ]] || c_alt="${cidr}/32"
-        while IFS= read -r line; do
-            idx=$((idx + 1))
-            if [[ $line == "-A $VPN_ONLY_CHAIN -o "*" -j RETURN" ||
-                  $line == "-A $VPN_ONLY_CHAIN -d $cidr -o "*" -j RETURN" ||
-                  $line == "-A $VPN_ONLY_CHAIN -d $c_alt -o "*" -j RETURN" ]]; then
-                (( allow_idx < 0 )) && allow_idx=$idx
-            elif [[ $line == "-A $VPN_ONLY_CHAIN -d $cidr -j REJECT"* ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $cidr -j DROP" ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -j REJECT"* ||
-                    $line == "-A $VPN_ONLY_CHAIN -d $c_alt -j DROP" ]]; then
-                (( deny_idx < 0 )) && deny_idx=$idx
-            fi
-        done <<< "$chain_out"
-        (( deny_idx > 0 )) || return 1
-        (( allow_idx < 0 || allow_idx > deny_idx )) || return 1
+        c="${cidr%/32}"
+        deny="${_VPNONLY_FIDX_DENY[$c]:--1}"
+        allow=$_VPNONLY_FIDX_BROAD
+        any="${_VPNONLY_FIDX_ANY[$c]:--1}"
+        if (( any > 0 && (allow < 0 || any < allow) )); then
+            allow=$any
+        fi
+        (( deny > 0 )) || return 1
+        (( allow < 0 || allow > deny )) || return 1
     done
     return 0
 }
@@ -1833,11 +1860,16 @@ _vpnonly_preempting_rule() {
     shift 3 2>/dev/null || true
     local -a cidrs=("$@")
     local svc_table_label="" line pref sel tbl catchall_re='^from all lookup ([^ ]+)$'
-    local ln=0 last_svc_ln=0 c cnorm
+    local ln=0 last_svc_ln=0 c dst
+    local -A ours=()
     [[ -n $norm_rules && $active_pref =~ ^[0-9]+$ ]] || return 1
     if [[ -n $svc_table && $svc_table != "-" ]]; then
         svc_table_label="$(rt_table_label "$svc_table" 2>/dev/null || printf '%s' "$svc_table")"
     fi
+
+    for c in ${cidrs[@]+"${cidrs[@]}"}; do
+        ours[${c%/32}]=1
+    done
 
     # Find the latest listing line of our service rules at active_pref so catch-all rules listed
     # earlier on the same priority are detected while catch-all rules listed after them are ignored.
@@ -1845,18 +1877,13 @@ _vpnonly_preempting_rule() {
         ln=$((ln + 1))
         [[ $line == "${active_pref}: "* ]] || continue
         sel="${line#*: }"
+        [[ $sel == "from all to "*" lookup "* || $sel == "from all to "*" prohibit" ]] || continue
         if (( ${#cidrs[@]} > 0 )); then
-            for c in "${cidrs[@]}"; do
-                cnorm="${c%/32}"
-                if [[ -n $svc_table_label && $sel == "from all to ${cnorm} lookup ${svc_table_label}" ]]; then
-                    last_svc_ln=$ln
-                elif [[ $sel == "from all to ${cnorm} lookup "* || $sel == "from all to ${cnorm} prohibit" ]]; then
-                    last_svc_ln=$ln
-                fi
-            done
-        elif [[ $sel == "from all to "*" lookup "* || $sel == "from all to "*" prohibit" ]]; then
-            last_svc_ln=$ln
+            dst="${sel#from all to }"
+            dst="${dst%% *}"
+            [[ -n ${ours[$dst]:-} ]] || continue
         fi
+        last_svc_ln=$ln
     done <<< "$norm_rules"
 
     ln=0
@@ -1948,7 +1975,10 @@ _vpnonly_svcroute_rules_match() {
     local table_label="$1" lines_content="$2" norm_rules="$3" fallback_pref="$4"
     shift 4
     local ok=1 active_pref="" stale_prefs="" cidr cnorm want_cidr live_cidr
-    local rline rpref nline nsel seen_prohibit has_lookup guarded
+    local rline rpref rsel rc nline nsel
+    # svcroute.lines and the live rules grouped by destination in one pass each: a check of N CIDRs
+    # must not read either listing N times.
+    local -A want=() prefs=() has_lookup=() guarded=() seen_prohibit=() live=()
 
     _VPNONLY_MATCH_ACTIVE_PREF=""
     _VPNONLY_MATCH_STALE_PREFS=""
@@ -1963,48 +1993,60 @@ _vpnonly_svcroute_rules_match() {
         return 1
     fi
 
+    while IFS= read -r rline; do
+        [[ $rline == *": from all to "*" "* ]] || continue
+        rsel="${rline#*: from all to }"
+        rc="${rsel%% *}"
+        rpref="${rline%%:*}"
+        want[$rc]+="$rline"$'\n'
+        [[ " ${prefs[$rc]:-} " == *" $rpref "* ]] || prefs[$rc]+=" $rpref"
+        if [[ $rline == *": from all to ${rc} lookup ${table_label}" ]]; then
+            [[ -n ${seen_prohibit[$rc]:-} ]] || has_lookup[$rc]=1
+        elif [[ $rline == *": from all to ${rc} prohibit" ]]; then
+            seen_prohibit[$rc]=1
+            [[ -z ${has_lookup[$rc]:-} ]] || guarded[$rc]=1
+        fi
+    done <<< "$lines_content"
+
+    # The pref of the first CIDR, in the order given, that svcroute.lines lists is the active one.
     for cidr in "$@"; do
         cnorm="${cidr%/32}"
-        want_cidr=""
-        live_cidr=""
-        seen_prohibit=0
-        has_lookup=0
-        guarded=0
-        while IFS= read -r rline; do
-            [[ -n $rline ]] || continue
-            if [[ $rline == *": from all to ${cnorm} "* ]]; then
-                rpref="${rline%%:*}"
-                if [[ -z $active_pref ]]; then
-                    active_pref="$rpref"
-                elif [[ $rpref != "$active_pref" ]]; then
-                    ok=0
-                fi
-                want_cidr+="$rline"$'\n'
-                if [[ $rline == *": from all to ${cnorm} lookup ${table_label}" ]]; then
-                    (( seen_prohibit == 0 )) && has_lookup=1
-                elif [[ $rline == *": from all to ${cnorm} prohibit" ]]; then
-                    seen_prohibit=1
-                    (( has_lookup == 1 )) && guarded=1
-                fi
+        if [[ -n ${want[$cnorm]:-} ]]; then
+            rpref="${want[$cnorm]%%:*}"
+            active_pref="$rpref"
+            break
+        fi
+    done
+
+    if [[ -n $active_pref ]]; then
+        while IFS= read -r nline; do
+            [[ $nline == "${active_pref}: from all to "* ]] || continue
+            nsel="${nline#*: }"
+            rc="${nsel#from all to }"
+            rc="${rc%% *}"
+            if declare -F _guard_is >/dev/null 2>&1; then
+                _guard_is svcroute "$nsel" || continue
+            elif [[ $nsel != "from all to ${rc} lookup "* && $nsel != "from all to ${rc} prohibit" ]]; then
+                continue
             fi
-        done <<< "$lines_content"
+            live[$rc]+="$nline"$'\n'
+        done <<< "$norm_rules"
+    fi
+
+    for cidr in "$@"; do
+        cnorm="${cidr%/32}"
+        want_cidr="${want[$cnorm]:-}"
         # The lookup alone is no forced route: a clear that took the prohibit rules and left the
         # lookups (guard_clear_svcroute keeps those in the journal) sends the service on to the next
         # table once its tunnel loses the route.
-        if [[ -z $want_cidr || $has_lookup -eq 0 || $guarded -eq 0 ]]; then
+        if [[ -z $want_cidr || -z ${has_lookup[$cnorm]:-} || -z ${guarded[$cnorm]:-} ]]; then
             ok=0
             continue
         fi
-        while IFS= read -r nline; do
-            [[ $nline == "${active_pref}: from all to ${cnorm} "* ]] || continue
-            nsel="${nline#*: }"
-            if declare -F _guard_is >/dev/null 2>&1; then
-                _guard_is svcroute "$nsel" || continue
-            elif [[ $nsel != "from all to ${cnorm} lookup "* && $nsel != "from all to ${cnorm} prohibit" ]]; then
-                continue
-            fi
-            live_cidr+="$nline"$'\n'
-        done <<< "$norm_rules"
+        if [[ ${prefs[$cnorm]} != " $active_pref" ]]; then
+            ok=0
+        fi
+        live_cidr="${live[$cnorm]:-}"
         if [[ $live_cidr != "$want_cidr" ]]; then
             ok=0
         fi

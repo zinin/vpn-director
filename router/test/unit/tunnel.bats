@@ -5515,3 +5515,52 @@ tun11_and_tun12_addressed() {
     run vpnonly_routes_needs_repair
     assert_failure
 }
+
+# Scale: all five catalog services forced (171 prefixes, 342 svcroute rules). The checks run in a
+# clean bash, since bats' DEBUG trap multiplies the cost of every command; each takes the faster of
+# two runs. Before the listings were indexed once, the forced filter check read the whole filter
+# listing once per prefix and status re-read the rules per prefix: 3.4 s and 8.2 s here.
+@test "scale: the minute check and status stay fast with all five catalog services forced" {
+    load_tunnel_with_vpnonly '{}' 'anthropic telegram meta google cloudflare' \
+        'anthropic=ovpnc1 telegram=ovpnc1 meta=ovpnc1 google=ovpnc1 cloudflare=ovpnc1'
+    use_stateful_iptables
+    use_stateful_ipset
+    tun11_addressed
+    ovpn_mode 1 2
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    vpnonly_apply > /dev/null 2>&1
+    tunnel_apply > /dev/null 2>&1
+    assert_equal "$(guard_list_svcroute | wc -l)" 342
+
+    export LIB_DIR
+    run bash -c '
+        source "$LIB_DIR/common.sh" >/dev/null 2>&1
+        source "$LIB_DIR/firewall.sh"
+        source "$LIB_DIR/guard.sh"
+        source "$LIB_DIR/ipset.sh" --source-only
+        source "$LIB_DIR/vpnonly.sh" --source-only
+        source "$LIB_DIR/tunnel.sh" --source-only
+        nvram() { case "$*" in "get vpn_client1_rgw") printf "2\n" ;; *) command nvram "$@" ;; esac; }
+        set +e
+        best() {
+            local t0 t1 ms best_ms=999999 i rc
+            for i in 1 2; do
+                t0=$(date +%s%N); rc=0; "$@" >/dev/null 2>&1 || rc=$?; t1=$(date +%s%N)
+                ms=$(( (t1 - t0) / 1000000 ))
+                (( ms < best_ms )) && best_ms=$ms
+            done
+            printf "%s rc=%s ms=%s\n" "$1" "$rc" "$best_ms"
+        }
+        best vpnonly_needs_repair
+        best vpnonly_routes_needs_repair
+        best vpnonly_status_json
+    '
+    assert_success
+    local needs_ms routes_ms status_ms
+    needs_ms="$(sed -n 's/^vpnonly_needs_repair rc=1 ms=//p' <<< "$output")"
+    routes_ms="$(sed -n 's/^vpnonly_routes_needs_repair rc=1 ms=//p' <<< "$output")"
+    status_ms="$(sed -n 's/^vpnonly_status_json rc=0 ms=//p' <<< "$output")"
+    [[ -n $needs_ms && -n $routes_ms && -n $status_ms ]] || fail "unexpected output: $output"
+    (( needs_ms < 1500 )) || fail "vpnonly_needs_repair took ${needs_ms} ms (healthy, five services forced)"
+    (( status_ms < 3000 )) || fail "vpnonly_status_json took ${status_ms} ms (five services forced)"
+}
