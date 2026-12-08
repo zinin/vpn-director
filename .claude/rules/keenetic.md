@@ -65,7 +65,7 @@ Interface names are a convention RCI does not expose: `OpenVPNN` → `ovpn_brN` 
   (Google's `time.google.com`, Cloudflare's `time.cloudflare.com`) then follows the service's route.
   `platform_vpn_endpoints` already lists the OpenVPN remotes and WireGuard peers, which are carved out.
 - What a long ip rule list costs here is unmeasured. The fast path routes bound flows by the ip rules,
-  and MIPS models may pay several times the RT-AX86U's 40 ns per rule. `router/tools/bench-ip-rules.sh`
+  and MIPS models may pay several times the RT-AX86U's 40 ns per rule. `tools/bench-ip-rules.sh`
   measures it (`BENCH_SRC=<a LAN client> sh bench-ip-rules.sh`, run as root; it removes its own rules)
   before anyone forces hundreds of prefixes on a Keenetic.
 - The forced-tunnel mode has run on Bats mocks only, never on a real Keenetic.
