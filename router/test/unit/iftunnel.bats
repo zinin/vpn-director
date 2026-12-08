@@ -797,14 +797,21 @@ platform_calls() {
     }
     run iftunnel_peer_endpoints
     assert_success
-    assert_output $'198.51.100.20 awg1\n203.0.113.30 wg0'
+    assert_output $'- awg1\n198.51.100.20 awg1\n- wg0\n203.0.113.30 wg0'
 }
 
-@test "iftunnel_peer_endpoints: nothing, and success, when no tool answers" {
-    load_iftunnel "awg1"
-    wg() { return 1; }
+@test "iftunnel_peer_endpoints: marker only when a tool answers with no IPv4 peers; nothing when no tool answers" {
+    load_iftunnel "awg1 wg0 wg1"
+    wg() {
+        case "$*" in
+            "show awg1 endpoints") return 1 ;;
+            "show wg0 endpoints") printf 'key1=\t(none)\nkey2=\t[2001:db8::1]:51820\n' ;;
+            "show wg1 endpoints") return 0 ;;
+            *) return 1 ;;
+        esac
+    }
     awg() { return 1; }
     run iftunnel_peer_endpoints
     assert_success
-    refute_output
+    assert_output $'- wg0\n- wg1'
 }

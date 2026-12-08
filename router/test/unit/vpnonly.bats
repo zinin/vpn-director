@@ -4931,3 +4931,102 @@ stub_exempt_sources() {
     echo "# _vpnonly_xray_inside: ${ms} ms" >&3
     (( ms < 600 )) || fail "_vpnonly_xray_inside took ${ms} ms over 1000 servers"
 }
+
+@test "vpnonly_status_json: handles XRAY_INSIDE past 128 KiB via stdin without E2BIG" {
+    setup_vpnonly_stateful
+    isolate_stopped_markers
+    disable_ipv6
+    local i xray_inside=""
+    for (( i = 0; i < 2500; i++ )); do
+        xray_inside+="104.16.$(( i / 250 )).$(( i % 250 + 1 ))=cloudflare:ovpnc1 "
+    done
+    xray_inside="${xray_inside% }"
+    _vpnonly_state_write "cloudflare" "" "" "" "104.16.0.0/13" 1 0 "" "" 256 "XRAY_TPROXY" "" "$xray_inside"
+
+    run vpnonly_status_json
+    assert_success
+    assert_equal "$(jq '.xray_inside | length' <<< "$output")" 2500
+}
+
+@test "vpnonly_exempt_refresh: drops stale peer carve-out when tool answered with no IPv4 peers, keeps when no tool answered" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' '104.16.0.9 awg1 peer' > "$VPN_ONLY_EXEMPT_FILE"
+    platform_vpn_endpoints() { :; }
+    platform_ntp_servers() { :; }
+    iftunnel_list() { printf '%s\n' awg1; }
+
+    # No tool answered: keep previous line.
+    iftunnel_peer_endpoints() { :; }
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output '104.16.0.9 awg1 peer'
+
+    # Tool answered with marker only (no IPv4 peers): drop stale line.
+    iftunnel_peer_endpoints() { printf '%s\n' '- awg1'; }
+    run vpnonly_exempt_refresh
+    assert_success
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    refute_output
+}
+
+@test "vpnonly_exempt_refresh: an unresolvable host logs no WARN when VPN-only is inactive" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_STATE_FILE="$BATS_TEST_TMPDIR/vpn_only.state"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    rm -f "$VPN_ONLY_STATE_FILE"
+    platform_vpn_endpoints() { :; }
+    platform_ntp_servers() { printf '%s\n' unresolvable.example.invalid; }
+    iftunnel_peer_endpoints() { :; }
+    resolve_ip() { return 1; }
+    : > "$LOG_FILE"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run grep -c "WARN" "$LOG_FILE"
+    assert_output "0"
+
+    printf 'SERVICES=cloudflare\n' > "$VPN_ONLY_STATE_FILE"
+    : > "$LOG_FILE"
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 1
+    run grep -c "WARN.*cannot resolve unresolvable.example.invalid" "$LOG_FILE"
+    assert_output "1"
+}
+
+@test "vpnonly_exempt_refresh: returns 2 and refuses to write when the directory is a symlink" {
+    load_vpnonly_module --no-config
+    local real_dir="$BATS_TEST_TMPDIR/real_exempt"
+    mkdir -p "$real_dir"
+    ln -s "$real_dir" "$BATS_TEST_TMPDIR/sym_exempt"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/sym_exempt/vpn_only.exempt"
+    platform_vpn_endpoints() { printf '%s\n' 162.159.195.4; }
+    platform_ntp_servers() { :; }
+    iftunnel_peer_endpoints() { :; }
+    : > "$LOG_FILE"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 2
+    run grep -F "WARN" "$LOG_FILE"
+    assert_output --partial "refusing to write the carve-out list"
+    [ ! -e "$real_dir/vpn_only.exempt" ]
+}
+
+@test "vpnonly_exempt_refresh: returns 2 and keeps the previous file when mktemp fails" {
+    load_vpnonly_module --no-config
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+    printf '%s\n' '216.239.35.0 ntp time.google.com' > "$VPN_ONLY_EXEMPT_FILE"
+    platform_vpn_endpoints() { printf '%s\n' 162.159.195.4; }
+    platform_ntp_servers() { :; }
+    iftunnel_peer_endpoints() { :; }
+    mktemp() { return 1; }
+    : > "$LOG_FILE"
+
+    run vpnonly_exempt_refresh
+    assert_equal "$status" 2
+    run grep -F "WARN" "$LOG_FILE"
+    assert_output --partial "failed to create a temp file"
+    run cat "$VPN_ONLY_EXEMPT_FILE"
+    assert_output '216.239.35.0 ntp time.google.com'
+}

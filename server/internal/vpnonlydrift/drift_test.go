@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -872,5 +873,29 @@ func TestCheckService_NoSourcesSentinel(t *testing.T) {
 	_, err := CheckService(context.Background(), spec, fetch)
 	if !errors.Is(err, ErrNoDriftSources) {
 		t.Fatalf("CheckService() error = %v, want ErrNoDriftSources", err)
+	}
+}
+
+func TestGetBody_AcceptIncludesTextPlain(t *testing.T) {
+	var gotAccept string
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotAccept = req.Header.Get("Accept")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("198.51.100.0/24\n")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	body, err := getBody(context.Background(), client, "https://www.cloudflare.com/ips-v4")
+	if err != nil {
+		t.Fatalf("getBody() error = %v", err)
+	}
+	if string(body) != "198.51.100.0/24\n" {
+		t.Fatalf("body = %q", body)
+	}
+	if !strings.Contains(gotAccept, "text/plain") {
+		t.Fatalf("Accept header = %q, want it to include text/plain", gotAccept)
 	}
 }

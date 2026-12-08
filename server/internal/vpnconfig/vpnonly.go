@@ -306,7 +306,7 @@ var knownVPNOnlyServices = []VPNOnlyServiceSpec{
 	{
 		ID:          "google",
 		Name:        "Google",
-		Description: "Gemini, Antigravity, YouTube, Search, Gmail and every other Google service (AS15169, YouTube AS43515); Google Public DNS 8.8.8.8 and 8.8.4.4 left out. In block mode, devices without a VPN lose all of Google, Android's connectivity check included",
+		Description: "Gemini, Antigravity, YouTube, Search, Gmail and every other Google service (AS15169, YouTube AS43515), and the third-party sites on the Google Cloud ranges these announce; Google Public DNS 8.8.8.8 and 8.8.4.4 left out. In block mode, devices without a VPN lose all of them, Android's connectivity check included",
 		ASN:         "AS15169",
 		Drift: VPNOnlyDriftSources{
 			RIPEStatASNs: []string{"AS15169", "AS43515"},

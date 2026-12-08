@@ -1,6 +1,6 @@
 // Package vpnonlydrift performs read-only prefix drift detection for cataloged
-// VPN-only services against ARIN RDAP and RIPEstat. It never mutates router
-// config, ipsets, firewall rules, or routes.
+// VPN-only services against ARIN RDAP, RIPEstat, and the providers' published
+// lists. It never mutates router config, ipsets, firewall rules, or routes.
 package vpnonlydrift
 
 import (
@@ -190,7 +190,7 @@ func getBody(ctx context.Context, client *http.Client, rawURL string) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/rdap+json, application/json")
+	req.Header.Set("Accept", "application/rdap+json, application/json, text/plain;q=0.9")
 	req.Header.Set("User-Agent", "vpn-director-watchd")
 	resp, err := client.Do(req)
 	if err != nil {

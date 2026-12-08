@@ -48,7 +48,7 @@
 #   vpnonly_route_tunnels()      - print unique valid forced tunnel IDs, one per line
 #   vpnonly_forced_entries()     - print "<service> <tunnel> <cidr>" in catalog order, deduplicated
 #   vpnonly_forced_cidrs()       - print unique IPv4 CIDRs of all forced-routed services
-#   vpnonly_exempt_refresh()     - full apply only: resolve the router's plumbing into VPN_ONLY_EXEMPT_FILE
+#   vpnonly_exempt_refresh()     - full apply and update: resolve the router's plumbing into VPN_ONLY_EXEMPT_FILE (--no-dns: addresses only)
 #   vpnonly_needs_repair()       - fast check (no jq, no config.sh): rc 0 if L1/L2/forced-bypass drifted, else 1
 #   vpnonly_routes_needs_repair()- fast check (no jq, no config.sh): rc 0 if forced routes drifted
 #   vpnonly_status()             - human-readable status (VPN_ONLY_STATUS_BRIEF=1 for 1-2 lines)
@@ -2611,9 +2611,13 @@ vpnonly_exempt_refresh() {
     local no_dns=0
     [[ ${1:-} == "--no-dns" ]] && no_dns=1
     local file="$VPN_ONLY_EXEMPT_FILE" dir tmp prev="" new="" entry addr reason resolved ip
-    local prev_ip prev_reason line cidr k u32 keep_all=0 ifname
+    local prev_ip prev_reason line cidr k u32 keep_all=0 ifname dns_warn_level="DEBUG"
     local -a sources=() carry=() cat_base=() cat_plen=() lines=()
     local -A seen=() listed_if=()
+
+    if vpnonly_active; then
+        dns_warn_level="WARN"
+    fi
 
     if [[ -f $file && ! -L $file && -O $file ]]; then
         prev="$(cat "$file" 2>/dev/null || true)"
@@ -2643,8 +2647,10 @@ vpnonly_exempt_refresh() {
         peer_out="$(iftunnel_peer_endpoints 2>/dev/null || true)"
         while read -r addr ifname; do
             [[ -n ${addr:-} && -n ${ifname:-} ]] || continue
-            sources+=("$addr"$'\t'"$ifname peer")
             listed_if[$ifname]=1
+            if [[ $addr != "-" ]]; then
+                sources+=("$addr"$'\t'"$ifname peer")
+            fi
         done <<< "$peer_out"
         if declare -F iftunnel_list >/dev/null 2>&1; then
             while IFS= read -r ifname; do
@@ -2702,9 +2708,9 @@ vpnonly_exempt_refresh() {
             done <<< "$prev"
             if (( no_dns == 0 )); then
                 if [[ -n $resolved ]]; then
-                    log -l WARN "VPN-only: cannot resolve $addr; its carve-out keeps the addresses it had"
+                    log -l "$dns_warn_level" "VPN-only: cannot resolve $addr; its carve-out keeps the addresses it had"
                 else
-                    log -l WARN "VPN-only: cannot resolve $addr; nothing of it is carved out of the services"
+                    log -l "$dns_warn_level" "VPN-only: cannot resolve $addr; nothing of it is carved out of the services"
                 fi
             fi
         fi
@@ -3398,7 +3404,8 @@ _vpnonly_target_iface_up_now() {
 #      or the routes files name, or, with none recorded, the one the platform names now, OR
 #   5. $GUARD_STATE_DIR/svcroute.lines is missing/untrusted, the ordered sequence of live svcroute
 #      rules at active_pref differs from svcroute.lines, a lookup in it is not followed by its
-#      prohibit, or stale svcroute prefs linger.
+#      prohibit, its destinations differ from FORCED_CIDRS (capped at VPN_ONLY_FORCED_MAX_PREFIXES),
+#      or stale svcroute prefs linger.
 # Returns 1 when healthy, inactive, or Tunnel Director is stopped.
 # -------------------------------------------------------------------------------------------------
 vpnonly_routes_needs_repair() {
@@ -3579,19 +3586,38 @@ vpnonly_routes_needs_repair() {
     # Every lookup is followed by its prohibit, as _tunnel_svcroute_sync writes them: a clear that
     # took the prohibit rules and left the lookups rewrites the journal with the lookups alone, which
     # the live rules match, and the service would go on to the next table once its tunnel lost the
-    # route.
+    # route. Also collect the live destination set to compare with FORCED_CIDRS below.
     local seq_line seq_sel seq_cidr unguarded=" "
+    local -A seq_dsts=() exp_dsts=()
     while IFS= read -r seq_line; do
         [[ -n $seq_line ]] || continue
         seq_sel="${seq_line#*: }"
         seq_cidr="${seq_sel#from all to }"
         seq_cidr="${seq_cidr%% *}"
+        [[ -n $seq_cidr ]] && seq_dsts[${seq_cidr%/32}]=1
         case "$seq_sel" in
             *" lookup "*) unguarded+="$seq_cidr " ;;
             *" prohibit") unguarded="${unguarded/" $seq_cidr "/ }" ;;
         esac
     done <<< "$want_seq"
     [[ $unguarded == " " ]] || return 0
+
+    # Compare the svcroute destinations (order ignored) with the expected destinations from
+    # FORCED_CIDRS, capped at VPN_ONLY_FORCED_MAX_PREFIXES as _tunnel_svcroute_sync does.
+    local max_prefixes="${VPN_ONLY_FORCED_MAX_PREFIXES:-256}"
+    local exp_count=0 f_cidr f_norm
+    local -a forced_arr=()
+    read -ra forced_arr <<< "$forced_cidrs" || true
+    for f_cidr in ${forced_arr[@]+"${forced_arr[@]}"}; do
+        is_ipv4_net "$f_cidr" || continue
+        f_norm="${f_cidr%/32}"
+        [[ -z ${exp_dsts[$f_norm]+x} ]] || continue
+        (( exp_count < max_prefixes )) || break
+        exp_dsts[$f_norm]=1
+        exp_count=$((exp_count + 1))
+        [[ -n ${seq_dsts[$f_norm]+x} ]] || return 0
+    done
+    (( ${#seq_dsts[@]} == exp_count )) || return 0
 
     if _vpnonly_svcroute_stale_prefs "$norm_rules" "$active_pref" >/dev/null; then
         return 0
@@ -3691,7 +3717,7 @@ vpnonly_status_json() {
         split(" ") | map(select(length > 0) | split("=") as $a | ($a[1:] | join("=") | split(":")) as $b
             | {address: $a[0], service: $b[0], path: ($b[1:] | join(":"))})')" || xray_inside_json="[]"
 
-    jq -cn \
+    printf '%s' "${xray_inside_json:-[]}" | jq -c \
         --argjson active "$active_json" \
         --argjson stopped "$stopped_json" \
         --argjson services "$services_json" \
@@ -3703,8 +3729,7 @@ vpnonly_status_json() {
         --argjson ipv6_enabled "$ipv6_json" \
         --arg last_error "$last_error" \
         --argjson exempt "${exempt_json:-[]}" \
-        --argjson xray_inside "${xray_inside_json:-[]}" \
-        '{active:$active,stopped:$stopped,services:$services,routes:$routes,prefixes:$prefixes,layer1_ok:$layer1_ok,layer2_active:$layer2_active,layer2_routes:$layer2_routes,ipv6_enabled:$ipv6_enabled,last_error:$last_error,exempt:$exempt,xray_inside:$xray_inside}'
+        '. as $xray_inside | {active:$active,stopped:$stopped,services:$services,routes:$routes,prefixes:$prefixes,layer1_ok:$layer1_ok,layer2_active:$layer2_active,layer2_routes:$layer2_routes,ipv6_enabled:$ipv6_enabled,last_error:$last_error,exempt:$exempt,xray_inside:$xray_inside}'
 }
 
 # -------------------------------------------------------------------------------------------------

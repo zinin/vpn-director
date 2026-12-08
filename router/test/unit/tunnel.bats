@@ -5517,6 +5517,37 @@ tun11_and_tun12_addressed() {
     assert_failure
 }
 
+@test "vpnonly_routes_needs_repair: detects stale svcroute destinations after a carve-out changes FORCED_CIDRS" {
+    load_tunnel_with_vpnonly '{}' 'svc1' 'svc1=ovpnc1'
+    use_stateful_iptables
+    use_stateful_ipset
+    tun11_addressed
+    ovpn_mode 1 2
+    local cat_file="$BATS_TEST_TMPDIR/catalog-exempt-drift.json"
+    printf '{"version":2,"services":[{"id":"svc1","name":"S1","cidrs":["198.51.100.0/24","203.0.113.0/24"]}]}\n' > "$cat_file"
+    export VPN_ONLY_CATALOG_FILE="$cat_file"
+    export VPN_ONLY_EXEMPT_FILE="$BATS_TEST_TMPDIR/vpn_only.exempt"
+
+    vpnonly_apply > /dev/null
+    tunnel_apply > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+
+    run vpnonly_routes_needs_repair
+    assert_failure
+
+    printf '%s\n' "198.51.100.7 vpn endpoint 198.51.100.7" > "$VPN_ONLY_EXEMPT_FILE"
+    vpnonly_apply > /dev/null
+
+    run vpnonly_routes_needs_repair
+    assert_success
+
+    tunnel_apply_svcroute_only > /dev/null
+    assert_equal "$TUNNEL_SVCROUTE_OK" 1
+
+    run vpnonly_routes_needs_repair
+    assert_failure
+}
+
 # Scale: all five catalog services forced (171 prefixes, 342 svcroute rules). The checks run in a
 # clean bash, since bats' DEBUG trap multiplies the cost of every command; each takes the faster of
 # two runs. Before the listings were indexed once, the forced filter check read the whole filter
@@ -5563,5 +5594,6 @@ tun11_and_tun12_addressed() {
     status_ms="$(sed -n 's/^vpnonly_status_json rc=0 ms=//p' <<< "$output")"
     [[ -n $needs_ms && -n $routes_ms && -n $status_ms ]] || fail "unexpected output: $output"
     (( needs_ms < 1500 )) || fail "vpnonly_needs_repair took ${needs_ms} ms (healthy, five services forced)"
+    (( routes_ms < 1500 )) || fail "vpnonly_routes_needs_repair took ${routes_ms} ms (healthy, five services forced)"
     (( status_ms < 3000 )) || fail "vpnonly_status_json took ${status_ms} ms (five services forced)"
 }

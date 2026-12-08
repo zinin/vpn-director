@@ -99,8 +99,8 @@ WD_PID=$!
 t() {
     label=$1
     shift
-    time sh -c '"$@" >/dev/null 2>&1' sh "$@" 2> "$DIR/time.out"
-    echo "$label: $(grep real "$DIR/time.out")"
+    { time sh -c '"$@" >/dev/null 2>&1' sh "$@"; } 2> "$DIR/time.out"
+    echo "$label: $(grep -E 'real|elapsed' "$DIR/time.out")"
 }
 
 # Start a few seconds after a minute boundary, clear of the minute cron.
@@ -120,8 +120,8 @@ if [ -x "$VPD" ]; then
     t "ensure-routes baseline #2" "$VPD" ensure-routes
 fi
 
-time sh "$DIR/add.sh" 2> "$DIR/time.out"
-echo "add $N rules one process each: $(grep -E "real|failed" "$DIR/time.out")"
+{ time sh "$DIR/add.sh"; } 2> "$DIR/time.out"
+echo "add $N rules one process each: $(grep -E "real|elapsed|failed" "$DIR/time.out")"
 echo "rules with dummies: $(ip rule show | wc -l) (at pref $PREF: $(ip rule show | grep -c "^$PREF:"))"
 t "lookups x$M with $N #1" ip -batch "$B"
 t "lookups x$M with $N #2" ip -batch "$B"
@@ -131,8 +131,8 @@ if [ -x "$VPD" ]; then
     t "ensure-routes with $N #2" "$VPD" ensure-routes
 fi
 
-time sh "$DIR/del.sh" 2> "$DIR/time.out"
-echo "delete $N rules one process each: $(grep -E "real|failed" "$DIR/time.out")"
+{ time sh "$DIR/del.sh"; } 2> "$DIR/time.out"
+echo "delete $N rules one process each: $(grep -E "real|elapsed|failed" "$DIR/time.out")"
 echo "rules after: $(ip rule show | wc -l) (at pref $PREF: $(ip rule show | grep -c "^$PREF:"))"
 t "lookups x$M after #1" ip -batch "$B"
 t "lookups x$M after #2" ip -batch "$B"

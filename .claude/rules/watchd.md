@@ -466,7 +466,11 @@ leaves out on purpose) count as covered. A service whose catalog names no source
 **Xray SOCKS** (when listening), then the active **Tunnel Director** exit
 (`vpnconfig.FailoverTDExit` via `netpath.DialPath`), refusing redirects and private/reserved hosts
 or peers, with a 15-second per-attempt timeout (`SourceTimeout`), 45-second per-source budget, and
-1 MiB body limit (`MaxBodyBytes`). Returned IPv4 prefixes are normalized via `net/netip` (dropping
+1 MiB body limit (`MaxBodyBytes`). Cloudflare's list (`https://www.cloudflare.com/ips-v4`) is served
+from Cloudflare's own ranges, so with Cloudflare in `block` mode the router's direct attempt is
+refused (Layer 1 `OUTPUT`, Layer 2), the fetch needs the Xray SOCKS port or a Tunnel Director exit,
+and a router with neither fails Cloudflare's check every day (a WARN in the watchd log; its drift is
+never checked). Returned IPv4 prefixes are normalized via `net/netip` (dropping
 malformed entries, bogons/private ranges, and prefixes broader than `/12`), checked for supernet
 containment against the service's static CIDRs (`s.Contains(p.Addr()) && s.Bits() <= p.Bits()`),
 and uncovered prefixes are sorted, deduplicated, and capped at 16.
@@ -608,7 +612,7 @@ from the first byte of each key: mostly alive, some dead, a few refused. Router 
 is bypassed in dev, and so is the socket directory's owner/mode check (`watchdapi.ListenDev`): a
 checkout follows its developer's umask, group writable under 0002. The watch and durable queue
 still run and write dev config/data; the daily VPN-only prefix drift monitor is disabled in `--dev`
-so no external ARIN/RIPEstat calls are made. The Web UI and bot in `--dev` read that socket.
+so no external drift-source calls (ARIN RDAP, RIPEstat, published lists) are made. The Web UI and bot in `--dev` read that socket.
 Subscriptions go in `testdata/dev/data/subscriptions/`; `testdata/substore/` supplies synthetic
 examples.
 

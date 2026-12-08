@@ -304,7 +304,7 @@ sends to main; a packet TPROXY takes meets pref 200 first (`xray-tproxy.md`, "Ch
 | IPSet | Type | Purpose |
 |-------|------|---------|
 | `XRAY_CLIENTS` | hash:net | Source IPs to proxy |
-| `TPROXY_BYPASS` | hash:net | Bypass set (servers + user excludes + OpenVPN endpoints) |
+| `TPROXY_BYPASS` | hash:net | Bypass set (servers + user excludes + firmware VPN endpoints) |
 | `VPD_VPN_ONLY_FORCED` | hash:net | Forced-tunnel VPN-only CIDRs (owned/flushed by `lib/vpnonly.sh`; never destroyed at runtime) |
 | `{country}` or `{country}_ext` | hash:net | Country exclusions |
 
@@ -508,7 +508,7 @@ Safety guards (Layer 1 always stays active if Layer 2 is skipped):
 
 ### Snapshots, persistence, recovery matrix, apply ordering, and self-healing
 
-- **State file (`/tmp/vpn-director/vpn_only.state`):** `KEY=VALUE` lines (`SERVICES`, `ROUTES`, `ROUTE_IFACES`, `FORCED_CIDRS`, `FORCED_FILTER`, `PREFIXES`, `ROUTE_MAX`, `XRAY_CHAIN`, `LAYER1_OK`, `LAYER2_ACTIVE`, `LAYER2_CIDRS`, `LAST_ERROR`), written atomically (`0644`) inside an `ensure_owned_dir`-vetted directory (refusing symlinks) so `stop vpn-only`, `ensure-routes`, and `status vpn-only --json` do not depend on `jq`/`config.sh`.
+- **State file (`/tmp/vpn-director/vpn_only.state`):** `KEY=VALUE` lines (`SERVICES`, `ROUTES`, `ROUTE_IFACES`, `FORCED_CIDRS`, `FORCED_FILTER`, `PREFIXES`, `ROUTE_MAX`, `XRAY_CHAIN`, `LAYER1_OK`, `LAYER2_ACTIVE`, `LAYER2_CIDRS`, `LAST_ERROR`, `XRAY_INSIDE`), written atomically (`0644`) inside an `ensure_owned_dir`-vetted directory (refusing symlinks) so `stop vpn-only`, `ensure-routes`, and `status vpn-only --json` do not depend on `jq`/`config.sh`.
 - **4-case config/state recovery (`_vpnonly_resolve_config`):** Single shared resolver used by `vpnonly_apply`, `vpnonly_route_tunnels`, `vpnonly_forced_entries`, and `vpnonly_forced_cidrs`, keyed on `VPN_ONLY_CONFIG_PRESENT` and `VPN_ONLY_ROUTES_PRESENT` from `lib/config.sh`:
   1. Neither present: recover `SERVICES`/`ROUTES`/`ROUTE_MAX` from `vpn_only.state` with `WARN` (never disarm).
   2. Only `routes` present (hand-edited): enable + force-route valid catalog keys (refuse to disarm if zero valid keys while active).
@@ -643,7 +643,8 @@ Packet from 192.168.50.10 to 8.8.8.8 (foreign):
 | `/tmp/vpn-director/guards/fuse/<part>` | The fuse's records: the rules the anchor stands for, per part (`direct`, `tunnel.slots`, `tunnel.guards`, `xray.rule`, `xray.guards`, `pairs` — `svcroute` deliberately excluded), as `ip rule show` prints them, for the minute check; `off`, the rule at pref 1 that turned the fuse off |
 | `/tmp/tunnel_director/routes` | The applied firmware tunnels, `<iface> <table>` per line (`TUN_DIR_ROUTES`): the minute check applies when one is UP with no default in its table |
 | `/tmp/tunnel_director/stopped` | Marker written by `stop tunnel` (`TUN_DIR_STOPPED_FILE`); respected by `ensure-routes` and `apply vpn-only` so intentional tunnel stops are not undone; cleared by full `apply`/`apply tunnel`/`restart`/`restart tunnel`/`update`/`stop` |
-| `/tmp/vpn-director/vpn_only.state` | Applied VPN-only metadata (`SERVICES`, `ROUTES`, `ROUTE_IFACES`, `FORCED_CIDRS`, `PREFIXES`, `LAYER1_OK`, `LAYER2_ACTIVE`, `LAYER2_CIDRS`, `LAST_ERROR`, `ROUTE_MAX`, `KEY=VALUE`, `0644`): read without `jq` by `ensure-routes`, `stop vpn-only`, and `status vpn-only` |
+| `/tmp/vpn-director/vpn_only.state` | Applied VPN-only metadata (`SERVICES`, `ROUTES`, `ROUTE_IFACES`, `FORCED_CIDRS`, `FORCED_FILTER`, `PREFIXES`, `ROUTE_MAX`, `XRAY_CHAIN`, `LAYER1_OK`, `LAYER2_ACTIVE`, `LAYER2_CIDRS`, `LAST_ERROR`, `XRAY_INSIDE`, `KEY=VALUE`, `0644`): read without `jq` by `ensure-routes`, `stop vpn-only`, and `status vpn-only` |
+| `/tmp/vpn-director/vpn_only.exempt` | The router's plumbing carved out of the VPN-only services, `<ipv4> <reason>` per line, sorted; written by a full apply and `update` (`vpnonly_exempt_refresh`), read by every layer, kept by `stop vpn-only` |
 | `/tmp/vpn-director/fwsnap/{mangle,nat,filter}.rules` | The snapshot of our rules the last apply left, as `iptables-restore --noflush` input, for the firmware hooks to restore (`FWSNAP_DIR`, `lib/fwsnap.sh`); a full `stop` removes `mangle.rules` and `nat.rules` while keeping `filter.rules` (removed by `fwsnap_remove_filter` / `vpnonly_stop`); a component's stop removes `mangle.rules`/`nat.rules` before its teardown, then writes one of what keeps running |
 
 ## Key Code Locations

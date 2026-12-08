@@ -156,21 +156,28 @@ iftunnel_list() {
     printf '%s\n' "${valid[@]}"
 }
 
-# iftunnel_peer_endpoints - "<ipv4> <iface>" for each IPv4 endpoint of each kept interface's
-# WireGuard or AmneziaWG peers (`wg show <iface> endpoints`, else `awg show <iface> endpoints`).
-# Nothing, and rc 0, where neither tool answers or a peer has no IPv4 endpoint.
+# iftunnel_peer_endpoints - for each kept interface that `wg show <iface> endpoints` or
+# `awg show <iface> endpoints` answers for (exit 0), prints one marker line "- <iface>" besides
+# "<ipv4> <iface>" for each peer with an IPv4 endpoint (preferring the first tool with non-empty
+# output). Nothing, and rc 0, for an interface neither tool answers for.
 iftunnel_peer_endpoints() {
-    local ifname tool out _key ep ip
+    local ifname tool out answered _key ep ip
     while IFS= read -r ifname; do
         [[ -n $ifname ]] || continue
         out=""
+        answered=0
         for tool in wg awg; do
             command -v "$tool" >/dev/null 2>&1 || continue
-            if out="$("$tool" show "$ifname" endpoints 2>/dev/null)" && [[ -n $out ]]; then
-                break
+            if out="$("$tool" show "$ifname" endpoints 2>/dev/null)"; then
+                answered=1
+                if [[ -n $out ]]; then
+                    break
+                fi
             fi
             out=""
         done
+        (( answered == 1 )) || continue
+        printf '%s %s\n' "-" "$ifname"
         [[ -n $out ]] || continue
         while read -r _key ep; do
             ip="${ep%:*}"

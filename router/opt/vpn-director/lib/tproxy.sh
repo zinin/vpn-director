@@ -470,7 +470,7 @@ _tproxy_setup_bypass_ipset() {
     local ip addr resolved
     local -a servers_array=()
     local -a exclude_ips_array=()
-    local xray_count=0 user_count=0 ovpn_count=0
+    local xray_count=0 user_count=0 vpn_count=0
     local shadow="${XRAY_BYPASS_IPSET}_NEW"
 
     if [[ ${TPROXY_OFFLINE_APPLY:-0} == 1 ]] && ipset list -n "$XRAY_BYPASS_IPSET" >/dev/null 2>&1; then
@@ -518,7 +518,7 @@ _tproxy_setup_bypass_ipset() {
         if [[ ${TPROXY_OFFLINE_APPLY:-0} == 1 ]]; then
             if _tproxy_validate_ipv4_cidr "$addr"; then
                 if ipset add "$shadow" "$addr" 2>/dev/null; then
-                    ovpn_count=$((ovpn_count + 1))
+                    vpn_count=$((vpn_count + 1))
                 fi
             else
                 log -l WARN "Offline apply: skipping DNS resolution for VPN endpoint $addr"
@@ -533,7 +533,7 @@ _tproxy_setup_bypass_ipset() {
 
         while IFS= read -r ip; do
             [[ -n $ip ]] || continue
-            ipset add "$shadow" "$ip" 2>/dev/null && ovpn_count=$((ovpn_count + 1)) || true
+            ipset add "$shadow" "$ip" 2>/dev/null && vpn_count=$((vpn_count + 1)) || true
         done <<< "$resolved"
     done < <(platform_vpn_endpoints || true)
 
@@ -542,8 +542,8 @@ _tproxy_setup_bypass_ipset() {
         return 1
     fi
 
-    local total=$((xray_count + user_count + ovpn_count))
-    log "Populated $XRAY_BYPASS_IPSET ipset: $xray_count xray, $user_count user, $ovpn_count openvpn = $total total"
+    local total=$((xray_count + user_count + vpn_count))
+    log "Populated $XRAY_BYPASS_IPSET ipset: $xray_count xray, $user_count user, $vpn_count VPN endpoints = $total total"
 }
 
 # -------------------------------------------------------------------------------------------------
@@ -647,7 +647,7 @@ _tproxy_build_chain() {
         offload_ok=0
     fi
 
-    # Rule 4: Skip traffic to bypass destinations (Xray servers, user excludes, OpenVPN endpoints)
+    # Rule 4: Skip traffic to bypass destinations (Xray servers, user excludes, firmware VPN endpoints)
     ensure_fw_rule -q mangle "$chain" \
         -m set --match-set "$XRAY_BYPASS_IPSET" dst -j RETURN || narrow_rc=1
 
@@ -1029,7 +1029,7 @@ tproxy_status() {
         local -a srv_arr=() excl_arr=()
         [[ -n ${XRAY_SERVERS:-} ]] && read -ra srv_arr <<< "$XRAY_SERVERS"
         [[ -n ${XRAY_EXCLUDE_IPS:-} ]] && read -ra excl_arr <<< "$XRAY_EXCLUDE_IPS"
-        printf '  Sources: %d xray servers, %d user exclude_ips, rest = openvpn endpoints\n' \
+        printf '  Sources: %d xray servers, %d user exclude_ips, rest = firmware VPN endpoints\n' \
             "${#srv_arr[@]}" "${#excl_arr[@]}"
     else
         printf 'Ipset %s not found\n' "$XRAY_BYPASS_IPSET"

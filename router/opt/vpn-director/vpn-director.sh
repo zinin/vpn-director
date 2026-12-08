@@ -916,6 +916,8 @@ cmd_apply() {
             rm -f "${TUN_DIR_STOPPED_FILE:-/tmp/tunnel_director/stopped}" \
                   "${TUN_DIR_STARTED_FILE:-/tmp/tunnel_director/started}"
             if [[ $vpnonly_applied -eq 0 ]]; then
+                # A component apply that runs in full refreshes the carve-outs as a full apply does; the boot wait has run.
+                vpnonly_exempt_refresh || true
                 _apply_vpnonly_soft
             fi
             required_ipsets=$(_required_ipsets)
